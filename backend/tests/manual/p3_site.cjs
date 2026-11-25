@@ -148,6 +148,32 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
   })()`));
   await evalIn(page,"Promise.all([fetch('/api/items'),fetch('/api/catalog/overview')]).then(rs=>rs.every(r=>r.ok))");
   await until(()=>board("['/api/items','/api/catalog/overview'].every(p=>[...sitemap.endpoints.values()].some(e=>e.path===p)) && document.querySelector('#session').value===''"),"프록시만으로 초기 사이트맵 갱신");
+  assert(await board(`(()=>{
+    const link=(from,to)=>graph.edges().some(edge=>from(edge.source()) && edge.target().data('label')===to);
+    const label=text=>node=>node.data('label')===text;
+    return link(node=>node.data('kind')==='ORIGIN','/api') && link(label('/api'),'/api/catalog') &&
+      link(label('/api/catalog'),'GET /api/catalog/overview') && link(label('/api'),'GET /api/items') &&
+      !graph.nodes().some(node=>/관찰 \\d+건/.test(node.data('caption')));
+  })()`));
+  const clickPathNode=async label=>clickAt(view,await board(`(async()=>{
+    const canvas=document.querySelector('#graph');
+    canvas.scrollIntoView({block:'center'});
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const rect=canvas.getBoundingClientRect();
+    const node=graph.nodes().find(item=>item.data('label')===${JSON.stringify(label)});
+    const point=node.renderedPosition();
+    return {x:rect.left+canvas.clientLeft+point.x,y:rect.top+canvas.clientTop+point.y};
+  })()`));
+  await board(`window.pathGraph=graph;window.pathLayout=JSON.stringify({zoom:graph.zoom(),pan:graph.pan(),
+    nodes:graph.nodes().map(node=>[node.id(),node.position()])})`);
+  await clickPathNode('/api/catalog');
+  assert.equal(await board("graph.$(':selected').first().data('label')"),"/api/catalog");
+  await clickPathNode('GET /api/catalog/overview');
+  await until(()=>board("document.querySelector('#evidence code')?.textContent.endsWith('/api/catalog/overview')"),"하위 API 노드 클릭 근거");
+  assert(await board(`window.pathGraph===graph && graph.$(':selected').first().data('label')==='GET /api/catalog/overview' &&
+    window.pathLayout===JSON.stringify({zoom:graph.zoom(),pan:graph.pan(),nodes:graph.nodes().map(node=>[node.id(),node.position()])}) &&
+    !/관찰 \\d+건/.test(document.querySelector('#sitemap-tree').textContent)`));
+  await board("[...document.querySelectorAll('#sitemap-tree button[data-path]')].find(b=>b.dataset.path==='/api/catalog').previousElementSibling.click()");
   await board("[...document.querySelectorAll('#sitemap-tree button[data-path]')].find(b=>b.dataset.path==='/api').click()");
   await board("[...document.querySelectorAll('#sitemap-tree .sitemap-leaf')].find(b=>b.textContent.includes('GET /api/items')).click()");
   await until(()=>board("document.querySelector('#evidence code')?.textContent.endsWith('/api/items')"),"첫 API 선택");
@@ -198,8 +224,55 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
   assert.deepEqual(await json(source+"/browser/sessions"),[]);
   await exerciseCardInventory({cdp,attach,evalIn,page});
   return {browser:Browser,proxyOnly:true,globalSearch:true,closedGroupUpdated:true,selectionPreserved:true,
+    nestedPaths:true,pathViewportPreserved:true,observationCountsHidden:true,
     observations:3,flow:latest.fid,path:latest.path,queryAndBody:true,callStructure:true,
     cardView:true,newBadge:true,fullscreen:true};
+}
+
+async function exerciseTree({Browser,cdp,attach,evalIn,page}) {
+  const target=await cdp.call("Target.createTarget",{url:base+"/start"});
+  const view=await attach(target);
+  await cdp.call("Target.activateTarget",{targetId:target.targetId});
+  const board=expression=>evalIn(view,expression);
+  await until(()=>board("document.querySelector('#project')?.options.length>1"),"시작 화면 프로젝트 확인");
+  await board("const chooser=document.querySelector('#project');chooser.selectedIndex=1;chooser.dispatchEvent(new Event('change'))");
+  await until(()=>board("!!document.querySelector('#sites input')"),"기록된 사이트 확인");
+  await board("document.querySelector('#sites input').click();document.querySelector('#open-map').click()");
+  await until(()=>board("Number(document.querySelector('#site-summary-list button')?.textContent.match(/API (\\d+)개/)?.[1])>=1001"),"전체 사이트 수집");
+  await board("document.querySelector('#site-summary-list button').click()");
+  await until(()=>board("sitemap.loaded && !document.querySelector('#map-workspace').hidden"),"사이트 지도 열기");
+  await board("document.querySelector('#graph-mode').value='feature';document.querySelector('#graph-mode').dispatchEvent(new Event('change'))");
+  await until(()=>board("sitemap.remote && ['/inventory','/warehouse','/warehouse/history'].every(path=>[...sitemap.groups.values()].some(g=>g.path===path))"),"전체 가지 표시");
+  const initial=await board("sitemap.endpoints.size");
+  assert(initial<50 && await board("graph.nodes().length < 120"));
+  const endpoints=await board("[...sitemap.groups.values()].find(group=>!group.parent).total");
+  const firstBranch=await board("[...sitemap.endpoints.values()].filter(e=>e.path.startsWith('/inventory/')).length");
+  await board("const inventoryGroup=[...sitemap.groups.values()].find(g=>g.path==='/inventory');void graph.getElementById('SITEMAP_MORE:'+inventoryGroup.key).emit('tap')");
+  await until(()=>board("[...sitemap.endpoints.values()].filter(e=>e.path.startsWith('/inventory/')).length>"+firstBranch),"가지 더 보기");
+
+  const search=path=>board(`document.querySelector('#search').value=${JSON.stringify(path)};document.querySelector('#search').dispatchEvent(new Event('input'))`);
+  await search("/inventory/1000");
+  await until(()=>board("document.querySelector('#path-search-results .sitemap-leaf')?.textContent.includes('/inventory/1000')"),"전체 경로 검색");
+  await board("document.querySelector('#path-search-results .sitemap-leaf').click()");
+  await until(()=>board("graph.$(':selected').first().data('label')==='GET /inventory/1000' && document.querySelector('#evidence code')?.textContent.endsWith('/inventory/1000')"),"검색 경로와 근거 선택");
+  await board("void graph.viewport({zoom:0.85,pan:{x:62,y:71}});window.heldEvidence=document.querySelector('#evidence strong');void (window.heldGraph=graph)");
+  assert(await evalIn(page,"fetch('/inventory/1000',{cache:'no-store'}).then(r=>r.ok)"));
+  await until(()=>board("[...document.querySelectorAll('#evidence dt')].some(n=>n.textContent==='HTTP 관찰 건수' && n.nextElementSibling.textContent==='2')"),"기존 API 재호출 근거 갱신");
+  assert(await board("window.heldGraph===graph"));
+  assert(await evalIn(page,"fetch('/warehouse/history/new').then(r=>r.ok)"));
+  await until(()=>board("graph.nodes().some(n=>n.data('label')==='/warehouse/history' && n.data('caption').includes('새 경로'))"),"접힌 가지의 새 경로 갱신");
+  assert(await board("!sitemap.expanded.has([...sitemap.groups.values()].find(g=>g.path==='/warehouse/history').key) && graph.zoom()===0.85 && graph.pan().x===62 && graph.pan().y===71 && graph.$(':selected').first().data('label')==='GET /inventory/1000' && window.heldEvidence===document.querySelector('#evidence strong')"));
+
+  assert(await evalIn(page,"fetch('/detail-chunk.js').then(r=>r.ok)"));
+  await board("document.querySelector('#sitemap-js').click()");
+  await search("/api/items/export");
+  await until(()=>board("document.querySelector('#path-search-results .sitemap-leaf')?.textContent.includes('JS 참조 · HTTP 미관찰')"),"JS 참조 검색");
+  await board("document.querySelector('#path-search-results .sitemap-leaf').click()");
+  await until(()=>board("graph.$(':selected').first().data('kind')==='PATH_CANDIDATE' && ['JS 호출식 확인','exportItems','detail-chunk.js','프로젝트 HTTP 미관찰'].every(text=>document.querySelector('#evidence').textContent.includes(text))"),"지도에서 JS 함수 근거 열기");
+  await board("document.querySelector('#sitemap-js').click()");
+  await until(()=>board("!graph.nodes().some(n=>n.data('kind')==='PATH_CANDIDATE')"),"JS 참조 표시 해제");
+  return {browser:Browser,endpoints,initial,launchSelection:true,boundedTree:true,
+    branchPaging:true, globalSearch:true, newBranch:true, viewportPreserved:true, repeatPreserved:true, javascriptEvidence:true};
 }
 
 (async () => {
@@ -220,6 +293,10 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
     }
     if(process.env.WEBMAP_DEMO_STAGE==="SITEMAP"){
       console.log(JSON.stringify(await exerciseSitemap({Browser,cdp,attach,evalIn,page})));
+      return;
+    }
+    if(process.env.WEBMAP_DEMO_STAGE==="TREE"){
+      console.log(JSON.stringify(await exerciseTree({Browser,cdp,attach,evalIn,page})));
       return;
     }
     const worker = await until(async () => (await targets()).find(t => t.url.endsWith("/worker.js") && t.type === "service_worker"));

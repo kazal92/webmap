@@ -1,5 +1,8 @@
 """전체 엔드포인트 사이트맵과 선택한 API의 근거를 제공한다."""
 
+import json
+from collections import defaultdict
+
 from fastapi import HTTPException
 
 from .map_references import catalog, reference_key
@@ -22,15 +25,30 @@ PARAMETER_ORDER = {
 def sitemap_index(p, paths, target=None, limit=None, offset=0, query=""):
     with connect(p) as db:
         bind_target(db, p, paths, target)
-        term = query.casefold()
-        db.create_function(
-            "webmap_search", 4,
-            lambda org, method, path, label: not term or term in " ".join(
-                (method, shown(paths, org, path), label or "")
-            ).casefold(),
-            deterministic=True,
-        )
-        data = db.execute(
+        data = sitemap_rows(db, p, paths, target, limit, offset, query)
+    result = {
+        "origins": sitemap_origins(p, target),
+        "endpoints": [dict(r, path=shown(paths, r["origin"], r["canonical"])) for r in data[:limit]],
+    }
+    if limit is not None:
+        result["more"] = len(data) > limit
+    return result
+
+
+def sitemap_origins(p, target):
+    return sorted(org for org in p.origins if target is None or target.includes_origin(org))
+
+
+def sitemap_rows(db, p, paths, target, limit=None, offset=0, query=""):
+    term = query.casefold()
+    db.create_function(
+        "webmap_search", 4,
+        lambda org, method, path, label: not term or term in " ".join(
+            (method, shown(paths, org, path), label or "")
+        ).casefold(),
+        deterministic=True,
+    )
+    return db.execute(
             """WITH counts AS (
                 SELECT ep,sum(gen=? AND missing=0) observations,
                   max(media NOT IN ('application/javascript','text/javascript','application/ecmascript','text/ecmascript')) has_http
@@ -39,30 +57,141 @@ def sitemap_index(p, paths, target=None, limit=None, offset=0, query=""):
                 SELECT r.path,r.label FROM route_overrides r
                 WHERE r.version = (SELECT max(version) FROM route_overrides WHERE path=r.path)
                   AND r.label<>'' AND r.label NOT LIKE '/%'
+            ), route_ids AS (
+                SELECT origin,method,canonical,min(id) AS id FROM current_routes WHERE ?
+                GROUP BY origin,method,canonical
             )
-            SELECT CASE WHEN ? THEN min(e.id) ELSE
-                   (SELECT min(r.id) FROM current_routes r WHERE
-                   (r.origin,r.method,r.canonical)=(e.origin,e.method,e.canonical)) END id,
+            SELECT coalesce(min(r.id),min(e.id)) id,
                    e.origin,e.method,e.canonical,
                    min(e.first_seen) first_seen,max(e.last_seen) last_seen,
                    coalesce(sum(c.observations),0) observations,
                    CASE WHEN count(DISTINCT l.label)=1 THEN min(l.label) END label
             FROM current_routes e JOIN counts c ON c.ep=e.id LEFT JOIN labels l ON l.path=e.path
+            LEFT JOIN route_ids r ON (r.origin,r.method,r.canonical)=(e.origin,e.method,e.canonical)
             WHERE webmap_target(e.origin,e.path)
             GROUP BY e.origin,e.method,e.canonical HAVING max(c.has_http)=1
               AND webmap_search(e.origin,e.method,e.canonical,max(l.label))
             ORDER BY e.origin,e.canonical,e.method LIMIT ? OFFSET ?""",
-            (p.generation, target is None, limit + 1 if limit is not None else -1, offset),
-        ).fetchall()
-    result = {
-        "origins": sorted(org for org in p.origins if target is None or target.includes_origin(org)),
-        "endpoints": [
-            dict(r, path=shown(paths, r["origin"], r["canonical"])) for r in data[:limit]
-        ],
+            (p.generation, target is not None, limit + 1 if limit is not None else -1, offset),
+    ).fetchall()
+
+
+SITEMAP_BRANCH_PAGE = 16
+SITEMAP_PREVIEW_LIMIT = 120
+
+
+def sitemap_tree(p, paths, target, request):
+    with connect(p) as db:
+        db.execute("BEGIN")
+        matches = bind_target(db, p, paths, target)
+        rows = [
+            dict(r, path=shown(paths, r["origin"], r["canonical"]))
+            for r in sitemap_rows(db, p, paths, target)
+            if not request.observed or r["observations"]
+        ]
+        if request.javascript and not request.observed:
+            references, _ = catalog(db, p)
+            identities = {(r["origin"], r["canonical"], r["method"]) for r in rows}
+            for ref in references.values():
+                org, path, method = ref["origin"], ref["path"], ref["method"]
+                if ref["js_only"] and matches(org, path) and (org, path, method) not in identities:
+                    rows.append(dict(
+                        id="js:" + ref["key"], reference_key=ref["key"], origin=org,
+                        canonical=path, path=shown(paths, org, path),
+                        method=method or "?", observations=0,
+                    ))
+
+    groups, children, leaves = {}, defaultdict(list), defaultdict(list)
+
+    def group_key(org, path):
+        return json.dumps([org, path], ensure_ascii=False, separators=(",", ":"))
+
+    for row in rows:
+        org, path = row["origin"], row["canonical"]
+        parent = group_key(org, "/")
+        groups.setdefault(parent, dict(
+            key=parent, origin=org, path="/", label=org, parent_key=None,
+            total=0, observations=0, latest=0,
+        ))
+        pieces, visible = path[1:].split("/"), row["path"].split("/")[1:]
+        prefix = ""
+        for index, piece in enumerate(pieces[:-1]):
+            prefix += "/" + piece
+            if prefix == "/":
+                continue
+            key = group_key(org, prefix)
+            if key not in groups:
+                label = "/" + "/".join(visible[:index + 1]) if visible else row["path"]
+                groups[key] = dict(
+                    key=key, origin=org, path=label, label=label, parent_key=parent,
+                    total=0, observations=0, latest=0,
+                )
+                children[parent].append(key)
+            parent = key
+        row["parent_key"] = parent
+
+    for row in rows:
+        direct = groups.get(group_key(row["origin"], row["canonical"]))
+        if direct:
+            row["parent_key"] = direct["key"]
+            if row.get("label") and direct["parent_key"]:
+                direct["label"] = row["label"] + " · " + direct["path"]
+        leaves[row["parent_key"]].append(row)
+        parent = row["parent_key"]
+        while parent is not None:
+            group = groups[parent]
+            group["total"] += 1
+            group["observations"] += bool(row["observations"])
+            if row["observations"]:
+                group["latest"] = max(group["latest"], row["id"])
+            parent = group["parent_key"]
+
+    origins = sitemap_origins(p, target)
+    roots = [key for org in origins if (key := group_key(org, "/")) in groups]
+    index = {row["id"]: row for row in rows}
+    selected = index.get(request.selected)
+    if selected is None and isinstance(request.selected, str) and request.selected.startswith("js:"):
+        selected = next((row for row in rows if row["observations"] and
+                         "js:" + reference_key(row["origin"], row["canonical"], row["method"]) == request.selected), None)
+    pinned = set()
+    for key in [*request.branches, request.group, selected["parent_key"] if selected else None]:
+        while key in groups and key not in pinned:
+            pinned.add(key)
+            key = groups[key]["parent_key"]
+
+    output_groups, output_rows = [], []
+    preview = SITEMAP_PREVIEW_LIMIT
+
+    def walk(key, depth):
+        nonlocal preview
+        group = groups[key]
+        child_keys = sorted(children[key], key=lambda child: (groups[child]["path"], child))
+        child_rows = sorted(leaves[key], key=lambda row: (row["path"], row["method"], str(row["id"])))
+        limit = request.branches.get(key, min(SITEMAP_BRANCH_PAGE, max(preview, 0)) if depth < 2 else 0)
+        visible_groups = [child for i, child in enumerate(child_keys) if i < limit or child in pinned]
+        visible_rows = [row for i, row in enumerate(child_rows, len(child_keys)) if i < limit or row is selected]
+        remaining = len(child_keys) + len(child_rows) - len(visible_groups) - len(visible_rows)
+        output_groups.append(dict(group, remaining=remaining))
+        output_rows.extend(visible_rows)
+        preview -= len(visible_groups) + len(visible_rows)
+        for child in visible_groups:
+            walk(child, depth + 1)
+
+    for root in roots:
+        walk(root, 0)
+
+    term = request.q.strip().casefold()
+    found = [
+        row for row in rows if term and any(term in text.casefold() for text in (
+            row["origin"] + row["path"], row["method"] + " " + row["path"], row.get("label") or "",
+        ))
+    ]
+    return {
+        "origins": origins, "groups": output_groups, "endpoints": output_rows,
+        "total": len(rows), "observed": sum(bool(row["observations"]) for row in rows),
+        "results": found[:request.search_limit], "result_count": len(found),
+        "selected": selected["id"] if selected else None,
     }
-    if limit is not None:
-        result["more"] = len(data) > limit
-    return result
 
 
 def route(db, eid):

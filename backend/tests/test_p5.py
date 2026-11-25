@@ -2,6 +2,7 @@ import json
 
 from app.correlation import recompute
 from app.main import create_app
+from app.settings import load
 from app.store import connect
 from app.system_map import PAGE_SIZE, graph_data
 from fastapi.testclient import TestClient
@@ -227,6 +228,48 @@ def test_inventory_map_1000_endpoints_paging(tmp_path):
     ]
 
 
+def test_lazy_sitemap_has_global_branches_and_pins_deep_search(tmp_path):
+    config, _ = setup(tmp_path)
+    items = [(i, i, f"/api/items/{i:04}", "GET") for i in range(1, 1001)]
+    history = [(1001, 1001, "/warehouse/history/old", "GET"),
+               (1002, 1002, "/warehouse/history/new", "GET")]
+    with config.open("a") as stream:
+        stream.write("unmasked_paths=" + json.dumps([row[2] for row in items + history]) + "\n")
+    project = load(config)["shop"]
+    app = create_app(config, automatic=False)
+    insert_flows(project, items + history[:1])
+    base = "/api/v1/projects/shop/map/sitemap/tree"
+    params = {"target": "http://127.0.0.1:8766"}
+    headers = {"X-Webmap-Action": "sync"}
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        def tree(**body):
+            return client.post(base, params=params, headers=headers, json=body).raise_for_status().json()
+
+        initial = tree()
+        groups = {g["path"]: g for g in initial["groups"]}
+        assert initial["total"] == 1001
+        assert {"/api", "/warehouse", "/api/items", "/warehouse/history"} <= groups.keys()
+        assert len(initial["endpoints"]) < 50
+        branch = groups["/api/items"]["key"]
+        opened = tree(branches={branch: 16})
+        assert len(opened["endpoints"]) == 16
+        results = tree(q="/api/items/1000")["results"]
+        assert [item["path"] for item in results] == ["/api/items/1000"]
+        selected = tree(selected=results[0]["id"])
+        assert [item["path"] for item in selected["endpoints"]] == ["/api/items/1000"]
+        assert any(g["path"] == "/warehouse" for g in selected["groups"])
+        insert_flows(project, [(1002, 1002, "/warehouse/history/new", "GET"),
+                               (1003, 1003, "/api/items/0001", "GET")])
+        refreshed = {g["path"]: g for g in tree()["groups"]}
+        assert refreshed["/warehouse"]["latest"] > groups["/warehouse"]["latest"]
+        assert refreshed["/api"]["latest"] == groups["/api"]["latest"]
+        restricted = client.post(base, headers=headers, json={}, params={
+            "target": params["target"] + "/warehouse",
+        }).raise_for_status().json()
+        assert restricted["total"] == 2
+        assert all(not g["path"].startswith("/api") for g in restricted["groups"])
+
+
 def test_sitemap_includes_all_groups_and_keeps_endpoint_identity(tmp_path):
     config, project = setup(tmp_path)
     with config.open("a") as stream:
@@ -332,6 +375,12 @@ safe_names=["api","items","shop"]
         url = base + "/references/" + choices[0]["facts"]["review_key"]
         detail = client.get(url, params={"session": session}).raise_for_status().json()
         assert not detail["session_observed"] and not detail["last_seen"]
+        tree = client.post(base + "/sitemap/tree", headers={"X-Webmap-Action": "sync"},
+                           json={"javascript": True, "q": "/api/items"}).raise_for_status().json()
+        assert {(row["method"], bool(row.get("reference_key"))) for row in tree["results"]} == {
+            ("POST", False), ("GET", True),
+        }
+        assert client.get(url, params={"target": origin + "/other"}).status_code == 404
         assert {e["kind"] for e in detail["evidence"]} == {
             "STATIC_REFERENCE",
             "GORI_REFERENCE",
@@ -365,6 +414,17 @@ safe_names=["api","items","shop"]
         )
         assert detail["evidence"][0]["line"] == 9
         assert client.get(base + "/overview").raise_for_status().json()["js_only"] == 0
+        selected = next(row["id"] for row in tree["results"] if row["method"] == "GET")
+        promoted = client.post(base + "/sitemap/tree", headers={"X-Webmap-Action": "sync"},
+                               json={"javascript": True, "selected": selected}).raise_for_status().json()
+        assert isinstance(promoted["selected"], int)
+        assert any(row["id"] == promoted["selected"] and row["method"] == "GET"
+                   and row["observations"] for row in promoted["endpoints"])
+        with connect(project) as db:
+            db.execute("INSERT INTO refs VALUES(?,?,?,?,?)", (origin, "/api/shop", origin + "/shop", 1, 10))
+        hint = client.post(base + "/sitemap/tree", headers={"X-Webmap-Action": "sync"},
+                           json={"javascript": True, "q": "/api/shop"}).raise_for_status().json()
+        assert len(hint["results"]) == 1 and hint["results"][0]["method"] == "?"
 
 
 def test_role_comparison_and_review_export_keep_evidence_bounded(tmp_path):

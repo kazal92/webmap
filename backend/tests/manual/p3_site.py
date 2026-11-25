@@ -11,8 +11,10 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -40,8 +42,8 @@ def available_port():
         return sock.getsockname()[1]
 
 
-def run(tmp, chrome, keep, map_demo=False, sitemap_demo=False):
-    site_port, ui_port = (8771, 8770) if map_demo or sitemap_demo else (SITE, UI)
+def run(tmp, chrome, keep, map_demo=False, sitemap_demo=False, tree_demo=False):
+    site_port, ui_port = (8771, 8770) if map_demo or sitemap_demo or tree_demo else (SITE, UI)
     debug_port = available_port()
     origin = f"http://127.0.0.1:{site_port}"
     dashboard = f"http://127.0.0.1:{ui_port}"
@@ -75,7 +77,14 @@ def run(tmp, chrome, keep, map_demo=False, sitemap_demo=False):
             stack.callback(stop)
             wait_port(port)
 
-        uv(product_site(map_demo or sitemap_demo), site_port)
+        site = product_site(map_demo or sitemap_demo or tree_demo)
+        if tree_demo:
+            def inventory(item: str):
+                return {"item": item}
+
+            site.add_api_route("/inventory/{item}", inventory)
+            site.add_api_route("/warehouse/history/{item}", inventory)
+        uv(site, site_port)
         source = tmp / "gori.sqlite"
         proxy_port = available_port()
         start(
@@ -154,6 +163,26 @@ interval=1
 reconcile=2
 ''')
         os.environ["WEBMAP_BROWSER_TOKEN"] = __import__("secrets").token_urlsafe(32)
+        if tree_demo:
+            stack.enter_context(patch.dict(os.environ, {"WEBMAP_SELECT_SCOPE": "1"}))
+            stack.enter_context(patch("app.discovery.list_projects", return_value=[
+                {"id": "tree-fixture", "name": "상품 시험", "db_path": str(source)},
+            ]))
+
+            def seed(path):
+                conn = http.client.HTTPConnection("127.0.0.1", gate.server_port, timeout=25)
+                try:
+                    conn.request("GET", origin + path)
+                    response = conn.getresponse()
+                    assert response.status == 200, (path, response.status)
+                    response.read()
+                finally:
+                    conn.close()
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                list(pool.map(seed, ["/warehouse/history/old"] + [
+                    f"/inventory/{i:04}" for i in range(1, 1001)
+                ]))
         uv(create_app(config), ui_port)
         chromium = start(
             chrome,
@@ -166,7 +195,7 @@ reconcile=2
             f"--proxy-server=http://127.0.0.1:{gate.server_port}",
             f"--proxy-bypass-list=<-loopback>;127.0.0.1:{ui_port}",
             f"--user-data-dir={tmp}/chrome",
-            *([] if sitemap_demo else [f"--load-extension={ROOT}/browser-extension"]),
+            *([] if sitemap_demo or tree_demo else [f"--load-extension={ROOT}/browser-extension"]),
             origin + "/shop",
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -174,7 +203,7 @@ reconcile=2
         wait_port(debug_port)
         if chromium.poll() is not None:
             raise RuntimeError("Chrome 시작 실패")
-        stage = "sitemap" if sitemap_demo else "p5" if map_demo else "p3"
+        stage = "tree" if tree_demo else "sitemap" if sitemap_demo else "p5" if map_demo else "p3"
         logs = subprocess.check_output(
             ["node", str(Path(__file__).with_suffix(".cjs"))],
             text=True,
@@ -193,7 +222,7 @@ reconcile=2
             json.dumps(data, ensure_ascii=False, indent=2)
         )
         print(logs, flush=True)
-        screen = "/map" if map_demo or sitemap_demo else "/correlations"
+        screen = "/map" if map_demo or sitemap_demo or tree_demo else "/correlations"
         print(f"시험 사이트 {origin}/shop · 대시보드 {dashboard}{screen}", flush=True)
         if keep:
             threading.Event().wait()
@@ -210,6 +239,7 @@ if __name__ == "__main__":
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--p5", action="store_true")
     stage.add_argument("--sitemap", action="store_true")
+    stage.add_argument("--tree", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(
         prefix="webmap-sitemap-"
@@ -218,4 +248,4 @@ if __name__ == "__main__":
         if args.p5
         else "webmap-p3-"
     ) as folder:
-        run(Path(folder), args.chrome, args.serve, args.p5, args.sitemap)
+        run(Path(folder), args.chrome, args.serve, args.p5, args.sitemap, args.tree)

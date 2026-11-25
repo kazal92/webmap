@@ -7,7 +7,7 @@ import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from .map_cards import session_cards
 from .url_filter import bind_target, parse_target
-from .map_inventory import endpoint_callers, sitemap_index
+from .map_inventory import endpoint_callers, sitemap_index, sitemap_tree
 from .map_references import catalog, reference_key
 from .path_display import (
     UNKNOWN_PATH,
@@ -758,6 +758,16 @@ def overview(p, query="", session=None, paths=None, target=None):
         }
 
 
+class SitemapTreeQuery(BaseModel):
+    branches: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
+    selected: int | str | None = None
+    group: str | None = None
+    q: str = Field(default="", max_length=200)
+    search_limit: int = Field(default=50, ge=1)
+    javascript: bool = False
+    observed: bool = False
+
+
 class ApiReview(BaseModel):
     state: Literal["UNREVIEWED", "IN_REVIEW", "REVIEWED"]
     note: str | None = Field(None, max_length=1000)
@@ -852,6 +862,10 @@ def router(project, display):
     ):
         return sitemap_index(project(pid), display(pid), target, limit, offset, q)
 
+    @api.post(base + "/sitemap/tree")
+    def path_tree(pid: str, body: SitemapTreeQuery, target=Depends(parse_target)):
+        return sitemap_tree(project(pid), display(pid), target, body)
+
     @api.get(base + "/sitemap/{eid}/calls")
     def callers(pid: str, eid: int, session: UUID | None = None, target=Depends(parse_target)):
         return endpoint_callers(
@@ -913,15 +927,16 @@ def router(project, display):
             return action_detail(db, p, str(session), str(event_id), paths)
 
     @api.get(base + "/references/{key}")
-    def reference(pid: str, key: str, session: UUID | None = None):
+    def reference(pid: str, key: str, session: UUID | None = None, target=Depends(parse_target)):
         p = project(pid)
         paths = display(pid)
         with connect(p) as db:
             db.execute("BEGIN")
             refs, _ = catalog(db, p, str(session) if session else None)
-            if key not in refs:
+            ref = refs.get(key)
+            if ref is None or not bind_target(db, p, paths, target)(ref["origin"], ref["path"]):
                 raise HTTPException(404)
-            return show_reference_paths(paths, refs[key])
+            return show_reference_paths(paths, ref)
 
     @api.patch(base + "/references/{key}")
     def review(pid: str, key: str, body: ApiReview):

@@ -422,6 +422,50 @@ def sitemap_results():
     )
 
 
+def route_tree_results():
+    path = ROOT / ".p2-local/tree-result.json"
+    if not path.exists():
+        return ""
+    r = json.loads(path.read_text())
+    rows = [
+        ("실행 화면의 전체 지도", "1,000개 이상에서 상위 가지 표시",
+         f"전체 {r['endpoints']}개 · 처음 표시한 API {r['initial']}개",
+         r["launchSelection"] and r["boundedTree"] and r["endpoints"] >= 1000),
+        ("가지 펼치기와 전체 검색", "하위 항목 추가 로드 및 깊은 API 선택",
+         "가지 더 보기 · /inventory/1000 선택", r["branchPaging"] and r["globalSearch"]),
+        ("접힌 가지의 신규 표시", "새 경로 표시 및 현재 상세·확대 유지",
+         "/warehouse/history에 새 경로 표시 · 기존 선택 유지", r["newBranch"] and r["viewportPreserved"]),
+        ("기존 API 재호출", "그래프를 유지하며 HTTP 근거만 갱신",
+         "같은 그래프에서 요청 근거 갱신", r["repeatPreserved"]),
+        ("JS 참조 연결", "함수·청크·HTTP 미관찰 표시",
+         "detail-chunk.js · exportItems() · HTTP 미관찰", r["javascriptEvidence"]),
+    ]
+    return "<h2>실행 화면의 대형 경로 지도</h2><p>" + escape(r["browser"]) + "</p>" + table(
+        ["시험", "기대값", "실제값", "판정"],
+        [(a, b, c, "통과" if d else "실패") for a, b, c, d in rows],
+    )
+
+
+def nextjs_results():
+    path = ROOT / ".p2-local/nextjs-result.json"
+    if not path.exists():
+        return ""
+    r = json.loads(path.read_text())
+    rows = [
+        ("직접 호출", "압축 청크의 정적 호출과 HTTP 연결",
+         "직접 호출식 · HTTP 관찰" if r["direct"] else "직접 호출 연결 미확인", r["direct"]),
+        ("JS에서만 발견한 경로", "HTTP 미관찰 후보로 표시",
+         "미관찰 후보 표시" if r["jsOnly"] else "후보 미표시", r["jsOnly"]),
+        ("공통 함수 호출", "HTTP 관찰 및 정적 추적 가능 범위 표시",
+         "정적 경로 확인" if r["wrapperStatic"] else "HTTP 관찰 · 동적 주소 미해결",
+         r["wrapperHttp"] and (r["wrapperStatic"] or r["dynamicUnresolved"])),
+    ]
+    return f"<h2>Next.js App Router 압축 배포</h2><p>분석한 배포 청크 {r['chunks']}개</p>" + table(
+        ["시험", "기대값", "실제값", "판정"],
+        [(a, b, c, "통과" if d else "실패") for a, b, c, d in rows],
+    )
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix="webmap-report-") as tmp:
         folder = Path(tmp)
@@ -494,6 +538,8 @@ def run():
         doc += p4_results()
         doc += p5_results()
         doc += sitemap_results()
+        doc += route_tree_results()
+        doc += nextjs_results()
         doc += "<h2>파일별 수집 결과</h2><p>합성 요청을 수집기에 넣은 뒤 임시 SQLite에서 직접 센 결과입니다.</p>"
         doc += table(
             ["입력", "기대값", "실제 DB 조회", "결과"],

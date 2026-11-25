@@ -1,8 +1,8 @@
 // 격리된 WSL Chrome과 p2_site.py --audit 전용 수용 시험.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const base = "http://127.0.0.1:8766";
-const debug = "http://127.0.0.1:9230";
+const base = process.env.WEBMAP_P2_BASE || "http://127.0.0.1:8766";
+const debug = process.env.WEBMAP_P2_DEBUG || "http://127.0.0.1:9230";
 const local = ".p2-local";
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 

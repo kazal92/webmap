@@ -24,12 +24,13 @@ const fieldLabels={browser_event_id:"브라우저 이벤트 ID",browser_event:"�
 const layer={PROJECT:0,ORIGIN:1,FEATURE:2,PAGE:3,UI_ACTION:4,BROWSER_REQUEST:5,FLOW_OBSERVATION:6,
   FLOW_CANDIDATE:6,ENDPOINT:7,PARAMETER:8,JS_ASSET:2,JS_FUNCTION:3,PATH_CANDIDATE:5};
 let graph,dataset={nodes:[],edges:[],tree:[]},display=dataset,offset=0,revision=0;
-let mapSignature, sitemapSignature, activityRows, activityBusy=false, mapBusy=false;
+let mapSignature, sitemapSignature, pathGraphSignature, activityRows, activityBusy=false, mapBusy=false;
 let selectedRequest, refreshSelected, focusedEndpoint;
 let sessionCards, lastCardSession="";
 const base=()=>"/api/v1/projects/"+encodeURIComponent(el("project").value);
 let projectOptions=[], projectReady="", projectChoice=0, targetUrl="";
 let selectionMode=false, sitemapOffset=0, searchTimer, lastSummaryHasRequests=false;
+let pathSearchLimit=50;
 const SITE_PAGE_SIZE=100;
 const summaryOnly=()=>selectionMode&&!targetUrl&&!el("session").value;
 
@@ -42,7 +43,8 @@ function add(parent,tag,text){
   parent.append(node);
   return node;
 }
-const sitemap=new SitemapView(el("sitemap-tree"), openSitemapGroup, id=>show(()=>openSitemapEndpoint(id)));
+const sitemap=new SitemapView(el("sitemap-tree"), openSitemapGroup, id=>show(()=>openSitemapEndpoint(id)),
+  key=>show(()=>loadSitemapBranch(key)));
 const cards=new CardMapView(el("card-viewport"), inspectCard, inspectCardConnection);
 const parameterLocations={path:"경로",query:"쿼리",json:"본문(JSON)",form:"본문(폼)",multipart:"본문(멀티파트)",
   headers:"헤더",cookies:"쿠키"};
@@ -527,6 +529,37 @@ function usingSitemap(){
   return !el("session").value && el("graph-mode").value==="feature" &&
     ["all","observed"].includes(el("category").value);
 }
+function usingRemoteSitemap(){
+  return usingSitemap() && (selectionMode || el("sitemap-js").checked);
+}
+function loadSitemapBranch(key){
+  const group=sitemap.groups.get(key);
+  if(!group || !sitemap.remote) return;
+  const visible=group.groups.length+group.endpoints.length;
+  sitemap.branchLimits.set(key,Math.max(visible,sitemap.branchLimits.get(key)||0)+SITEMAP_DRAW_LIMIT);
+  sitemap.revealGraphSelection(group);
+  return refresh(true);
+}
+function inspectSitemapReference(item){
+  clearEvidence();
+  const panel=el("evidence");
+  panel.replaceChildren();
+  add(panel,"strong",item.method+" "+item.path);
+  const details=add(panel,"div");
+  let last;
+  refreshSelected=async()=>{
+    const ref=await request(withTarget(base()+"/map/references/"+encodeURIComponent(item.reference_key)));
+    if(!details.isConnected) return;
+    const stamp=JSON.stringify(ref);
+    if(stamp===last) return;
+    last=stamp;
+    details.replaceChildren();
+    const hasCall=ref.evidence.some(entry=>entry.kind==="STATIC_REFERENCE");
+    add(details,"p",hasCall?"JS 호출식 확인":"경로 참조 · 호출식 미확인");
+    showReference(details,ref);
+  };
+  return refreshSelected();
+}
 function usingCards(){
   return el("graph-mode").value==="cards" && !focusedEndpoint &&
     ["all","observed"].includes(el("category").value);
@@ -541,18 +574,33 @@ async function showCardSource(session){
   return refresh();
 }
 function switchToSitemap(){
-  const changed=!usingSitemap()||el("category").value!=="all";
+  if(usingSitemap()) return false;
   el("session").value="";
   el("category").value="all";
   el("graph-mode").value="feature";
   focusedEndpoint=null;
   offset=0;
-  return changed;
+  return true;
+}
+function markSitemapItem(item, changed){
+  const id=sitemapGraphId(item);
+  const visible=el("category").value!=="observed" || item.observations>0;
+  if(visible) sitemap.revealGraphSelection(item);
+  if(changed){
+    drawTree();
+    drawGraph();
+  }else if(visible && !graph?.getElementById(id).length){
+    drawGraph(true);
+  }
+  graph?.elements().unselect();
+  const selected=graph?.getElementById(id);
+  if(item.key && sitemap.remote && !sitemap.isNew(item)) selected?.data({caption:item.label,multiline:false});
+  selected?.select();
 }
 function openSitemapGroup(key){
+  const group=sitemap.groups.get(key);
+  if(!group) return;
   if(usingCards()){
-    const group=sitemap.groups.get(key);
-    if(!group) return;
     sitemap.selectGroup(key);
     el("search").value=group.parent?group.path:group.origin;
     if(el("session").value) void show(()=>showCardSource(""));
@@ -562,12 +610,17 @@ function openSitemapGroup(key){
   const changed=switchToSitemap();
   sitemap.selectGroup(key);
   clearEvidence();
-  drawTree();
-  drawGraph();
+  markSitemapItem(group,changed);
   if(changed) void show(()=>refresh(true));
 }
 async function openSitemapEndpoint(id){
-  if(!sitemap.endpoints.has(id)) return;
+  let endpoint=sitemap.endpoints.get(id);
+  if(!endpoint && usingRemoteSitemap()){
+    if(!await refresh(true,id)) return;
+    id=sitemap.resolvedSelection??id;
+    endpoint=sitemap.endpoints.get(id);
+  }
+  if(!endpoint) return;
   if(usingCards()){
     const root=base();
     if(!cards.byApi.has("api:"+id)){
@@ -580,14 +633,15 @@ async function openSitemapEndpoint(id){
     return;
   }
   const changed=switchToSitemap();
-  const previous=sitemap.activeGroup;
   sitemap.selectEndpoint(id);
-  drawTree();
-  drawGraph(!changed&&previous===sitemap.activeGroup);
-  focus("ENDPOINT:"+id);
+  markSitemapItem(endpoint,changed);
+  if(endpoint.reference_key) await inspectSitemapReference(endpoint);
+  else inspect(sitemapEndpointNode(endpoint));
   if(changed) void show(()=>refresh(true));
 }
 function drawGraph(preserve=false){
+  el("sitemap-js-option").hidden=!usingSitemap()||el("category").value!=="all";
+  el("path-search-results").hidden=!usingRemoteSitemap()||!el("search").value.trim();
   const cardMode=usingCards();
   el("card-controls").hidden=el("card-viewport").hidden=!cardMode;
   el("graph").hidden=el("graph-paging").hidden=cardMode;
@@ -614,16 +668,20 @@ function drawGraph(preserve=false){
     el("graph-scope").textContent=count+(sessionCards?.truncated?" · 첫 20,000개 세션 이벤트 표시":"");
     return;
   }
+  const inventory=usingSitemap();
+  const compact=Boolean(el("session").value && dataset.tree.length && el("graph-mode").value==="feature");
+  const nextDisplay=inventory?sitemap.graphData(el("category").value==="observed"):compact?featureGraph(featureRows()):dataset;
+  const signature=inventory?JSON.stringify(nextDisplay):null;
+  if(preserve && graph && inventory && pathGraphSignature===signature) return;
+  pathGraphSignature=signature;
   const viewport=preserve&&graph?{pan:{...graph.pan()},zoom:graph.zoom(),
     selected:graph.$(":selected").map(x=>x.id()),positions:new Map(graph.nodes().map(n=>[n.id(),{...n.position()}]))}:null;
   graph?.destroy();graph=null;
   el("graph").replaceChildren();
-  const inventory=usingSitemap();
   el("graph-legend").hidden=inventory;
-  const compact=Boolean(el("session").value && dataset.tree.length && el("graph-mode").value==="feature");
-  display=inventory?sitemap.graphData(el("category").value==="observed"):compact?featureGraph(featureRows()):dataset;
+  display=nextDisplay;
   el("graph-scope").textContent=inventory
-    ? display.nodes.length?display.nodes[0].label+" · "+display.shown+" / "+display.total+"개 그룹·API 표시":""
+    ? display.total?"경로 노드 "+display.shown+" / "+display.total+"개 표시":""
     : compact?"선택한 세션의 화면·동작·요청":"상세 근거 표시";
   drawPageControls();
   if(typeof cytoscape!=="function"){
@@ -635,34 +693,37 @@ function drawGraph(preserve=false){
     return;
   }
   const compactLayers={FEATURE:0,PAGE:1,UI_ACTION:2,ENDPOINT:3,BROWSER_REQUEST:3};
+  const positions=inventory?sitemapGraphPositions(display,viewport?.positions):viewport?.positions;
   const offsets=new Map();
-  const occupied=new Set(display.nodes.map(n=>viewport?.positions.get(n.id)).filter(Boolean)
+  const occupied=new Set(display.nodes.map(n=>positions?.get(n.id)).filter(Boolean)
     .map(pos=>pos.x+":"+pos.y));
   graph=cytoscape({
     container:el("graph"),minZoom:.15,maxZoom:2,
     elements:[
       ...display.nodes.map(n=>{
-        const row=inventory?n.level:(compact?compactLayers:layer)[n.kind]??0;
-        let position=viewport?.positions.get(n.id);
+        let position=positions?.get(n.id);
         if(!position){
+          const row=(compact?compactLayers:layer)[n.kind]??0;
           let column=offsets.get(row)||0;
-          const slot=col=>inventory&&row>0
-            ? {x:(col%4-1.5)*235,y:100+Math.floor(col/4)*90}
-            : {x:col*235,y:row*100};
+          const slot=col=>({x:col*235,y:row*100});
           position=slot(column);
           while(occupied.has(position.x+":"+position.y)) position=slot(++column);
           offsets.set(row,column+1);
         }
-        return {group:"nodes",data:{id:n.id,label:n.label,caption:n.caption||n.label,kind:n.kind},position};
+        return {group:"nodes",data:{id:n.id,label:n.label,caption:n.caption||n.label,kind:n.kind,
+          multiline:(n.caption||"").includes("\n")},position,
+          selectable:n.kind!=="SITEMAP_MORE"};
       }),
       ...display.edges.map(e=>({group:"edges",data:{...e,label:edgeLabels[e.kind]||""}}))
     ],
     layout:{name:"preset",fit:!viewport,padding:28},
     style:[
-      {selector:"node",style:{"label":"data(caption)","text-valign":"center","text-halign":"center","text-wrap":inventory?"wrap":"ellipsis","text-max-width":174,
+      {selector:"node",style:{"label":"data(caption)","text-valign":"center","text-halign":"center","text-wrap":"ellipsis","text-max-width":174,
         "background-color":"#e4eff3","border-width":1,"border-color":"#658899","width":190,"height":38,"shape":"round-rectangle","font-size":13,"color":"#173044"}},
       {selector:'node[kind="PATH_GROUP"],node[kind="ORIGIN"]',style:{"background-color":"#e3eaf7","border-color":"#6784ac"}},
       {selector:'node[kind="ENDPOINT"]',style:{"background-color":"#dbf0df","border-color":"#4e8761"}},
+      {selector:'node[kind="SITEMAP_MORE"]',style:{"background-color":"#f5f8fc","border-color":"#8196ad","border-style":"dashed"}},
+      {selector:"node[?multiline]",style:{"text-wrap":"wrap","height":54}},
       {selector:'node[kind="JS_ASSET"],node[kind="JS_FUNCTION"],node[kind="PATH_CANDIDATE"]',style:{"background-color":"#eee9f9","border-color":"#7e68a8"}},
       {selector:'node[kind="FLOW_CANDIDATE"]',style:{"background-color":"#fff3db","border-color":"#ba8a37"}},
       {selector:"edge",style:{"width":1.8,"line-color":"#557b8a","target-arrow-color":"#557b8a","target-arrow-shape":"triangle","curve-style":"bezier"}},
@@ -680,8 +741,15 @@ function drawGraph(preserve=false){
   graph.on("tap","node",e=>{
     const node=display.nodes.find(n=>n.id===e.target.id());
     if(inventory){
-      if(node.facts.group_key) openSitemapGroup(node.facts.group_key);
-      else openSitemapEndpoint(node.facts.endpoint_id);
+      if(node.kind==="SITEMAP_MORE"){
+        if(node.facts.branch){
+          void show(()=>loadSitemapBranch(node.facts.branch));
+          return;
+        }
+        for(const id of node.facts.reveal) sitemap.graphRevealed.add(id);
+        drawGraph(true);
+      }else if(node.facts.group_key) openSitemapGroup(node.facts.group_key);
+      else void show(()=>openSitemapEndpoint(node.facts.endpoint_id));
     }else inspect(dataset.nodes.find(n=>n.id===node.id)||node);
   });
   graph.on("tap","edge",e=>{
@@ -755,7 +823,7 @@ function drawSiteSummary(sites){
   el("status").textContent=sites.some(site=>site.endpoints)?"":"선택한 사이트의 요청을 동기화하는 중입니다.";
   el("map-update").textContent="요약 반영 "+new Date().toLocaleTimeString();
 }
-async function refresh(preserve=false){
+async function refresh(preserve=false, pin=sitemap.activeEndpoint){
   if(!projectReady||projectReady!==el("project").value) return false;
   const token=++revision, root=base();
   if(summaryOnly()){
@@ -773,27 +841,43 @@ async function refresh(preserve=false){
   const indexQuery=selectionMode?new URLSearchParams({
     limit:SITE_PAGE_SIZE,offset:sitemapOffset,q:el("search").value.trim(),
   }):"";
+  const remote=usingRemoteSitemap();
+  const indexRequest=remote
+    ? request(withTarget(root+"/map/sitemap/tree"),{
+      method:"POST",headers:{"X-Webmap-Action":"sync","Content-Type":"application/json"},
+      body:JSON.stringify({
+        branches:Object.fromEntries(sitemap.branchLimits),selected:pin,group:sitemap.activeGroup,
+        q:query.get("q"),search_limit:pathSearchLimit,javascript:el("sitemap-js").checked,
+        observed:el("category").value==="observed",
+      }),
+    })
+    : request(withTarget(root+"/map/sitemap"+(indexQuery?"?"+indexQuery:"")));
   if(focusedEndpoint) graphQuery.set("focus",focusedEndpoint);
   const cardMode=usingCards(), session=el("session").value;
   const [data,overview,settings,changes,index,sessionView]=await Promise.all([
     usingSitemap()||cardMode?null:request(withTarget(root+"/map/graph?"+graphQuery)),
-    request(withTarget(root+"/map/overview?"+query)),request(root+"/map/settings"),request(root+"/changes"),request(withTarget(root+"/map/sitemap"+(indexQuery?"?"+indexQuery:""))),
+    request(withTarget(root+"/map/overview?"+query)),request(root+"/map/settings"),request(root+"/changes"),indexRequest,
     cardMode&&session?request(withTarget(root+"/map/sessions/"+encodeURIComponent(session)+"/cards")):null,
   ]);
   if(token!==revision||root!==base()) return false;
   setSummaryView(false);
-  el("site-pages").hidden=!selectionMode||!index.more&&!sitemapOffset;
+  el("site-pages").hidden=remote||!selectionMode||!index.more&&!sitemapOffset;
   el("site-previous").disabled=!sitemapOffset;
   el("site-next").disabled=!index.more;
   el("site-page").textContent="API "+(sitemapOffset/SITE_PAGE_SIZE+1)+" 페이지";
-  const next=JSON.stringify(index);
+  const next=JSON.stringify([remote,index]);
   if(next!==sitemapSignature){
     sitemapSignature=next;
-    sitemap.update(index,!selectionMode);
+    if(remote) sitemap.updateRemote(index);
+    else sitemap.update(index,!selectionMode);
   }
   dataset=data||{nodes:[],edges:[],tree:[],page_size:0,more:false};
   sessionCards=sessionView;
-  sitemap.render(el("search").value);
+  sitemap.render(remote?"":el("search").value);
+  if(remote) sitemap.renderRemoteSearch(el("path-search-results"),query.get("q"),()=>{
+    pathSearchLimit+=50;
+    void show(()=>refresh(true));
+  });
   if(!preserve){
     clearEvidence();
     if(cardMode) cards.clearSelection();
@@ -810,7 +894,7 @@ async function refresh(preserve=false){
   for(const gap of scope.gaps) add(gaps,"li",referenceLocation(gap));
   if(scope.gap_count>scope.gaps.length) add(coverage,"p","최근 분석 공백 50건 표시");
   el("metrics").replaceChildren();
-  for(const [label,count] of [[selectionMode?"이 페이지 API":"전체 API",index.endpoints.length],[selectionMode?"이 페이지 HTTP 관찰":"HTTP 관찰",index.endpoints.filter(row=>row.observations).length],["JS 참조만",overview.js_only],
+  for(const [label,count] of [[selectionMode&&!remote?"이 페이지 API":"전체 경로",index.total??index.endpoints.length],[selectionMode&&!remote?"이 페이지 HTTP 관찰":"HTTP 관찰",index.observed??index.endpoints.filter(row=>row.observations).length],["JS 참조만",overview.js_only],
     ["탐색 세션",overview.sessions],["관찰한 화면",overview.browser_pages],["검토 필요",overview.needs_review]]){
     const card=add(el("metrics"),"div");
     card.className="metric";
@@ -824,6 +908,9 @@ async function refresh(preserve=false){
   el("review-csv").href=withTarget(root+"/map/review.csv");
   const added=sitemap.latestAdditions?" · 신규 API "+sitemap.latestAdditions+"개":"";
   el("map-update").textContent="지도 반영 "+new Date().toLocaleTimeString()+added;
+  if(remote && typeof pin==="string" && sitemap.activeEndpoint===pin && Number.isInteger(index.selected)){
+    await openSitemapEndpoint(index.selected);
+  }
   return true;
 }
 function clearEvidence(){
@@ -931,7 +1018,7 @@ async function liveTick(){
   try{
     const sync=await request(root+"/sync/status");
     if(root!==base()||choice!==projectChoice) return;
-    drawSyncStatus(sync, summaryOnly()?lastSummaryHasRequests:sitemap.endpoints.size>0);
+    drawSyncStatus(sync, summaryOnly()?lastSummaryHasRequests:[...sitemap.groups.values()].some(group=>group.observations>0));
     if(summaryOnly()&&sync.last_success&&!lastSummaryHasRequests){
       el("status").textContent="선택한 사이트에서 저장된 HTTP 요청이 없습니다.";
     }
@@ -1033,6 +1120,8 @@ async function projectChanged(){
   projectReady="";
   lastSummaryHasRequests=false;
   sitemapOffset=0;
+  pathSearchLimit=50;
+  el("sitemap-js").checked=false;
   clearTimeout(searchTimer);
   el("site-summary-list").replaceChildren();
   el("site-summary").hidden=true;
@@ -1130,6 +1219,12 @@ async function applyTarget(value){
     }
     value=full?url.origin+url.pathname:url.hostname;
   }
+  if(value!==targetUrl){
+    clearTimeout(searchTimer);
+    sitemap.reset();
+    sitemapSignature=undefined;
+    pathSearchLimit=50;
+  }
   el("target-url").value=targetUrl=value;
   offset=sitemapOffset=0;
   if(selectionMode) el("search").value="";
@@ -1220,6 +1315,12 @@ el("card-fit").onclick=()=>cards.setZoom(1,true);
 el("clear-focus").onclick=()=>{focusedEndpoint=null;show(refresh);};
 el("refresh").onclick=()=>show(()=>refresh(true));
 el("search").oninput=()=>{
+  if(usingRemoteSitemap()){
+    clearTimeout(searchTimer);
+    pathSearchLimit=50;
+    searchTimer=setTimeout(()=>show(()=>refresh(true)),200);
+    return;
+  }
   if(selectionMode){
     clearTimeout(searchTimer);
     searchTimer=setTimeout(()=>{
@@ -1231,6 +1332,13 @@ el("search").oninput=()=>{
   }
   sitemap.render(el("search").value);
   if(usingCards()) cards.search(el("search").value,true);
+};
+el("sitemap-js").onchange=()=>{
+  if(!el("sitemap-js").checked && typeof sitemap.activeEndpoint==="string"){
+    clearEvidence();
+    sitemap.activeEndpoint=null;
+  }
+  show(()=>refresh(true));
 };
 el("search").onchange=()=>{
   if(selectionMode||usingSitemap()||usingCards()) return;
