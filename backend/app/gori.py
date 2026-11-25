@@ -5,6 +5,26 @@ import subprocess
 from functools import cached_property
 
 
+def list_projects():
+    try:
+        result = subprocess.run(
+            ["gori", "run", "project", "list", "--all", "--format=json"],
+            capture_output=True, timeout=10, check=True,
+        )
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict)
+            or any(not isinstance(row.get(key), str) or not row[key] for key in ("id", "name", "db_path"))
+            for row in rows
+        ):
+            raise ValueError
+        return rows
+    except FileNotFoundError:
+        raise RuntimeError("Gori 실행 파일을 찾을 수 없습니다. 설치 경로를 PATH에서 확인하세요.") from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError("Gori 프로젝트 목록을 읽지 못했습니다. 설치된 Gori 버전과 실행 상태를 확인하세요.") from None
+
+
 class Gori:
     def __init__(self, config):
         self.config = config

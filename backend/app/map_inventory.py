@@ -7,8 +7,9 @@ from .observed_schema import api_sample
 from .path_display import show_asset_path, shown
 from .store import connect
 from .sync import PARAMETER_LOCATIONS
+from .url_filter import bind_target
 
-MEMBER_IDS = "SELECT id FROM current_routes WHERE origin=? AND method=? AND canonical=?"
+MEMBER_IDS = "SELECT id FROM current_routes WHERE origin=? AND method=? AND canonical=? AND webmap_target(origin,path)"
 MAX_CALLERS = 40
 PARAMETER_ORDER = {
     key: rank
@@ -18,8 +19,9 @@ PARAMETER_ORDER = {
 }
 
 
-def sitemap_index(p, paths):
+def sitemap_index(p, paths, target=None):
     with connect(p) as db:
+        bind_target(db, p, paths, target)
         data = db.execute(
             """WITH counts AS (
                 SELECT ep,sum(gen=? AND missing=0) observations,
@@ -30,17 +32,21 @@ def sitemap_index(p, paths):
                 WHERE r.version = (SELECT max(version) FROM route_overrides WHERE path=r.path)
                   AND r.label<>'' AND r.label NOT LIKE '/%'
             )
-            SELECT min(e.id) id,e.origin,e.method,e.canonical,
+            SELECT CASE WHEN ? THEN min(e.id) ELSE
+                   (SELECT min(r.id) FROM current_routes r WHERE
+                   (r.origin,r.method,r.canonical)=(e.origin,e.method,e.canonical)) END id,
+                   e.origin,e.method,e.canonical,
                    min(e.first_seen) first_seen,max(e.last_seen) last_seen,
                    coalesce(sum(c.observations),0) observations,
                    CASE WHEN count(DISTINCT l.label)=1 THEN min(l.label) END label
             FROM current_routes e JOIN counts c ON c.ep=e.id LEFT JOIN labels l ON l.path=e.path
+            WHERE webmap_target(e.origin,e.path)
             GROUP BY e.origin,e.method,e.canonical HAVING max(c.has_http)=1
             ORDER BY e.origin,e.canonical,e.method""",
-            (p.generation,),
+            (p.generation, target is None),
         ).fetchall()
     return {
-        "origins": sorted(p.origins),
+        "origins": sorted(org for org in p.origins if target is None or target.includes_origin(org)),
         "endpoints": [
             dict(r, path=shown(paths, r["origin"], r["canonical"])) for r in data
         ],
@@ -103,9 +109,10 @@ def parameter_details(db, key, schema):
     return parameters, filtered
 
 
-def endpoint_detail(p, eid, paths):
+def endpoint_detail(p, eid, paths, target=None):
     with connect(p) as db:
         db.execute("BEGIN")
+        matches = bind_target(db, p, paths, target)
         ep, key = route(db, eid)
         members = all_rows(
             db,
@@ -114,7 +121,9 @@ def endpoint_detail(p, eid, paths):
                 ORDER BY e.path""",
             key,
         )
-        sample = api_sample(db, p, key[0], ep["path"], key[1])
+        if not members:
+            raise HTTPException(404)
+        sample = api_sample(db, p, key[0], ep["path"], key[1]) if matches(key[0], ep["path"]) else None
         if sample is None:
             for member in members:
                 sample = api_sample(db, p, key[0], member["path"], key[1])
@@ -163,21 +172,25 @@ def endpoint_detail(p, eid, paths):
     }
 
 
-def endpoint_callers(p, eid, session, paths):
+def endpoint_callers(p, eid, session, paths, target=None):
     with connect(p) as db:
         db.execute("BEGIN")
+        matches = bind_target(db, p, paths, target)
         ep, key = route(db, eid)
         org, method, canonical = key
         refs, _ = catalog(db, p, session)
         targets = [
             r["path"]
             for r in db.execute(
-                "SELECT path FROM current_routes WHERE (origin,method,canonical)=(?,?,?) ORDER BY path",
+                """SELECT path FROM current_routes WHERE (origin,method,canonical)=(?,?,?)
+                   AND webmap_target(origin,path) ORDER BY path""",
                 key,
             )
         ]
+        if not targets:
+            raise HTTPException(404)
         javascript = []
-        review_key = reference_key(org, ep["path"], method)
+        review_key = reference_key(org, ep["path"], method) if matches(org, ep["path"]) else None
         if review_key not in refs:
             review_key = None
         for path in targets:

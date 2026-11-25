@@ -7,6 +7,7 @@ __pycache__/
 *.egg-info/
 build/
 projects/
+gori-projects/
 *.sqlite
 *.sqlite3
 *.sqlite-wal

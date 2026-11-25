@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import os
 import re
 import tomllib
 from dataclasses import dataclass
@@ -40,6 +41,9 @@ class Project:
     def path(self, path, secret):
         if path in self.unmasked_paths:
             return path
+        return self.masked_path(path, secret)
+
+    def masked_path(self, path, secret):
         return (
             "/".join(
                 s
@@ -87,6 +91,15 @@ def read_config(path):
     return tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def config_location():
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        config, port = base / "PentestMap" / "config.toml", 8877
+    else:
+        config, port = Path.home() / ".local" / "share" / "webmap" / "config.toml", 8765
+    return Path(os.environ.get("WEBMAP_CONFIG") or config).expanduser(), port
+
+
 def server_settings(path):
     server = read_config(path).get("server", {})
     if not isinstance(server, dict):
@@ -112,9 +125,9 @@ def browser_token(path):
     return token
 
 
-def load(path):
+def load(path, *, allow_empty=False):
     file = Path(path).resolve()
-    items = read_config(file)["projects"]
+    items = read_config(file).get("projects", [])
     projects = {}
     for p in items:
         pid = p["id"]
@@ -180,7 +193,7 @@ def load(path):
             or abs(cfg.correlation_offset_ms) > 60000
         ):
             raise ValueError("프로젝트 설정 범위 오류")
-    if not projects or {p.db.resolve() for p in projects.values()} & {
+    if (not projects and not allow_empty) or {p.db.resolve() for p in projects.values()} & {
         p.source for p in projects.values()
     }:
         raise ValueError("프로젝트 또는 DB 경로 오류")

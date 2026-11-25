@@ -1,23 +1,11 @@
-import os
-from pathlib import Path
-
 import uvicorn
 
 from .main import create_app
-from .settings import server_port
+from .settings import config_location, server_port
 
 
 def main():
-    if os.name == "nt":
-        local = Path(
-            os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
-        )
-        default_config = local / "PentestMap" / "config.toml"
-        default_port = 8877
-    else:
-        default_config = Path.home() / ".local" / "share" / "webmap" / "config.toml"
-        default_port = 8765
-    config = Path(os.environ.get("WEBMAP_CONFIG") or default_config).expanduser()
+    config, default_port = config_location()
     try:
         port = server_port(config, default_port)
         app = create_app(config)

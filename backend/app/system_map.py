@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from .map_cards import session_cards
+from .url_filter import bind_target, parse_target
 from .map_inventory import endpoint_callers, sitemap_index
 from .map_references import catalog, reference_key
 from .path_display import (
@@ -212,6 +213,8 @@ def session_graph(db, p, g, root, sid, category, q, offset, paths):
         WHERE (instr(json_extract(data.payload,'$.path'),?)>0
         OR EXISTS (SELECT 1 FROM json_each(?) a WHERE json_extract(a.value,'$[0]')=ep.origin
             AND json_extract(a.value,'$[1]')=ep.path AND f.gen=data.gen AND f.missing=0))
+        AND webmap_target(json_extract(data.payload,'$.origin'),CASE WHEN f.gen=? AND f.missing=0
+            THEN ep.path ELSE json_extract(data.payload,'$.path') END)
         AND (?='all' OR (?='observed' AND data.fid IS NOT NULL AND f.missing=0 AND data.gen=?)
         OR (?='unmatched' AND data.state IN ('AMBIGUOUS','UNMATCHED','REJECTED','UNPROCESSED','STALE_REVIEW'))
         OR (?='unknown-method' AND json_extract(data.payload,'$.method') IS NULL)
@@ -223,6 +226,7 @@ def session_graph(db, p, g, root, sid, category, q, offset, paths):
             p.generation,
             q,
             search_aliases(paths, q),
+            p.generation,
             category,
             category,
             p.generation,
@@ -393,12 +397,15 @@ def session_graph(db, p, g, root, sid, category, q, offset, paths):
     return len(rows) > PAGE_SIZE, tree
 
 
-def inventory_graph(db, p, g, root, category, query, offset, paths, focus=None):
+def inventory_graph(db, p, g, root, category, query, offset, paths, focus=None, target=None):
     if category in {"unmatched", "ai-suggested"}:
         return False
     if focus is not None:
         rows = db.execute(
-            "SELECT * FROM current_routes WHERE id=?", (focus,)
+            """SELECT e.* FROM current_routes e WHERE e.id=? AND (? OR EXISTS(
+                SELECT 1 FROM current_routes r WHERE (r.origin,r.method,r.canonical)=(e.origin,e.method,e.canonical)
+                AND webmap_target(r.origin,r.path)))""",
+            (focus, target is None),
         ).fetchall()
         if not rows:
             raise HTTPException(404)
@@ -407,6 +414,8 @@ def inventory_graph(db, p, g, root, category, query, offset, paths, focus=None):
             """SELECT e.* FROM inventory_http e WHERE (instr(e.path,?)>0 OR EXISTS(
       SELECT 1 FROM json_each(?) a WHERE json_extract(a.value,'$[0]')=e.origin
       AND json_extract(a.value,'$[1]')=e.path))
+      AND (? OR EXISTS (SELECT 1 FROM current_routes r WHERE
+        (r.origin,r.method,r.canonical)=(e.origin,e.method,e.path) AND webmap_target(r.origin,r.path)))
       AND (? IN ('all','observed','stale'))
       AND (?<>'stale' OR NOT EXISTS(SELECT 1 FROM current_routes r JOIN flows f ON f.ep=r.id
           WHERE r.origin=e.origin AND r.method=e.method AND r.canonical=e.path AND f.gen=? AND f.missing=0))
@@ -414,6 +423,7 @@ def inventory_graph(db, p, g, root, category, query, offset, paths, focus=None):
             (
                 query,
                 search_aliases(paths, query),
+                target is None,
                 category,
                 category,
                 p.generation,
@@ -430,6 +440,7 @@ def inventory_graph(db, p, g, root, category, query, offset, paths, focus=None):
         f = db.execute(
             """SELECT f.*,r.origin,r.method,r.path,r.first_seen FROM current_routes r
                          JOIN flows f ON f.ep=r.id WHERE r.origin=? AND r.method=? AND r.canonical=?
+                         AND webmap_target(r.origin,r.path)
                          ORDER BY (f.gen=? AND f.missing=0) DESC,f.stamp DESC,f.fid DESC LIMIT 1""",
             (
                 e["origin"],
@@ -595,24 +606,26 @@ def attach_javascript(db, p, g, root):
 
 
 def graph_data(
-    p, session=None, category="all", query="", offset=0, paths=None, focus=None
+    p, session=None, category="all", query="", offset=0, paths=None, focus=None, target=None
 ):
     paths = paths or {}
     g = Graph()
     root = g.node("PROJECT", p.id, p.id)
     with connect(p) as db:
         db.execute("BEGIN")
+        matches = bind_target(db, p, paths, target)
         tree = []
         js_more = False
         if focus is not None:
-            more = inventory_graph(db, p, g, root, "all", "", 0, paths, focus)
+            more = inventory_graph(db, p, g, root, "all", "", 0, paths, focus, target)
             js_more = attach_javascript(db, p, g, root)
         elif category in {"js-only", "js-references", "unknown-method"}:
             refs, _ = catalog(db, p, session)
             scoped = [
                 r
                 for r in refs.values()
-                if (query in shown(paths, r["origin"], r["path"]) or query in r["path"])
+                if matches(r["origin"], r["path"])
+                and (query in shown(paths, r["origin"], r["path"]) or query in r["path"])
                 and (
                     r["js_only"]
                     if category == "js-only"
@@ -666,7 +679,7 @@ def graph_data(
                     db, p, g, root, session, category, query, offset, paths
                 )
             else:
-                more = inventory_graph(db, p, g, root, category, query, offset, paths)
+                more = inventory_graph(db, p, g, root, category, query, offset, paths, target=target)
             js_more = attach_javascript(db, p, g, root)
         if paths:
             restored = set()
@@ -695,16 +708,19 @@ def graph_data(
         )
 
 
-def overview(p, query="", session=None, paths=None):
+def overview(p, query="", session=None, paths=None, target=None):
     paths = paths or {}
     with connect(p) as db:
         db.execute("BEGIN")
-        total = db.execute("SELECT count(*) FROM inventory_http").fetchone()[0]
+        matches = bind_target(db, p, paths, target)
+        total = db.execute("""SELECT count(*) FROM (SELECT 1 FROM current_routes
+            WHERE webmap_target(origin,path) GROUP BY origin,method,canonical)""").fetchone()[0]
         refs, scope = catalog(db, p, session)
         js_only = sum(
             r["js_only"]
             for r in refs.values()
-            if query in r["path"] or query in shown(paths, r["origin"], r["path"])
+            if matches(r["origin"], r["path"])
+            and (query in r["path"] or query in shown(paths, r["origin"], r["path"]))
         )
         scope["gap_count"] = len(scope["gaps"])
         scope["gaps"] = scope["gaps"][:50]
@@ -823,17 +839,17 @@ def router(project, display):
         return FileResponse(APP / "map-cards.css", media_type="text/css")
 
     @api.get(base + "/sessions/{sid}/cards")
-    def cards(pid: str, sid: UUID):
-        return session_cards(project(pid), str(sid), display(pid))
+    def cards(pid: str, sid: UUID, target=Depends(parse_target)):
+        return session_cards(project(pid), str(sid), display(pid), target)
 
     @api.get(base + "/sitemap")
-    def sitemap(pid: str):
-        return sitemap_index(project(pid), display(pid))
+    def sitemap(pid: str, target=Depends(parse_target)):
+        return sitemap_index(project(pid), display(pid), target)
 
     @api.get(base + "/sitemap/{eid}/calls")
-    def callers(pid: str, eid: int, session: UUID | None = None):
+    def callers(pid: str, eid: int, session: UUID | None = None, target=Depends(parse_target)):
         return endpoint_callers(
-            project(pid), eid, str(session) if session else None, display(pid)
+            project(pid), eid, str(session) if session else None, display(pid), target
         )
 
     @api.get("/map/cytoscape.js")
@@ -859,6 +875,7 @@ def router(project, display):
         q: str = Query("", max_length=200),
         offset: int = Query(0, ge=0),
         focus: int | None = Query(None, ge=1),
+        target=Depends(parse_target),
     ):
         p = project(pid)
         return graph_data(
@@ -869,14 +886,16 @@ def router(project, display):
             offset,
             display(pid),
             focus,
+            target,
         )
 
     @api.get(base + "/overview")
     def stats(
-        pid: str, q: str = Query("", max_length=200), session: UUID | None = None
+        pid: str, q: str = Query("", max_length=200), session: UUID | None = None,
+        target=Depends(parse_target),
     ):
         return overview(
-            project(pid), q, str(session) if session else None, display(pid)
+            project(pid), q, str(session) if session else None, display(pid), target
         )
 
     @api.get(base + "/actions/{session}/{event_id}")
@@ -953,7 +972,7 @@ def router(project, display):
         }
 
     @api.get(base + "/review.csv")
-    def review_export(pid: str):
+    def review_export(pid: str, target=Depends(parse_target)):
         p = project(pid)
         stream = io.StringIO()
         writer = csv.writer(stream)
@@ -971,11 +990,12 @@ def router(project, display):
             ]
         )
         with connect(p) as db:
+            matches = bind_target(db, p, {}, target)
             refs, _ = catalog(db, p)
             for ref in sorted(
                 refs.values(), key=lambda r: (r["origin"], r["path"], r["method"] or "")
             ):
-                if ref["reviewed_at"] is None:
+                if ref["reviewed_at"] is None or not matches(ref["origin"], ref["path"]):
                     continue
                 latest = db.execute(
                     """SELECT f.fid FROM flows f JOIN endpoints e ON e.id=f.ep
@@ -1011,14 +1031,17 @@ def router(project, display):
         )
 
     @api.get(base + "/inventory.csv")
-    def export(pid: str):
+    def export(pid: str, target=Depends(parse_target)):
         p = project(pid)
         stream = io.StringIO()
         writer = csv.writer(stream)
         writer.writerow(["origin", "method", "path", "first_seen", "last_seen"])
         with connect(p) as db:
+            bind_target(db, p, {}, target)
             for row in db.execute(
-                "SELECT origin,method,path,first_seen,last_seen FROM inventory_http ORDER BY origin,path,method"
+                """SELECT origin,method,canonical,min(first_seen),max(last_seen) FROM current_routes
+                   WHERE webmap_target(origin,path) GROUP BY origin,method,canonical
+                   ORDER BY origin,canonical,method"""
             ):
                 writer.writerow([csv_value(v) for v in row])
         return Response(

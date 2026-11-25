@@ -22,9 +22,15 @@ export WEBMAP_CONFIG=~/.local/share/webmap/config.toml
 
 브라우저에서 http://127.0.0.1:8765 를 열면 로그인 없이 접속한다. 기본 60초 간격으로 History를 조회하고 기본 300초마다 전체 History와 참조 자료를 재조정한다. 수동 동기화는 즉시 재조정한다. 열린 탭은 5초마다 목록을 갱신한다. 행을 선택하면 허용한 파라미터와 최근 근거를 확인할 수 있다. JS 전용 경로는 UNKNOWN으로 표시한다. React·그래프는 후속 단계로 두고 P1 화면은 FastAPI에서 직접 제공한다.
 
-## Windows PowerShell에서 실행
+## Windows에서 실행
 
-Windows용 Python 3.12 이상과 `gori.exe`가 필요하다. 같은 PowerShell에서 `py -3 --version`과 `Get-Command gori`로 확인한다. 저장소 루트에서 `requirements.txt`의 실행 패키지를 설치하고, 로컬 설정을 처음 한 번 만든다.
+Windows용 Python 3.12 이상과 PATH에 등록된 `gori.exe`를 준비하고, 저장소 루트의 `start-windows.cmd`를 더블클릭한다. 필요한 Python 패키지는 프로젝트의 가상환경에 설치하고, 기본 주소인 [시스템 지도](http://127.0.0.1:8877/map)를 브라우저에서 연다. 첫 실행 때 기본 포트가 사용 중이면 빈 포트를 찾아 설정에 저장한다.
+
+상단 **Gori 프로젝트**에서 기존 프로젝트를 선택한다. 수동 설정이 있으면 같은 Gori DB의 설정을 사용한다. 처음 연결하는 프로젝트는 **허용 사이트**에 승인된 Origin을 쉼표로 구분해 입력한다. 예를 들어 `https://shop.example.test, https://admin.example.test`를 지정한다. Gori에서 새로 만든 프로젝트는 **목록 새로고침**으로 표시한다. 자동 발견을 사용한 프로젝트의 허용 사이트는 로컬 설정 폴더에 저장된다.
+
+**대상 URL**에 호스트 또는 전체 URL을 넣고 적용하면 카드 지도, 사이트맵, 최근 요청에 함께 반영된다. `https://shop.example.test/api/`는 같은 스킴·호스트·포트의 `/api` 아래 기록을 찾는다. **초기화**로 선택한 프로젝트의 전체 허용 기록을 본다. 기본 카드 지도는 Node.js 설치 없이 사용할 수 있다.
+
+### PowerShell에서 수동으로 실행
 
 ```powershell
 py -3 -m pip install -r .\requirements.txt
@@ -44,7 +50,7 @@ notepad.exe $configFile
 py -3 -m backend.app
 ```
 
-같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 아래 P2 안내에 따라 로컬 설정에 등록 키를 넣는다.
+같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·상세 관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 아래 P2 안내에 따라 로컬 설정에 등록 키를 넣는다.
 
 ## 동기화와 복구
 

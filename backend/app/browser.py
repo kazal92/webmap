@@ -164,7 +164,7 @@ def router(project, projects, display, token):
                 "unmasked_paths": sorted(p.unmasked_paths),
                 "labels": p.browser_labels,
             }
-            for p in projects.values()
+            for p in projects.copy().values()
         ]
 
     @api.post("/api/v1/ingest/browser/events", dependencies=[Depends(extension)])

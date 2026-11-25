@@ -59,7 +59,8 @@ details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-
 <h1>시스템 지도</h1>
 <section class="metrics" id="metrics" aria-label="프로젝트 요약"></section>
 <div class="toolbar">
-<label>프로젝트<select id="project"></select></label>
+<label>Gori 프로젝트<select id="project"></select></label>
+<button id="project-list-refresh" type="button" hidden>목록 새로고침</button>
 <label>세션<select id="session"></select></label>
 <label>그래프 범위<select id="category">
 <option value="all">전체</option><option value="observed">HTTP 관찰</option><option value="js-only">JS 참조만</option>
@@ -71,6 +72,19 @@ details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-
 <a id="csv" href="#">CSV 내보내기</a>
 <a id="review-csv" href="#">검토 목록 내보내기</a>
 </div>
+<div class="toolbar">
+<form id="target-filter">
+<label>대상 URL <input id="target-url" type="text" maxlength="2048" placeholder="https://example.test/api/"></label>
+<button type="submit">적용</button>
+<button id="target-clear" type="button">초기화</button>
+</form>
+<button id="scope-edit" type="button" hidden>허용 사이트 설정</button>
+</div>
+<form id="project-scope" class="panel" hidden>
+<label>허용 사이트 <input id="scope-origins" type="text" required placeholder="https://shop.example.test, https://admin.example.test"></label>
+<button type="submit">저장하고 연결</button>
+</form>
+<p id="project-status" class="muted" role="status"></p>
 <p id="status" class="muted" role="status"></p>
 <p id="activity-summary" role="status"></p>
 <p id="map-update" class="muted" role="status"></p>

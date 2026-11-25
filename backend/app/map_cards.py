@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from .correlation import request_key
 from .path_display import shown
 from .store import connect
+from .url_filter import bind_target
 
 SESSION_LIMIT = 20000
 STATIC_RESOURCES = {"script", "stylesheet", "image", "font", "media"}
@@ -18,29 +19,29 @@ def response_key(event):
     return (*request_key(event), event["origin"], event.get("method"), event["path"])
 
 
-def session_cards(project, sid, paths):
+def session_cards(project, sid, paths, target=None):
     with connect(project) as db:
         db.execute("BEGIN")
+        bind_target(db, project, paths, target)
         session = db.execute(
             "SELECT feature FROM browser_sessions WHERE id=?", (sid,)
         ).fetchone()
         if not session:
             raise HTTPException(404)
         rows = db.execute(
-            """WITH recorded AS (
-                SELECT id,kind,at,sequence,payload FROM browser_events
-                WHERE session=? ORDER BY at,sequence LIMIT ?
-            )
-            SELECT e.payload,c.payload correlation,f.gen,f.source,f.fid,f.stamp,f.status,
+            """SELECT e.payload,c.payload correlation,f.gen,f.source,f.fid,f.stamp,f.status,
                    f.missing,f.pending,ep.path original_path,ep.canonical,i.id endpoint_id
-            FROM recorded e LEFT JOIN correlations c ON c.request=e.id AND c.session=?
+            FROM browser_events e LEFT JOIN correlations c ON c.request=e.id AND c.session=e.session
             LEFT JOIN flows f ON f.fid=json_extract(c.payload,'$.selected.fid')
                 AND f.source=json_extract(c.payload,'$.selected.source')
                 AND f.gen=json_extract(c.payload,'$.selected.gen')
             LEFT JOIN current_routes ep ON ep.id=f.ep
             LEFT JOIN inventory_http i ON (i.origin,i.method,i.path)=(ep.origin,ep.method,ep.canonical)
-            ORDER BY e.at,e.sequence""",
-            (sid, SESSION_LIMIT + 1, sid),
+            WHERE e.session=? AND (e.kind<>'NETWORK_REQUEST' OR webmap_target(
+                json_extract(e.payload,'$.origin'),
+                CASE WHEN f.gen=? AND f.missing=0 THEN ep.path ELSE json_extract(e.payload,'$.path') END))
+            ORDER BY e.at,e.sequence LIMIT ?""",
+            (sid, project.generation, SESSION_LIMIT + 1),
         ).fetchall()
 
     groups, pages, actions, pending, moves = {}, {}, {}, {}, []
@@ -163,4 +164,10 @@ def session_cards(project, sid, paths):
         if key := response_key(e):
             pending[key] = request
 
+    if target:
+        for group in groups.values():
+            group["actions"] = [action for action in group["actions"] if action["requests"]]
+        groups = {gid: group for gid, group in groups.items() if group["actions"]}
+        ids = {group["id"] for group in groups.values()}
+        moves = [move for move in moves if move["from"] in ids and move["to"] in ids]
     return {"groups": list(groups.values()), "moves": moves, "truncated": len(rows) > SESSION_LIMIT}
