@@ -108,7 +108,7 @@ def parser(text, source_map):
         result = subprocess.run(
             ["node", "--max-old-space-size=192", str(FILE)],
             input=json.dumps({"text": text, "map": source_map}),
-            text=True,
+            encoding="utf-8",
             capture_output=True,
             timeout=12,
             check=True,

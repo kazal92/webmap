@@ -79,7 +79,7 @@ class Project:
 
 def load(path):
     file = Path(path).resolve()
-    items = tomllib.loads(file.read_text())["projects"]
+    items = tomllib.loads(file.read_text(encoding="utf-8-sig"))["projects"]
     projects = {}
     for p in items:
         pid = p["id"]

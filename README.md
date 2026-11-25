@@ -1,8 +1,8 @@
-# Pentest Map · P1
+# Pentest Map 2.0
 
 WSL에서 이미 캡처한 Gori 프로젝트를 로컬 API 인벤토리로 조회한다. 프로젝트마다 SQLite 파일이 하나씩 생긴다. Python 3.12 이상과 PATH에 등록된 Gori CLI가 필요하다. 정식 Gori 0.9.4와 `--since`를 지원하는 GitHub main 빌드에서 검증했다.
 
-## 실행
+## WSL에서 실행
 
 저장소 루트에서 아래와 같이 설치한다. 설정과 운영 DB는 WSL 사용자 전용 디렉터리에 둔다.
 
@@ -21,6 +21,31 @@ export WEBMAP_CONFIG=~/.local/share/webmap/config.toml
 ```
 
 브라우저에서 http://127.0.0.1:8765 를 열면 로그인 없이 접속한다. 기본 60초 간격으로 History를 조회하고 기본 300초마다 전체 History와 참조 자료를 재조정한다. 수동 동기화는 즉시 재조정한다. 열린 탭은 5초마다 목록을 갱신한다. 행을 선택하면 허용한 파라미터와 최근 근거를 확인할 수 있다. JS 전용 경로는 UNKNOWN으로 표시한다. React·그래프는 후속 단계로 두고 P1 화면은 FastAPI에서 직접 제공한다.
+
+## Windows PowerShell에서 실행
+
+Windows용 Python 3.12 이상과 `gori.exe`가 필요하다. 같은 PowerShell에서 `py -3 --version`과 `Get-Command gori`로 확인한다. 저장소 루트에서 Windows용 가상 환경과 로컬 설정을 만든다. WSL과 Windows를 같은 체크아웃에서 번갈아 사용할 경우 각 운영체제용 가상 환경 경로를 사용한다.
+
+```powershell
+py -3 -m venv .venv-win
+.\.venv-win\Scripts\python.exe -m pip install -e .\backend
+
+$configDir = Join-Path $env:LOCALAPPDATA 'PentestMap'
+New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+$env:WEBMAP_CONFIG = Join-Path $configDir 'config.toml'
+if (-not (Test-Path $env:WEBMAP_CONFIG)) {
+    Copy-Item .\config.windows.example.toml $env:WEBMAP_CONFIG
+}
+notepad.exe $env:WEBMAP_CONFIG
+```
+
+`gori_db`에 Windows Gori가 실제로 사용하는 프로젝트 DB의 전체 경로를, `origins`에 탐색할 사이트의 Origin을 적고 저장한다. Windows 경로는 `C:/Users/.../demo.sqlite` 형식도 가능하다. 앱 DB는 `%LOCALAPPDATA%\PentestMap\projects` 아래에 생긴다. 설정 파일은 UTF-8로 저장한다.
+
+```powershell
+.\.venv-win\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8877 --no-proxy-headers --no-access-log
+```
+
+같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. 원하는 대시보드 포트는 `--port`에서 선택한다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 서버 실행 전 `$env:WEBMAP_BROWSER_TOKEN`에 32자 이상의 키를 지정하고 확장에 같은 키와 대시보드 주소를 입력한다.
 
 ## 동기화와 복구
 

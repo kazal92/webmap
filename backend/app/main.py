@@ -87,11 +87,15 @@ def create_app(config=None, *, automatic=True):
 
     @app.get("/")
     def home():
-        return HTMLResponse(Path(__file__).with_name("index.html").read_text())
+        return HTMLResponse(
+            Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+        )
 
     @app.get("/test-results")
     def test_results():
-        return HTMLResponse(Path(__file__).with_name("test-results.html").read_text())
+        return HTMLResponse(
+            Path(__file__).with_name("test-results.html").read_text(encoding="utf-8")
+        )
 
     @app.get("/api/v1/projects")
     def listing():

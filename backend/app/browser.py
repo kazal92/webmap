@@ -177,7 +177,9 @@ def router(project, projects):
 
     @api.get("/browser")
     def browser_page():
-        return HTMLResponse(Path(__file__).with_name("browser.html").read_text())
+        return HTMLResponse(
+            Path(__file__).with_name("browser.html").read_text(encoding="utf-8")
+        )
 
     @api.get("/browser-ui.js")
     def browser_script():
