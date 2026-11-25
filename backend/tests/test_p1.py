@@ -83,6 +83,40 @@ def test_transaction_replay_and_privacy(config):
         assert "SECRET_VALUE" not in "\n".join(db.iterdump())
 
 
+def test_unmasked_paths_only_expose_exact_approved_paths(config):
+    initial = load(config)["demo"]
+    Sync(initial, Fixture())
+    config.write_text(
+        config.read_text().replace(
+            "unmasked_paths = []", 'unmasked_paths = ["/api/catalog/products"]'
+        )
+    )
+    project = load(config)["demo"]
+    with pytest.raises(ValueError, match="새 프로젝트 ID"):
+        Sync(project, Fixture())
+
+    config.write_text(config.read_text().replace('id = "demo"', 'id = "readable"'))
+    project = load(config)["readable"]
+    fixture = Fixture()
+    seed = fixture.rows[-1]
+    fixture.rows = [
+        dict(seed, id=2, url="https://p0.invalid/api/catalog/products/PRIVATE_ID"),
+        dict(
+            seed, id=1, url="https://p0.invalid/api/catalog/products?page=PRIVATE_QUERY"
+        ),
+    ]
+    Sync(project, fixture).run()
+    with connect(project) as db:
+        paths = [r[0] for r in db.execute("SELECT path FROM endpoints ORDER BY path")]
+        assert "/api/catalog/products" in paths
+        assert len(paths) == 2
+        assert "PRIVATE_" not in "\n".join(db.iterdump())
+        assert (
+            db.execute("SELECT path FROM flow_match_keys WHERE fid=1").fetchone()[0]
+            == "/api/catalog/products"
+        )
+
+
 def test_scope_refs_methods_and_pending(config):
     p = load(config)["demo"]
     fx = Fixture()

@@ -34,8 +34,11 @@ class Project:
     browser_labels: tuple = ()
     correlation_window_ms: int = 2000
     correlation_offset_ms: int = 0
+    unmasked_paths: frozenset[str] = frozenset()
 
     def path(self, path, secret):
+        if path in self.unmasked_paths:
+            return path
         return (
             "/".join(
                 s
@@ -49,6 +52,8 @@ class Project:
         )
 
     def browser_path(self, path):
+        if path in self.unmasked_paths:
+            return path
         parts = [
             s
             if not s or (s in self.words and not any(c in s for c in "?#%\\"))
@@ -109,6 +114,17 @@ def load(path):
             u = urlsplit(url)
             if u.path not in ("", "/") or u.query or u.fragment:
                 raise ValueError("origins에는 경로 제외")
+        unmasked_paths = p.get("unmasked_paths", [])
+        if not isinstance(unmasked_paths, list) or any(
+            not isinstance(path, str)
+            or len(path) > 2048
+            or not re.fullmatch(r"/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*/?)?", path)
+            or {".", ".."} & set(path.split("/"))
+            for path in unmasked_paths
+        ):
+            raise ValueError(
+                "unmasked_paths에는 공개 가능한 고정 URL 경로만 입력하세요."
+            )
         projects[pid] = Project(
             pid,
             source,
@@ -133,6 +149,7 @@ def load(path):
             ),
             int(p.get("correlation_window_ms", 2000)),
             int(p.get("correlation_offset_ms", 0)),
+            frozenset(unmasked_paths),
         )
         cfg = projects[pid]
         if (

@@ -21,10 +21,13 @@ function safeUrl(raw, active) {
   try {
     const url = new URL(raw);
     if (canonical(url) !== active.origin || url.username || url.password) return null;
-    const path = url.pathname.split("/").map(part => {
-      try { return !part || active.words.includes(decodeURIComponent(part)) && !part.includes("%") ? part : "{masked}"; }
-      catch { return "{masked}"; }
-    }).join("/");
+    let path = url.pathname;
+    if (!active.unmaskedPaths?.includes(path)) {
+      path = path.split("/").map(part => {
+        try { return !part || active.words.includes(decodeURIComponent(part)) && !part.includes("%") ? part : "{masked}"; }
+        catch { return "{masked}"; }
+      }).join("/");
+    }
     const query_keys = [...new Set([...url.searchParams.keys()].filter(k => active.words.includes(k)))].slice(0, 50);
     return { path: path.length > 2048 ? "/{masked}" : path, query_keys };
   } catch {
@@ -188,6 +191,7 @@ async function message(msg, sender) {
       if (registered.length) await chrome.scripting.unregisterContentScripts({ ids: ["webmap-capture"] });
       await chrome.scripting.registerContentScripts([{id:"webmap-capture",matches,js:["content.js"],allFrames:true}]);
       const a = { project: p.id, origin: msg.origin, tab: msg.tab, words: p.words, labels: p.labels,
+        unmaskedPaths: p.unmasked_paths,
         session: crypto.randomUUID(), server: connection.server, sequence: 0, requests: {}, redirects: {} };
       s.active = a;
       const fields = { ...safeUrl(tab.url, a), tab: tab.id, frame: 0 };

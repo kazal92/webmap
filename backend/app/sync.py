@@ -153,9 +153,10 @@ class Sync:
         self.lock = Lock()
         init(p)
         # 범위 축소 후 이전 자료가 노출되지 않도록 다른 정책에는 새 프로젝트를 사용한다.
-        signature = digest(
-            str(p.source), sorted(p.origins), sorted(p.words), sorted(p.sources)
-        )
+        policy = [str(p.source), sorted(p.origins), sorted(p.words), sorted(p.sources)]
+        if p.unmasked_paths:
+            policy.append(sorted(p.unmasked_paths))
+        signature = digest(*policy)
         with connect(p) as db:
             meta = dict(db.execute("SELECT k,v FROM meta"))
             if meta.get("policy", signature) != signature:

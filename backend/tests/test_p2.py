@@ -15,6 +15,7 @@ def test_p2_batch_idempotency_and_scope(tmp_path, monkeypatch):
         '[[projects]]\nid="demo"\ngori_db="unused.db"\n'
         'origins=["https://p0.invalid"]\nsafe_names=["api","id"]\n'
         'browser_labels=["상세 보기"]\n'
+        'unmasked_paths=["/api/catalog/products"]\n'
     )
     monkeypatch.setenv("WEBMAP_BROWSER_TOKEN", KEY)
     app = create_app(p, automatic=False)
@@ -57,8 +58,15 @@ def test_p2_batch_idempotency_and_scope(tmp_path, monkeypatch):
             send(start, headers={**headers, "Origin": "https://p0.invalid"}).status_code
             == 403
         )
+        assert client.get("/api/v1/browser/config", headers=headers).json()[0][
+            "unmasked_paths"
+        ] == ["/api/catalog/products"]
         bad = dict(click, path="/api?id=private")
         assert send(start, bad).status_code == 422
+        assert (
+            send(start, dict(click, path="/api/catalog/products/private")).status_code
+            == 422
+        )
         assert client.get(root).json() == []
         assert (
             send(start, dict(click, origin="https://outside.invalid:443")).status_code
@@ -72,7 +80,15 @@ def test_p2_batch_idempotency_and_scope(tmp_path, monkeypatch):
         assert send(start, click).status_code == 200
         assert send(dict(click, label=None)).status_code == 409
         assert (
-            send(event(3, "NETWORK_REQUEST", request_id="1", method="GET")).status_code
+            send(
+                event(
+                    3,
+                    "NETWORK_REQUEST",
+                    request_id="1",
+                    method="GET",
+                    path="/api/catalog/products",
+                )
+            ).status_code
             == 200
         )
         assert send(end).status_code == 200
@@ -87,6 +103,7 @@ def test_p2_batch_idempotency_and_scope(tmp_path, monkeypatch):
             "SESSION_END",
         ]
         assert all(row["received"] for row in events)
+        assert events[2]["path"] == "/api/catalog/products"
         assert [row["kind"] for row in events if row["response_missing"]] == [
             "NETWORK_REQUEST"
         ]

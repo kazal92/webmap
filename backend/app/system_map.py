@@ -812,6 +812,7 @@ def router(project):
         return {
             "origins": sorted(p.origins),
             "browser_labels": p.browser_labels,
+            "unmasked_paths": sorted(p.unmasked_paths),
             "groups": p.groups,
             "generation": p.generation,
             "sync_interval_seconds": p.interval,

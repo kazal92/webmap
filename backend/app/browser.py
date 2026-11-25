@@ -125,6 +125,7 @@ def router(project, projects):
                 "id": p.id,
                 "origins": sorted(p.origins),
                 "words": sorted(p.words),
+                "unmasked_paths": sorted(p.unmasked_paths),
                 "labels": p.browser_labels,
             }
             for p in projects.values()
@@ -226,11 +227,14 @@ def save_batch(project, batch):
             if (
                 event.origin not in project.origins
                 or not event.path.startswith("/")
-                or any(
-                    s
-                    and s != "{masked}"
-                    and (s not in project.words or any(c in s for c in "?#%\\"))
-                    for s in event.path.split("/")
+                or (
+                    event.path not in project.unmasked_paths
+                    and any(
+                        s
+                        and s != "{masked}"
+                        and (s not in project.words or any(c in s for c in "?#%\\"))
+                        for s in event.path.split("/")
+                    )
                 )
                 or not set(event.query_keys) <= project.words
                 or any(
