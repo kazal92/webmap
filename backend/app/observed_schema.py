@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from .resources import is_static_path
 from .settings import origin
+from .store import bump
 
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 TYPES = {"object", "array", "string", "boolean", "number", "integer", "null"}
@@ -87,13 +88,10 @@ def update_samples(db, project, secret, export):
             continue
         if org in project.origins:
             origins.add(org)
-    db.execute("DELETE FROM api_schema_samples WHERE gen=?", (project.generation,))
     # Gori 내보내기는 한 Origin의 표본만 명확히 대조할 수 있다.
-    if len(origins) != 1:
-        return
-    org = next(iter(origins))
-    captured = datetime.now(UTC).isoformat()
-    for path, item in export["paths"].items():
+    org = next(iter(origins)) if len(origins) == 1 else None
+    snapshot = {}
+    for path, item in export["paths"].items() if org else ():
         if (
             not isinstance(item, dict)
             or not path.startswith("/")
@@ -113,18 +111,29 @@ def update_samples(db, project, secret, export):
         )
         for method, operation in item.items():
             if method in METHODS and isinstance(operation, dict):
-                db.execute(
-                    "INSERT OR IGNORE INTO api_schema_samples VALUES(?,?,?,?,?,?,?)",
-                    (
-                        project.generation,
-                        org,
-                        method.upper(),
-                        key,
-                        "TEMPLATE" if template else "EXACT",
-                        json.dumps(sample(project, operation)),
-                        captured,
-                    ),
+                snapshot.setdefault(
+                    (org, method.upper(), key, "TEMPLATE" if template else "EXACT"),
+                    json.dumps(sample(project, operation), sort_keys=True),
                 )
+    previous = {
+        tuple(row)[:4]: json.dumps(json.loads(row["payload"]), sort_keys=True)
+        for row in db.execute(
+            "SELECT origin,method,path,match,payload FROM api_schema_samples WHERE gen=?",
+            (project.generation,),
+        )
+    }
+    if previous == snapshot:
+        return
+    db.execute("DELETE FROM api_schema_samples WHERE gen=?", (project.generation,))
+    captured = datetime.now(UTC).isoformat()
+    db.executemany(
+        "INSERT INTO api_schema_samples VALUES(?,?,?,?,?,?,?)",
+        [
+            (project.generation, *key, payload, captured)
+            for key, payload in snapshot.items()
+        ],
+    )
+    bump(db, "map_revision")
 
 
 def api_sample(db, project, org, path, method):

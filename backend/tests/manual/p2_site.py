@@ -117,6 +117,14 @@ def product_site(map_demo=False):
         def latest_items():
             return {"items": ["Recent item"]}
 
+        @site.get("/api/catalog/overview")
+        def catalog_overview():
+            return {"items": ["Sample product"]}
+
+        @site.post("/api/catalog/{item_id}")
+        def catalog_item(item_id: int):
+            return {"id": item_id, "label": "Sample product"}
+
     @site.get("/detail-chunk.js")
     def chunk():
         return PlainTextResponse(

@@ -41,6 +41,7 @@ safe_names=["api","items"]
     )
     # 분석기는 기존 Flow를 출처로 갖는 정제된 근거 객체를 저장한다.
     with connect(project) as db:
+        db.execute("UPDATE flows SET media='application/javascript' WHERE fid=8")
         payload = {
             "functions": [{"id": "10", "name": "detail", "line": 2, "column": 1}],
             "edges": [],
@@ -86,6 +87,19 @@ safe_names=["api","items"]
         )
         assert client.get("/map").status_code == 200
         assert client.get("/map.js").status_code == 200
+        assert client.get("/map/sitemap.js").status_code == 200
+        callers = (
+            client.get(
+                f"/api/v1/projects/shop/map/sitemap/{endpoint_id}/calls",
+                params={"session": session},
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert callers["javascript"][0]["function"] == "detail"
+        assert callers["javascript"][0]["target"] == "/api/items"
+        assert callers["browser"][0]["action"] == "상세 보기"
+        assert callers["browser"][0]["fid"] == 7
         edges = {e["kind"]: e for e in data["edges"]}
         assert {
             "FEATURE_HAS_PAGE",
@@ -154,6 +168,43 @@ def test_inventory_map_1000_endpoints_paging(tmp_path):
         {"ENDPOINT:1000"},
         False,
     ]
+
+
+def test_sitemap_includes_all_groups_and_keeps_endpoint_identity(tmp_path):
+    config, project = setup(tmp_path)
+    with config.open("a") as stream:
+        stream.write('\n[projects.route_groups]\n"/api/items"="상품 목록"\n')
+    app = create_app(config, automatic=False)
+    insert_flows(project, [(i, i, f"/api/items/{i}", "GET") for i in range(1, 1001)])
+    insert_flows(
+        project, [(1001, 1001, "/api/items", "GET"), (1002, 1002, "/api/items", "POST")]
+    )
+    url = "/api/v1/projects/shop/map/sitemap"
+    with TestClient(
+        app, base_url="http://localhost", client=("127.0.0.1", 50000)
+    ) as client:
+        before = client.get(url).raise_for_status().json()["endpoints"]
+        assert len(before) == 1002
+        base = {row["method"]: row for row in before if row["path"] == "/api/items"}
+        assert set(base) == {"GET", "POST"} and base["GET"]["label"] == "상품 목록"
+        insert_flows(
+            project,
+            [
+                (1003, 1003, "/api/items", "GET"),
+                (1004, 1004, "/shop/items", "GET"),
+                (1005, 1005, "/shop/chunk.js", "GET"),
+            ],
+        )
+        with connect(project) as db:
+            db.execute("UPDATE flows SET media='text/javascript' WHERE fid=1005")
+        after = client.get(url).raise_for_status().json()["endpoints"]
+        assert len(after) == 1003 and any(row["path"] == "/shop/items" for row in after)
+        repeated = next(
+            row
+            for row in after
+            if row["path"] == "/api/items" and row["method"] == "GET"
+        )
+        assert repeated["id"] == base["GET"]["id"] and repeated["observations"] == 2
 
 
 def test_js_only_catalog_review_and_scope_survive_changes(tmp_path):

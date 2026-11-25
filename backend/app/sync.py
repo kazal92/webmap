@@ -15,6 +15,29 @@ from .resources import is_static_path
 from .settings import origin
 from .store import bump, connect, event, init, put
 
+PARAMETER_LOCATIONS = {
+    "path": "path",
+    "query": "query",
+    "form": "form",
+    "multipart": "multipart",
+    "json": "json",
+    "header": "headers",
+    "headers": "headers",
+    "cookie": "cookies",
+    "cookies": "cookies",
+}
+HTTP_METHODS = {
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "HEAD",
+    "OPTIONS",
+    "TRACE",
+    "CONNECT",
+}
+
 
 def digest(*values):
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
@@ -28,46 +51,50 @@ def identity(row):
     return digest(row["id"], row["created_at"], row["source"], row["method"])
 
 
-def parameter(db, ep, location, name):
-    if name and location in {
-        "query",
-        "form",
-        "multipart",
-        "json",
-        "headers",
-        "cookies",
-    }:
-        db.execute(
+def parameter(db, ep, location, name, source):
+    if (location := PARAMETER_LOCATIONS.get(location)) is None:
+        return
+    if name:
+        added = db.execute(
             "INSERT OR IGNORE INTO parameters VALUES(?,?,?)", (ep, location, name)
-        )
-        event(db, "PARAMETER_ADDED", ep, location + "." + name)
+        ).rowcount
+        changed = db.execute(
+            "INSERT OR IGNORE INTO parameter_sources VALUES(?,?,?,?)",
+            (ep, location, name, source),
+        ).rowcount
+        if added:
+            event(db, "PARAMETER_ADDED", ep, location + "." + name)
+    else:
+        changed = db.execute(
+            "INSERT OR IGNORE INTO parameter_filters VALUES(?,?,?)",
+            (ep, location, source),
+        ).rowcount
+    if changed:
+        bump(db, "map_revision")
 
 
-def observe(db, p, gen, r, secret):
+def route_observation(p, r):
     try:
         u = urlsplit(r["url"])
         org = origin(r["url"])
     except ValueError:
-        return "invalid_url"
+        return None, None, "invalid_url"
     if org not in p.origins:
-        return "out_of_scope"
+        return org, u, "out_of_scope"
     if r["source"] not in p.sources:
-        return "other_source"
+        return org, u, "other_source"
     if is_static_path(u.path):
-        return "static"
+        return org, u, "static"
+    if r["method"] not in HTTP_METHODS:
+        return org, u, "other_method"
+    return org, u, None
+
+
+def observe(db, p, gen, r, secret):
+    org, u, exclusion = route_observation(p, r)
+    if exclusion:
+        return exclusion
     method = r["method"]
-    if method not in {
-        "GET",
-        "POST",
-        "PUT",
-        "PATCH",
-        "DELETE",
-        "HEAD",
-        "OPTIONS",
-        "TRACE",
-        "CONNECT",
-    }:
-        return "other_method"
     path = p.path(u.path, secret)
     known = db.execute(
         "SELECT 1 FROM endpoints WHERE origin=? AND method=? AND path=?",
@@ -133,9 +160,8 @@ def observe(db, p, gen, r, secret):
         event(db, "STATUS_FIRST_OBSERVED", ep, status)
     if media:
         event(db, "MEDIA_TYPE_CHANGED", ep, media)
-    keys = sorted(
-        {key for key, _ in parse_qsl(u.query, keep_blank_values=True) if p.key(key)}
-    )
+    query_names = {key for key, _ in parse_qsl(u.query, keep_blank_values=True) if key}
+    keys = sorted(key for key in query_names if p.key(key))
     db.execute(
         """INSERT INTO flow_match_keys VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(gen,source,fid) DO UPDATE SET query_keys=excluded.query_keys,path=excluded.path,
@@ -152,7 +178,9 @@ def observe(db, p, gen, r, secret):
         ),
     )
     for key in keys:
-        parameter(db, ep, "query", key)
+        parameter(db, ep, "query", key, "HTTP_REQUEST")
+    if len(keys) < len(query_names):
+        parameter(db, ep, "query", None, "HTTP_REQUEST")
     if old:
         return (
             "updated"
@@ -195,6 +223,7 @@ class Sync:
                         (path, version + 1, label),
                     )
                     event(db, "ROUTE_GROUPING_CHANGED", path, version + 1)
+                    bump(db, "map_revision")
 
     def run(self, manual=False):
         with self.lock:
@@ -406,17 +435,19 @@ class Sync:
                 continue
             ep = db.execute(
                 """SELECT e.id FROM endpoints e JOIN flows f ON f.ep=e.id
-                WHERE e.origin=? AND e.method=? AND e.path=? AND f.gen=? AND f.fid=?""",
+                WHERE e.origin=? AND e.method=? AND e.path=? AND f.gen=? AND f.missing=0
+                AND f.fid IN (?,?) LIMIT 1""",
                 (
                     org,
                     r["method"],
                     p.path(r["path"], secret),
                     p.generation,
                     r["first_flow_id"],
+                    r.get("last_flow_id", r["first_flow_id"]),
                 ),
             ).fetchone()
             if ep:
-                parameter(db, ep[0], r["location"], p.key(r["name"]))
+                parameter(db, ep[0], r["location"], p.key(r["name"]), "GORI_PARAMS")
         for row in db.execute(
             """SELECT f.fid,e.origin,e.path FROM flows f JOIN endpoints e ON e.id=f.ep
             WHERE f.gen=? AND f.pending=0 AND f.missing=0 AND f.media IN ('application/javascript','text/javascript')
@@ -445,11 +476,13 @@ class Sync:
                 continue
             path = p.path(urlsplit(r["url"]).path, secret)
             asset = origin(asset) + p.path(urlsplit(asset).path, secret)
-            db.execute(
+            new_ref = db.execute(
                 "INSERT OR IGNORE INTO refs VALUES(?,?,?,?,?)",
                 (org, path, asset, p.generation, fid),
-            )
-            event(db, "JS_REFERENCE_ADDED", org + path, asset)
+            ).rowcount
+            if new_ref:
+                event(db, "JS_REFERENCE_ADDED", org + path, asset)
+                bump(db, "map_revision")
         put(
             db,
             "inventory_note",

@@ -30,8 +30,10 @@ TITLES = {
     "capture_storage_dedup_truncation_and_observed_link": "P4 캡처 해시 재사용·한도·HTTP 관찰 대조",
     "map_joins_evidence_and_keeps_uncertainty": "P5 근거 연결·불확실성·프로젝트 격리",
     "inventory_map_1000_endpoints_paging": "P5 API 1,000개 페이지 분할",
+    "sitemap_includes_all_groups_and_keeps_endpoint_identity": "P5 전체 사이트맵과 API 관찰 집계",
     "js_only_catalog_review_and_scope_survive_changes": "P5 미관찰 집계·근거 변경·검토 상태 유지",
     "recent_requests_and_sync_exclusion_counts": "실시간 요청 순서·재호출·수집 제외 집계",
+    "parameter_only_update_and_flow_lookup": "파라미터 단독 갱신과 Gori Flow 반영 진단",
     "observed_openapi_keeps_structure_only": "OpenAPI 구조 표본의 값 및 비허용 키 제외",
     "role_comparison_and_review_export_keep_evidence_bounded": "역할별 HTTP 관찰과 검토 메모 내보내기",
     "history_matches_har": "HAR와 History의 요청·응답 대조",
@@ -379,6 +381,46 @@ def p5_results():
     )
 
 
+def sitemap_results():
+    path = ROOT / ".p2-local/sitemap-result.json"
+    if not path.exists():
+        return ""
+    r = json.loads(path.read_text())
+    rows = [
+        ("기본 사이트맵 수집", "확장 없이 API 표시", "Chrome과 Gori 프록시", r["proxyOnly"]),
+        (
+            "전체 경로 검색", "첫 50개 밖의 경로 검색", "1,001개 중 마지막 경로 확인",
+            r.get("globalSearch", False),
+        ),
+        (
+            "닫힌 그룹과 API 갱신", "신규 API 배지, 관찰 3건, 상세와 확대 유지",
+            f"닫힌 그룹 +1 · 관찰 {r['observations']}건 · 상세와 확대 유지",
+            r["closedGroupUpdated"] and r["selectionPreserved"] and r["observations"] == 3,
+        ),
+        (
+            "전체 경로와 Flow 확인", "실제 관찰 경로와 Flow 번호",
+            f"{r['path']} · Flow #{r['flow']}", r["path"] == "/api/catalog/42" and r["flow"] > 0,
+        ),
+        (
+            "파라미터 위치와 출처", "쿼리와 JSON 필드 구분",
+            "쿼리 page · Gori 요청 / JSON label · Gori Params", r["queryAndBody"],
+        ),
+        (
+            "캡처 JS 호출 구조", "지연 청크의 함수와 API 표시",
+            "detail() → fetch → POST /api/items/detail", r["callStructure"],
+        ),
+    ]
+    return (
+        "<h2>P5 프록시 전용 사이트맵 실측</h2><p>"
+        + escape(r["browser"])
+        + "</p>"
+        + table(
+            ["시험", "기대값", "실제값", "판정"],
+            [(a, b, c, "통과" if d else "실패") for a, b, c, d in rows],
+        )
+    )
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix="webmap-report-") as tmp:
         folder = Path(tmp)
@@ -450,6 +492,7 @@ def run():
         doc += p3_results()
         doc += p4_results()
         doc += p5_results()
+        doc += sitemap_results()
         doc += "<h2>파일별 수집 결과</h2><p>합성 요청을 수집기에 넣은 뒤 임시 SQLite에서 직접 센 결과입니다.</p>"
         doc += table(
             ["입력", "기대값", "실제 DB 조회", "결과"],

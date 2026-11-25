@@ -50,6 +50,13 @@ class Gori:
         rows = self.read("history", f"--before-id={fid + 1}", "--limit=1", lines=True)
         return rows[0] if rows and rows[0]["id"] == fid else None
 
+    def lookup_flow(self, fid):
+        if self.supports_since:
+            return self.history_at(fid)
+        return next(
+            (row for row in self.history(self.config.cap) if row["id"] == fid), None
+        )
+
     def history(self, limit):
         return self.read("history", f"--limit={limit}", lines=True)
 

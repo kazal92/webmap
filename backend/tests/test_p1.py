@@ -690,3 +690,60 @@ def test_analysis_gaps_use_available_original_file_path(config, monkeypatch):
         assert "SYNTHETIC_PRIVATE" not in response.text
     with connect(project) as db:
         assert visible not in "\n".join(db.iterdump())
+
+
+def test_parameter_only_update_and_flow_lookup(config, monkeypatch):
+    fixture = Fixture()
+    params, refs, trees, schema = fixture.supplements()
+    fixture.supplements = lambda: (params, refs, trees, schema)
+    excluded = dict(
+        fixture.rows[-1], id=101, url="https://other.invalid/SECRET_EXCLUDED"
+    )
+    pending = dict(fixture.rows[-1], id=102)
+    fixture.lookup_flow = lambda fid: {101: excluded, 102: pending}.get(fid)
+    monkeypatch.setattr("app.sync.Gori", lambda _: fixture)
+    app = create_app(config, automatic=False)
+    base = "/api/v1/projects/demo"
+    with TestClient(
+        app, base_url="http://localhost", client=("127.0.0.1", 50000)
+    ) as client:
+
+        def sync():
+            return (
+                client.post(base + "/sync", headers={"X-Webmap-Action": "sync"})
+                .raise_for_status()
+                .json()
+            )
+
+        before = sync()
+        observations = (
+            client.get(base + "/activity").raise_for_status().json()["requests"]
+        )
+        assert client.get(base + "/map/locate/101").json() == {
+            "state": "excluded",
+            "reason": "out_of_scope",
+        }
+        assert "SECRET_EXCLUDED" not in client.get(base + "/map/locate/101").text
+        assert client.get(base + "/map/locate/102").json() == {"state": "awaiting_sync"}
+        located = client.get(base + "/map/locate/2").json()
+        assert located["state"] == "observed"
+
+        param = dict(params[1], name="old", first_flow_id=105, last_flow_id=2)
+        params += [param, dict(param, name="PRIVATE_PARAMETER_NAME")]
+        after = sync()
+        assert after["capture_revision"] == before["capture_revision"]
+        assert after["map_revision"] > before["map_revision"]
+        assert client.get(base + "/activity").json()["requests"] == observations
+        detail = client.get(
+            base + "/endpoints/" + str(located["endpoint_id"])
+        ).raise_for_status()
+        assert {
+            "location": "json",
+            "name": "old",
+            "sources": ["GORI_PARAMS"],
+        } in detail.json()["parameters"]
+        assert detail.json()["parameter_filters"] == [
+            {"location": "json", "source": "GORI_PARAMS"}
+        ]
+        assert "PRIVATE_PARAMETER_NAME" not in detail.text
+        assert sync()["map_revision"] == after["map_revision"]

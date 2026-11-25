@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from .map_inventory import endpoint_callers, sitemap_index
 from .map_references import catalog, reference_key
 from .path_display import (
     search_aliases,
@@ -807,6 +808,20 @@ def router(project, display):
     @api.get("/map.js")
     def script():
         return FileResponse(APP / "system-map.js", media_type="text/javascript")
+
+    @api.get("/map/sitemap.js")
+    def sitemap_script():
+        return FileResponse(APP / "sitemap-ui.js", media_type="text/javascript")
+
+    @api.get(base + "/sitemap")
+    def sitemap(pid: str):
+        return sitemap_index(project(pid), display(pid))
+
+    @api.get(base + "/sitemap/{eid}/calls")
+    def callers(pid: str, eid: int, session: UUID | None = None):
+        return endpoint_callers(
+            project(pid), eid, str(session) if session else None, display(pid)
+        )
 
     @api.get("/map/cytoscape.js")
     def graph_library():

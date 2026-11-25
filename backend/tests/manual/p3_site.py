@@ -40,9 +40,9 @@ def available_port():
         return sock.getsockname()[1]
 
 
-def run(tmp, chrome, keep, map_demo=False):
+def run(tmp, chrome, keep, map_demo=False, sitemap_demo=False):
     site_port, ui_port, debug_port = (
-        (8771, 8770, 9232) if map_demo else (SITE, UI, DEBUG)
+        (8771, 8770, 9232) if map_demo or sitemap_demo else (SITE, UI, DEBUG)
     )
     origin = f"http://127.0.0.1:{site_port}"
     dashboard = f"http://127.0.0.1:{ui_port}"
@@ -76,7 +76,7 @@ def run(tmp, chrome, keep, map_demo=False):
             stack.callback(stop)
             wait_port(port)
 
-        uv(product_site(map_demo), site_port)
+        uv(product_site(map_demo or sitemap_demo), site_port)
         source = tmp / "gori.sqlite"
         proxy_port = available_port()
         start(
@@ -149,7 +149,7 @@ def run(tmp, chrome, keep, map_demo=False):
 id="shop"
 gori_db="{source}"
 origins=["{origin}"]
-safe_names=["api","items","detail","page","id","shop","detail-chunk.js","frame","redirect","export","latest"]
+safe_names=["api","items","detail","page","id","shop","detail-chunk.js","frame","redirect","export","latest","catalog","overview","label"]
 browser_labels=["상품 조회","목록 열기","상세 보기","상품 상세","닫기","탭 이동"]
 interval=1
 reconcile=2
@@ -167,7 +167,7 @@ reconcile=2
             f"--proxy-server=http://127.0.0.1:{gate.server_port}",
             f"--proxy-bypass-list=<-loopback>;127.0.0.1:{ui_port}",
             f"--user-data-dir={tmp}/chrome",
-            f"--load-extension={ROOT}/browser-extension",
+            *([] if sitemap_demo else [f"--load-extension={ROOT}/browser-extension"]),
             origin + "/shop",
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -175,6 +175,7 @@ reconcile=2
         wait_port(debug_port)
         if chromium.poll() is not None:
             raise RuntimeError("Chrome 시작 실패")
+        stage = "sitemap" if sitemap_demo else "p5" if map_demo else "p3"
         logs = subprocess.check_output(
             ["node", str(Path(__file__).with_suffix(".cjs"))],
             text=True,
@@ -183,17 +184,17 @@ reconcile=2
                 "WEBMAP_DEMO_SITE": origin,
                 "WEBMAP_DEMO_UI": dashboard,
                 "WEBMAP_DEMO_DEBUG": f"http://127.0.0.1:{debug_port}",
-                "WEBMAP_DEMO_STAGE": "P5" if map_demo else "P3",
+                "WEBMAP_DEMO_STAGE": stage.upper(),
             },
-            timeout=45,
+            timeout=90,
         )
         data = json.loads(logs)
         (ROOT / ".p2-local").mkdir(exist_ok=True)
-        (
-            ROOT / ".p2-local" / ("p5-result.json" if map_demo else "p3-result.json")
-        ).write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        (ROOT / ".p2-local" / f"{stage}-result.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=2)
+        )
         print(logs, flush=True)
-        screen = "/map" if map_demo else "/correlations"
+        screen = "/map" if map_demo or sitemap_demo else "/correlations"
         print(f"시험 사이트 {origin}/shop · 대시보드 {dashboard}{screen}", flush=True)
         if keep:
             threading.Event().wait()
@@ -207,9 +208,15 @@ if __name__ == "__main__":
         or "/tmp/webmap-p2-cft-linux/chrome-linux64/chrome",
     )
     parser.add_argument("--serve", action="store_true")
-    parser.add_argument("--p5", action="store_true")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--p5", action="store_true")
+    stage.add_argument("--sitemap", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(
-        prefix="webmap-p5-" if args.p5 else "webmap-p3-"
+        prefix="webmap-sitemap-"
+        if args.sitemap
+        else "webmap-p5-"
+        if args.p5
+        else "webmap-p3-"
     ) as folder:
-        run(Path(folder), args.chrome, args.serve, args.p5)
+        run(Path(folder), args.chrome, args.serve, args.p5, args.sitemap)

@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS endpoints(id INTEGER PRIMARY KEY,origin TEXT,method T
 CREATE TABLE IF NOT EXISTS flows(gen INTEGER,source TEXT,fid INTEGER,ep INTEGER REFERENCES endpoints,
  stamp TEXT,status INTEGER,media TEXT,pending INTEGER,missing INTEGER DEFAULT 0,PRIMARY KEY(gen,source,fid));
 CREATE TABLE IF NOT EXISTS parameters(ep INTEGER REFERENCES endpoints,location TEXT,name TEXT,PRIMARY KEY(ep,location,name));
+CREATE TABLE IF NOT EXISTS parameter_sources(
+ ep INTEGER,location TEXT,name TEXT,source TEXT NOT NULL,PRIMARY KEY(ep,location,name,source),
+ FOREIGN KEY(ep,location,name) REFERENCES parameters(ep,location,name));
+CREATE TABLE IF NOT EXISTS parameter_filters(
+ ep INTEGER REFERENCES endpoints,location TEXT,source TEXT,PRIMARY KEY(ep,location,source));
 CREATE TABLE IF NOT EXISTS refs(origin TEXT,path TEXT,asset TEXT,gen INTEGER,fid INTEGER,PRIMARY KEY(origin,path,asset,gen,fid));
 CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,at TEXT DEFAULT CURRENT_TIMESTAMP,
  kind TEXT,subject TEXT,detail TEXT,UNIQUE(kind,subject,detail));

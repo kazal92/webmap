@@ -50,25 +50,107 @@ async function json(url) {
   return response.json();
 }
 
+async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
+  const source=base+"/api/v1/projects/shop";
+  const testPage=await cdp.call("Target.createTarget",{url:base+"/map"});
+  const view=await attach(testPage);
+  await cdp.call("Target.activateTarget",{targetId:testPage.targetId});
+  const board=expression=>evalIn(view,expression);
+  await until(()=>board("typeof sitemap!=='undefined' && sitemap.loaded"),"기본 사이트맵 열기");
+  assert.equal(await board("document.querySelector('#graph-mode').selectedOptions[0].textContent"),"사이트맵");
+  assert(await board(`(()=>{
+    const panel=document.createElement('div');
+    const tree=new SitemapView(panel,()=>{},()=>{});
+    const origin='https://fixture.invalid';
+    const endpoints=Array.from({length:1001},(_,i)=>{
+      const path='/api/item-'+String(i).padStart(4,'0');
+      return {id:i+1,origin,method:'GET',path,canonical:path,observations:1};
+    });
+    tree.update({origins:[origin],endpoints});
+    tree.selectGroup([...tree.groups.values()].find(g=>g.path==='/api').key);
+    const firstPage=panel.querySelectorAll('.sitemap-leaf').length;
+    tree.render('/api/item-1000');
+    const match=panel.querySelectorAll('.sitemap-leaf');
+    return firstPage===50 && match.length===1 && match[0].textContent.includes('/api/item-1000');
+  })()`));
+  await evalIn(page,"Promise.all([fetch('/api/items'),fetch('/api/catalog/overview')]).then(rs=>rs.every(r=>r.ok))");
+  await until(()=>board("['/api/items','/api/catalog/overview'].every(p=>[...sitemap.endpoints.values()].some(e=>e.path===p)) && document.querySelector('#session').value===''"),"프록시만으로 초기 사이트맵 갱신");
+  await board("[...document.querySelectorAll('#sitemap-tree button[data-path]')].find(b=>b.dataset.path==='/api').click()");
+  await board("[...document.querySelectorAll('#sitemap-tree .sitemap-leaf')].find(b=>b.textContent.includes('GET /api/items')).click()");
+  await until(()=>board("document.querySelector('#evidence code')?.textContent.endsWith('/api/items')"),"첫 API 선택");
+  const initialNew=await board("sitemap.additions.get([...sitemap.groups.values()].find(g=>g.path==='/api/catalog').key)||0");
+  const context=await board("window.keptPanel=document.querySelector('#evidence strong'); void graph.viewport({zoom:0.85,pan:{x:62,y:71}}); graph.$(':selected').first().id()");
+  assert(context);
+  const run=await evalIn(page,`(async()=>{
+    await fetch('/api/items',{cache:'no-store'});
+    await fetch('/api/items',{cache:'no-store'});
+    return (await fetch('/api/catalog/42?page=PRIVATE_QUERY_FIXTURE',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({label:'PRIVATE_BODY_FIXTURE',hiddenKey:'PRIVATE_BODY_FIXTURE'})
+    })).ok;
+  })()`);
+  assert(run);
+  try{
+    await until(()=>board(`[...document.querySelectorAll('#sitemap-tree button[data-path]')].some(b=>
+      b.dataset.path==='/api/catalog' && b.dataset.count==='2' && b.textContent.includes('+${initialNew+1}'))
+      && [...document.querySelectorAll('#evidence dd')].some(n=>n.textContent==='3')`),"닫힌 그룹과 열린 API 자동 갱신");
+  }catch(error){
+    const snapshot=await board(`({hidden:document.hidden,groupLabels:[...document.querySelectorAll('#sitemap-tree button[data-path]')].map(x=>x.textContent),
+      status:document.querySelector('#activity-summary').textContent,detail:document.querySelector('#evidence').textContent.slice(0,250)})`);
+    throw Error(error.message+" · "+JSON.stringify(snapshot));
+  }
+  assert(await board("window.keptPanel===document.querySelector('#evidence strong') && graph.zoom()===0.85 && graph.pan().x===62 && graph.pan().y===71 && graph.$(':selected').first().id()==="+JSON.stringify(context)));
+  assert(await board("!graph.nodes().some(n=>['FLOW_OBSERVATION','PARAMETER'].includes(n.data('kind')))"));
+  assert(await board("[...document.querySelectorAll('#sitemap-tree button[data-path]')].find(b=>b.dataset.path==='/api/catalog').previousElementSibling.getAttribute('aria-expanded')==='false'"));
+
+  await board("document.querySelector('#search').value='/api/catalog/42';document.querySelector('#search').dispatchEvent(new Event('input'));document.querySelector('#search').dispatchEvent(new Event('change'))");
+  await board("document.querySelector('#sitemap-tree .sitemap-leaf').click()");
+  await until(()=>board("document.querySelector('#evidence code')?.textContent.endsWith('/api/catalog/42')"),"전체 엔드포인트 경로");
+  await board("[...document.querySelectorAll('#evidence details[data-section]')].filter(e=>['http','parameters'].includes(e.dataset.section)).forEach(e=>e.open=true)");
+  await until(()=>board(`[...document.querySelectorAll('[data-section=parameters] tbody tr')].some(r=>r.textContent.includes('쿼리') && r.textContent.includes('page') && r.textContent.includes('Gori 요청'))
+    && [...document.querySelectorAll('[data-section=parameters] tbody tr')].some(r=>r.textContent.includes('본문(JSON)') && r.textContent.includes('label') && r.textContent.includes('Gori Params'))`),"Gori 파라미터 위치·이름·출처");
+  assert(await board("!document.querySelector('#evidence').textContent.includes('PRIVATE_') && document.querySelector('[data-section=http]').textContent.includes('/api/catalog/42')"));
+  const latest=(await json(source+"/activity")).requests.find(f=>f.path==="/api/catalog/42");
+  assert(latest);
+  await board("document.querySelector('#flow-lookup').closest('details').open=true; document.querySelector('#flow-number').value="+JSON.stringify(String(latest.fid))+"; document.querySelector('#flow-lookup').requestSubmit()");
+  await until(()=>board("document.querySelector('#flow-result').textContent.includes('지도에 저장됨')"),"Flow 상태 조회");
+
+  await evalIn(page,"document.querySelector('#list').click()");
+  await until(()=>evalIn(page,"!document.querySelector('#detail').disabled"),"상품 데이터");
+  await evalIn(page,"document.querySelector('#detail').click()");
+  await until(()=>evalIn(page,"document.querySelector('#modal').open"),"지연 JS");
+  await until(()=>board("[...sitemap.endpoints.values()].some(e=>e.path==='/api/items/detail')"),"신규 호출 API 반영");
+  await board("document.querySelector('#search').value='/api/items/detail';document.querySelector('#search').dispatchEvent(new Event('input')); document.querySelector('#sitemap-tree .sitemap-leaf').click()");
+  await until(()=>board("document.querySelector('[data-section=calls]').textContent.includes('detail() → fetch → POST /api/items/detail')"),"프록시 캡처의 JS 호출 구조");
+  assert.deepEqual(await json(source+"/browser/sessions"),[]);
+  return {browser:Browser,proxyOnly:true,globalSearch:true,closedGroupUpdated:true,selectionPreserved:true,
+    observations:3,flow:latest.fid,path:latest.path,queryAndBody:true,callStructure:true};
+}
+
 (async () => {
   const {webSocketDebuggerUrl, Browser} = await json(debug + "/json/version");
   const cdp = await connect(webSocketDebuggerUrl);
   try {
     const targets = async () => (await cdp.call("Target.getTargets")).targetInfos;
-    const worker = await until(async () => (await targets()).find(t => t.url.endsWith("/worker.js") && t.type === "service_worker"));
-    const ext = worker.url.split("/").slice(0,3).join("/");
     const shop = await until(async () => (await targets()).find(t => t.url === site + "/shop" && t.type === "page"));
-    const popup = await cdp.call("Target.createTarget", {url:ext+"/popup.html"});
     async function attach(target) {
       const {sessionId} = await cdp.call("Target.attachToTarget",{targetId:target.targetId,flatten:true});
       return (method,params) => cdp.call(method,params,sessionId);
     }
-    const page = await attach(shop), control = await attach(popup);
+    const page=await attach(shop);
     async function evalIn(target,expression) {
       const result = await target("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true,userGesture:true});
       if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description);
       return result.result.value;
     }
+    if(process.env.WEBMAP_DEMO_STAGE==="SITEMAP"){
+      console.log(JSON.stringify(await exerciseSitemap({Browser,cdp,attach,evalIn,page})));
+      return;
+    }
+    const worker = await until(async () => (await targets()).find(t => t.url.endsWith("/worker.js") && t.type === "service_worker"));
+    const ext=worker.url.split("/").slice(0,3).join("/");
+    const popup=await cdp.call("Target.createTarget",{url:ext+"/popup.html"});
+    const control=await attach(popup);
     async function rpc(msg) {
       const r = await evalIn(control,"chrome.runtime.sendMessage("+JSON.stringify(msg)+")");
       if (r.error) throw Error(r.error);
@@ -121,8 +203,9 @@ async function json(url) {
       assert(edge && edge.evidence_ref.file==="/detail-chunk.js" && edge.evidence_ref.line===1);
       assert(data.edges.some(e=>e.kind==="ACTION_TEMPORALLY_ASSOCIATED_WITH_REQUEST" && e.verification_state==="SUGGESTED"));
       assert(data.edges.some(e=>e.kind==="FLOW_OBSERVES_ENDPOINT" && e.evidence_ref.id===firstId));
-      const view = await attach(await cdp.call("Target.createTarget",{url:base+"/map"}));
+      const view = await attach(await cdp.call("Target.createTarget",{url:base+"/map?project=shop&session="+sid}));
       await until(()=>evalIn(view,"!!document.querySelector('#graph canvas') && document.querySelector('#tree').textContent.includes('상세 보기')"));
+      await evalIn(view,"document.querySelector('#recent-tools').open=true");
       await until(()=>evalIn(view,"!!document.querySelector('#activity-list button[data-flow=\""+firstId+"\"]')"),"최근 요청 목록");
       await evalIn(view,"document.querySelector('#activity-list button[data-flow=\""+firstId+"\"]').click()");
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('상세 보기')"),"최근 요청에서 클릭 근거 확인");
@@ -136,7 +219,7 @@ async function json(url) {
       await evalIn(view,"[...document.querySelectorAll('#evidence button')].find(b=>b.textContent.includes('/detail-chunk.js')).click()");
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('/detail-chunk.js')"));
       await evalIn(view,"document.querySelector('#graph-mode').value='evidence'; document.querySelector('#graph-mode').dispatchEvent(new Event('change'))");
-      assert(await evalIn(view,"graph.nodes().filter(n=>n.data('kind')==='FLOW_OBSERVATION').length>0"));
+      await until(()=>evalIn(view,"graph.nodes().filter(n=>n.data('kind')==='FLOW_OBSERVATION').length>0"));
       await evalIn(view,"[...document.querySelectorAll('#tree button')].find(b=>b.textContent==='POST /api/items/detail').click()");
       await evalIn(view,"[...document.querySelectorAll('#evidence button')].find(b=>b.textContent.includes('Flow가 관찰한 API')).click()");
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('근거 ID"+firstId+"') || document.querySelector('#evidence').textContent.includes('Flow ID 복사')"));
@@ -171,7 +254,9 @@ async function json(url) {
       await until(()=>evalIn(view,"[...document.querySelectorAll('#tree button')].some(b=>b.textContent==='POST /api/items/detail')"),"전체 JS 참조 목록 전환");
       await evalIn(view,"[...document.querySelectorAll('#tree button')].find(b=>b.textContent==='GET /api/items/export').click()");
       await until(()=>evalIn(view,"['프로젝트 HTTP 관찰','선택 세션 요청 미관찰','exportItems()'].every(t=>document.querySelector('#evidence').textContent.includes(t)) && document.querySelector('#evidence select')?.value==='IN_REVIEW'"),"관찰 후 JS와 검토 상태");
-      await evalIn(view,"document.querySelector('#session').value=''; document.querySelector('#category').value='all'; document.querySelector('#session').dispatchEvent(new Event('change'))");
+      await evalIn(view,"document.querySelector('#session').value=''; document.querySelector('#category').value='all'; document.querySelector('#graph-mode').value='feature'; document.querySelector('#session').dispatchEvent(new Event('change'))");
+      await until(()=>evalIn(view,"usingSitemap() && document.querySelector('#scope-tree').hidden"));
+      await evalIn(view,"openSitemapGroup([...sitemap.groups.values()].find(g=>g.path==='/api/items').key)");
       await until(()=>evalIn(view,"!!graph?.nodes().filter(n=>n.data('kind')==='ENDPOINT' && n.data('label')==='GET /api/items').length"));
       await evalIn(view,"focus(graph.nodes().filter(n=>n.data('kind')==='ENDPOINT' && n.data('label')==='GET /api/items').first().id())");
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('HTTP 관찰 건수')"));

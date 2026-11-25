@@ -12,11 +12,11 @@ from .browser import router as browser_router
 from .correlation import router as correlation_router
 from .javascript import router as javascript_router
 from .maintenance import maintenance_tick
-from .observed_schema import api_sample
+from .map_inventory import endpoint_detail
 from .path_display import PathDisplay, search_aliases, shown
 from .settings import browser_token, load
 from .store import connect
-from .sync import Sync
+from .sync import Sync, route_observation
 from .system_map import router as system_map_router
 
 
@@ -172,57 +172,7 @@ def create_app(config=None, *, automatic=True):
 
     @app.get(prefix + "/endpoints/{eid}")
     def detail(pid: str, eid: int):
-        ep = rows(pid, "SELECT * FROM current_routes WHERE id=?", (eid,))
-        if not ep:
-            raise HTTPException(404)
-        key = (ep[0]["origin"], ep[0]["method"], ep[0]["canonical"])
-        members = (
-            "SELECT id FROM current_routes WHERE origin=? AND method=? AND canonical=?"
-        )
-        result = {
-            **ep[0],
-            "generation": project(pid).generation,
-            "members": rows(
-                pid,
-                f"""SELECT e.path,c.pattern AS candidate FROM endpoints e
-            LEFT JOIN route_candidates c ON c.ep=e.id WHERE e.id IN ({members}) ORDER BY e.path""",
-                key,
-            ),
-            "parameters": rows(
-                pid,
-                f"SELECT DISTINCT location,name FROM parameters WHERE ep IN ({members}) ORDER BY location,name",
-                key,
-            ),
-            "observations": rows(
-                pid,
-                f"SELECT count(*) AS total FROM flows WHERE ep IN ({members}) AND missing=0 AND gen=?",
-                (*key, project(pid).generation),
-            )[0]["total"],
-            "recent_evidence": rows(
-                pid,
-                f"SELECT * FROM flows WHERE ep IN ({members}) ORDER BY stamp DESC,fid DESC LIMIT 100",
-                key,
-            ),
-            "route_group": next(
-                iter(
-                    rows(
-                        pid,
-                        "SELECT label,version FROM route_overrides WHERE path=? ORDER BY version DESC LIMIT 1",
-                        (ep[0]["path"],),
-                    )
-                ),
-                None,
-            ),
-        }
-        paths = display(pid)
-        with connect(project(pid)) as db:
-            result["openapi_sample"] = api_sample(
-                db, project(pid), key[0], result["path"], key[1]
-            )
-        for item in [result, *result["members"]]:
-            item["path"] = shown(paths, key[0], item["path"])
-        result["canonical"] = shown(paths, key[0], result["canonical"])
-        return result
+        return endpoint_detail(project(pid), eid, display(pid))
 
     @app.get(prefix + "/changes")
     def changes(pid: str, offset: int = Query(0, ge=0)):
@@ -236,15 +186,64 @@ def create_app(config=None, *, automatic=True):
         with connect(p) as db:
             result = dict(
                 db.execute(
-                    "SELECT k,v FROM meta WHERE k IN ('anchor','generation','error','last_success','inventory_note','history_mode','last_cycle','last_nonempty_cycle')"
+                    """SELECT k,v FROM meta WHERE k IN ('anchor','generation','error',
+                    'last_success','inventory_note','history_mode','last_cycle','last_nonempty_cycle',
+                    'capture_revision','map_revision','analysis_worker_error')"""
                 )
             )
+            browser_revision = db.execute(
+                "SELECT coalesce(max(rowid),0) FROM browser_events"
+            ).fetchone()[0]
         return result | {
             "show_raw_paths": p.show_raw_paths,
+            "browser_revision": browser_revision,
+            "capture_revision": int(result.get("capture_revision", 0)),
+            "map_revision": int(result.get("map_revision", 0)),
             "interval_seconds": p.interval,
             "last_cycle": json.loads(result.get("last_cycle", "{}")),
             "last_nonempty_cycle": json.loads(result.get("last_nonempty_cycle", "{}")),
         }
+
+    @app.get(prefix + "/map/locate/{fid}")
+    def locate_flow(pid: str, fid: int):
+        p = project(pid)
+        if fid <= 0 or fid >= 2**63 - 1:
+            raise HTTPException(422, "유효한 Gori Flow 번호를 입력하세요.")
+        known = rows(
+            pid,
+            """SELECT f.ep AS endpoint_id,f.missing,f.media,i.id AS group_id
+                FROM flows f JOIN current_routes e ON e.id=f.ep
+                JOIN inventory_http i ON (i.origin,i.method,i.path)=(e.origin,e.method,e.canonical)
+                WHERE f.gen=? AND f.fid=? ORDER BY f.missing LIMIT 1""",
+            (p.generation, fid),
+        )
+        if known:
+            item = known[0]
+            return {
+                "state": "missing" if item["missing"] else "observed",
+                "endpoint_id": item["group_id"],
+                "asset": item["media"]
+                in (
+                    "application/javascript",
+                    "text/javascript",
+                    "application/ecmascript",
+                    "text/ecmascript",
+                ),
+            }
+        if not p.source.is_file():
+            return {"state": "unavailable"}
+        try:
+            flow = engines[pid].gori.lookup_flow(fid)
+        except RuntimeError:
+            return {"state": "unavailable"}
+        if not flow:
+            return {"state": "not_found"}
+        _, _, reason = route_observation(p, flow)
+        return (
+            {"state": "excluded", "reason": reason}
+            if reason
+            else {"state": "awaiting_sync"}
+        )
 
     @app.get(prefix + "/activity")
     def activity(pid: str, limit: int = Query(30, ge=1, le=100)):
@@ -252,12 +251,13 @@ def create_app(config=None, *, automatic=True):
         paths = display(pid)
         data = rows(
             pid,
-            """SELECT f.source,f.fid,f.stamp,f.status,f.pending,e.id AS endpoint_id,
+            """SELECT f.source,f.fid,f.stamp,f.status,f.pending,e.id AS endpoint_id,i.id AS sitemap_id,
                 e.origin,e.method,e.path,
                 (SELECT count(*) FROM flows all_f WHERE all_f.ep=e.id AND all_f.gen=f.gen AND all_f.missing=0) observations,
                 NOT EXISTS (SELECT 1 FROM flows earlier WHERE earlier.ep=e.id AND earlier.gen=f.gen
                   AND earlier.missing=0 AND (earlier.stamp,earlier.fid,earlier.source)<(f.stamp,f.fid,f.source)) first
-            FROM flows f JOIN endpoints e ON e.id=f.ep
+            FROM flows f JOIN current_routes e ON e.id=f.ep
+              JOIN inventory_http i ON (i.origin,i.method,i.path)=(e.origin,e.method,e.canonical)
             WHERE f.gen=? AND f.missing=0 ORDER BY f.stamp DESC,f.fid DESC,f.source DESC LIMIT ?""",
             (p.generation, limit),
         )

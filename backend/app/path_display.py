@@ -17,15 +17,22 @@ class PathDisplay:
         self.gori = gori
         self.paths = {}
         self.expires = 0
+        self.revision = None
         self.lock = Lock()
 
     def read(self):
         if not self.project.show_raw_paths:
             return {}
         with self.lock:
-            if monotonic() >= self.expires:
+            with connect(self.project) as db:
+                revision = db.execute(
+                    "SELECT v FROM meta WHERE k='capture_revision'"
+                ).fetchone()
+            revision = revision[0] if revision else "0"
+            if revision != self.revision or monotonic() >= self.expires:
                 self.paths = self.collect()
                 self.expires = monotonic() + REFRESH_SECONDS
+                self.revision = revision
             return self.paths
 
     def invalidate(self):
