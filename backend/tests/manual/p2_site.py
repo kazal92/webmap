@@ -123,6 +123,7 @@ def product_site(map_demo=False):
             "export async function detail(){return (await (await fetch('/api/items/detail?id=7',{method:'POST',body:'P2_PRIVATE_REQUEST_BODY'})).json()).description}"
             + (
                 "\nexport function exportItems(){return fetch('/api/items/export',{method:'GET'})}"
+                "\nconst clientSecret = 'SYNTHETIC_REVIEW_SECRET_ONLY';"
                 if map_demo
                 else ""
             ),

@@ -80,7 +80,9 @@ safe_names=["api","items","detail","detail.js"]
                 "response": {
                     "body": {
                         "encoding": "text",
-                        "text": "export function detail(){return fetch('/api/items/detail?id=PRIVATE_MARKER',{method:'POST'});}",
+                        "text": "export function detail(){return fetch('/api/items/detail?id=PRIVATE_MARKER',{method:'POST'});}"
+                        "\nconst clientSecret = 'FAKE_CREDENTIAL_FOR_FIXTURE';"
+                        "\nlocation.assign('/api/items/detail');",
                         "size": JS_LIMIT + 1 if fid == 3 else 128,
                         "truncated": fid == 3,
                     }
@@ -94,11 +96,16 @@ safe_names=["api","items","detail","detail.js"]
     with connect(p) as db:
         assert db.execute("SELECT count(*) FROM js_analysis_cache").fetchone()[0] == 1
         assert "PRIVATE_MARKER" not in "\n".join(db.iterdump())
+        assert "FAKE_CREDENTIAL_FOR_FIXTURE" not in "\n".join(db.iterdump())
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as c:
         assert c.get("/javascript").status_code == 200
-        page = c.get("/api/v1/projects/shop/javascript?offset=1").raise_for_status().json()
+        page = (
+            c.get("/api/v1/projects/shop/javascript?offset=1").raise_for_status().json()
+        )
         assert [item["fid"] for item in page] == [2, 1]
         result = c.get("/api/v1/projects/shop/javascript/proxy/1").json()
         assert result["functions"][0]["name"] == "detail"
         assert result["calls"][0]["state"] == "STATIC_REFERENCE"
         assert result["calls"][0]["observed_endpoint"]
+        assert result["calls"][1]["state"] == "NAVIGATION"
+        assert result["sensitive_candidates"][0]["line"] == 2

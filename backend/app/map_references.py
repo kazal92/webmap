@@ -7,7 +7,12 @@ from fastapi import HTTPException
 
 from .javascript import asset_query
 
-REFERENCE_STATES = {"STATIC_REFERENCE", "COMMENT_ONLY", "DYNAMIC_UNRESOLVED"}
+REFERENCE_STATES = {
+    "STATIC_REFERENCE",
+    "COMMENT_ONLY",
+    "NAVIGATION",
+    "DYNAMIC_UNRESOLVED",
+}
 
 
 def reference_key(origin, path, method):
@@ -45,7 +50,12 @@ def catalog(db, project, session=None):
             session_requests.add((e["origin"], e["path"], e["method"]))
 
     refs, gaps, versions = {}, [], {}
-    reviewed = {r["key"]: dict(r) for r in db.execute("SELECT * FROM api_map_reviews")}
+    reviewed = {
+        r["key"]: dict(r)
+        for r in db.execute(
+            "SELECT r.*, coalesce(n.note,'') note FROM api_map_reviews r LEFT JOIN api_review_notes n USING(key)"
+        )
+    }
 
     def entry(origin, path, method):
         key = reference_key(origin, path, method)
@@ -71,7 +81,7 @@ def catalog(db, project, session=None):
         "ORDER BY a.stamp DESC,a.fid DESC,a.source",
         (gen,),
     )
-    analyzed = 0
+    analyzed = pending = failures = 0
     for a in assets:
         asset = (a["origin"], a["path"])
         if asset in versions:
@@ -81,10 +91,15 @@ def catalog(db, project, session=None):
             "file": a["path"],
             "asset_origin": a["origin"],
             "flow": a["fid"],
+            "source": a["source"],
             "digest": a["digest"],
             "at": a["stamp"],
         }
         if a["status"] != "OK":
+            if a["status"] is None:
+                pending += 1
+            else:
+                failures += 1
             gaps.append(location | {"kind": a["status"] or "UNANALYZED"})
             continue
         analyzed += 1
@@ -100,6 +115,7 @@ def catalog(db, project, session=None):
                 "line": call["line"],
                 "column": call["column"],
                 "original": call.get("original"),
+                "sensitive_count": len(data.get("sensitive_candidates", ())),
             }
             if call["state"] == "DYNAMIC_UNRESOLVED":
                 gaps.append(evidence | {"path": call["path"]})
@@ -119,7 +135,7 @@ def catalog(db, project, session=None):
         comment_assets.update(
             (path_key, e["asset_origin"] + e["file"])
             for e in r["evidence"]
-            if e["kind"] == "COMMENT_ONLY"
+            if e["kind"] in {"COMMENT_ONLY", "NAVIGATION"}
         )
         if any(e["kind"] == "STATIC_REFERENCE" for e in r["evidence"]):
             calls_by_path.setdefault(path_key, []).append(r)
@@ -166,6 +182,7 @@ def catalog(db, project, session=None):
     for key, r in refs.items():
         old = reviewed.get(key)
         r["review"] = old["state"] if old else "UNREVIEWED"
+        r["note"] = old["note"] if old else ""
         r["reviewed_at"] = old["reviewed_at"] if old else None
         before = json.loads(old["evidence"]) if old else []
         if isinstance(before, dict):
@@ -182,6 +199,8 @@ def catalog(db, project, session=None):
         "origins": sorted(project.origins),
         "captured": len(versions),
         "analyzed": analyzed,
+        "pending": pending,
+        "failures": failures,
         "gaps": gaps,
     }
 

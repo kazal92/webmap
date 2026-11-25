@@ -42,6 +42,7 @@ def config(tmp_path):
         example.replace("/absolute/path/to/gori-project.sqlite", "source.sqlite")
         .replace('["proxy"]', '["import"]')
         .replace('"preview"', '"preview","old","v1","2026"')
+        + "\nunmasked_paths = []\nshow_raw_paths = false\n"
     )
     (tmp_path / "source.sqlite").touch()
     return file
@@ -609,3 +610,52 @@ def test_recent_requests_and_sync_exclusion_counts(config, monkeypatch):
         assert [r["fid"] for r in requests] == [2, 1]
         assert [r["first"] for r in requests] == [0, 1]
         assert all(r["observations"] == 2 for r in requests)
+
+
+def test_observed_openapi_keeps_structure_only(config):
+    from app.observed_schema import api_sample, update_samples
+
+    p = load(config)["demo"]
+    Sync(p, Fixture())
+    document = {
+        "servers": [{"url": "https://p0.invalid"}],
+        "paths": {
+            "/api/items": {
+                "post": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "page": {
+                                                "type": "integer",
+                                                "example": "EXAMPLE_PRIVATE",
+                                            },
+                                            "SENSITIVE_PROPERTY_NAME": {
+                                                "type": "string"
+                                            },
+                                        },
+                                        "description": "EXAMPLE_PRIVATE",
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    with connect(p) as db:
+        secret = db.execute("SELECT v FROM meta WHERE k='path_key'").fetchone()[0]
+        update_samples(db, p, secret, document)
+        saved = api_sample(db, p, "https://p0.invalid:443", "/api/items", "POST")
+        schema = saved["payload"]["responses"]["200"]["application/json"]
+        assert schema == {
+            "type": "object",
+            "properties": {"page": {"type": "integer"}},
+            "other_properties": 1,
+        }
+        assert "EXAMPLE_PRIVATE" not in "\n".join(db.iterdump())
+        assert "SENSITIVE_PROPERTY_NAME" not in "\n".join(db.iterdump())

@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .store import connect
+from .store import bump, connect
 
 SUGGESTED = "SUGGESTED"
 
@@ -164,6 +164,7 @@ def recompute(p, sid):
                 action, action_request = None, None
             proposed.append((req_id, e, candidates, truncated, action, action_request))
 
+        changed = False
         for req_id, e, candidates, truncated, action, action_request in proposed:
             decisions = reviews.get(req_id, {})
             for candidate in candidates:
@@ -231,10 +232,14 @@ def recompute(p, sid):
                     "provenance": "MANUAL" if session["feature"] else SUGGESTED,
                 },
             }
-            db.execute(
-                "INSERT INTO correlations(request,session,payload) VALUES(?,?,?) ON CONFLICT(request) DO UPDATE SET payload=excluded.payload",
+            updated = db.execute(
+                """INSERT INTO correlations(request,session,payload) VALUES(?,?,?)
+                ON CONFLICT(request) DO UPDATE SET payload=excluded.payload WHERE correlations.payload<>excluded.payload""",
                 (req_id, sid, json.dumps(payload, ensure_ascii=False)),
             )
+            changed |= updated.rowcount > 0
+        if changed:
+            bump(db, "map_revision")
     return {"requests": len(proposed)}
 
 

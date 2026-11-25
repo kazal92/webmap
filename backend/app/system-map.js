@@ -1,5 +1,7 @@
 "use strict";
 const el=id=>document.getElementById(id);
+const roleNames={guest:"비로그인",member:"일반 사용자",admin:"관리자"};
+let roleOffset=0;
 const kindLabels={PROJECT:"프로젝트",ORIGIN:"Origin",FEATURE:"기능",PAGE:"화면",UI_ACTION:"동작",
   BROWSER_REQUEST:"브라우저 요청",FLOW_OBSERVATION:"HTTP 관찰",FLOW_CANDIDATE:"Flow 후보",
   ENDPOINT:"API",PARAMETER:"파라미터",JS_ASSET:"JS 파일",JS_FUNCTION:"JS 함수",PATH_CANDIDATE:"경로 후보"};
@@ -79,7 +81,8 @@ function evidenceButton(parent, edge, label){
   button.onclick=()=>selectEdge(edge);
 }
 const referenceKinds={STATIC_REFERENCE:"코드상 API 호출",COMMENT_ONLY:"주석 참조",GORI_REFERENCE:"Gori 경로 참조",
-  DYNAMIC_UNRESOLVED:"동적 주소 미해결",UNANALYZED:"분석 대기",PARSE_ERROR:"파싱 실패",TRUNCATED:"크기 제한"};
+  NAVIGATION:"화면 이동 링크",DYNAMIC_UNRESOLVED:"동적 주소 미해결",UNANALYZED:"분석 대기",PARSE_ERROR:"파싱 실패",
+  TRUNCATED:"크기 제한",SOURCE_CHANGED:"Gori 원본 변경",ANALYZER_ERROR:"분석기 오류",UNAVAILABLE:"본문 미확보"};
 const reviewStates={UNREVIEWED:"미검토",IN_REVIEW:"검토 중",REVIEWED:"검토 완료"};
 function referenceLocation(item){
   const location=item.file+(item.line?":"+item.line+":"+item.column:"");
@@ -93,7 +96,13 @@ function showReference(panel, ref){
   }
   add(panel,"p",ref.last_seen?"프로젝트 HTTP 관찰 · 최근 "+ref.last_seen:"프로젝트 HTTP 미관찰");
   if(ref.session_observed!==null) add(panel,"p",ref.session_observed?"선택 세션 요청 관찰":"선택 세션 요청 미관찰");
-  for(const item of ref.evidence) add(panel,"p",referenceLocation(item));
+  for(const item of ref.evidence){
+    add(panel,"p",referenceLocation(item));
+    if(item.sensitive_count && item.source){
+      const link=add(panel,"a","이 JS 파일의 민감정보 노출 후보 "+item.sensitive_count+"건");
+      link.href="/javascript?"+new URLSearchParams({project:el("project").value,source:item.source,fid:item.flow});
+    }
+  }
   if(ref.evidence.some(item=>item.kind==="STATIC_REFERENCE")) add(panel,"p","코드상 참조 · 이번 탐색의 함수 실행 미확인");
   if(ref.evidence_changed){
     const previous=add(panel,"details");
@@ -104,28 +113,44 @@ function showReference(panel, ref){
   const field=add(label,"select");
   field.replaceChildren(...Object.entries(reviewStates).map(([key,name])=>new Option(name,key)));
   field.value=ref.review;
-  const note=add(panel,"p");
-  field.onchange=()=>show(async()=>{
-    const root=base(), previous=ref.review;
-    field.disabled=true;
-    try{
-      const saved=await request(root+"/map/references/"+ref.key,{method:"PATCH",headers:{"Content-Type":"application/json",
-        "X-Webmap-Action":"review"},body:JSON.stringify({state:field.value})});
-      ref.review=saved.state;
-      note.textContent="저장됨";
-      if(ref.evidence_changed) note.textContent="저장됨 · 현재 근거로 검토 기준 갱신";
-    }catch(error){
-      field.value=previous;
-      throw error;
-    }finally{field.disabled=false;}
-  });
+  const noteLabel=add(panel,"label","점검 메모");
+  const input=add(noteLabel,"textarea");
+  input.maxLength=1000;
+  input.value=ref.note||"";
+  const save=add(panel,"button","메모 저장");
+  const notice=add(panel,"p");
+  function persist(includeNote){
+    return show(async()=>{
+      const root=base(),previous=ref.review;
+      field.disabled=save.disabled=true;
+      const body={state:field.value};
+      if(includeNote) body.note=input.value;
+      try{
+        const saved=await request(root+"/map/references/"+ref.key,{method:"PATCH",headers:{"Content-Type":"application/json",
+          "X-Webmap-Action":"review"},body:JSON.stringify(body)});
+        ref.review=saved.state;
+        if(includeNote) ref.note=input.value=saved.note;
+        notice.textContent="저장됨";
+      }catch(error){
+        field.value=previous;
+        throw error;
+      }finally{field.disabled=save.disabled=false;}
+    });
+  }
+  field.onchange=()=>persist(false);
+  save.onclick=()=>persist(true);
 }
 function inspectAction(node, side){
   const panel=add(side,"div");
-  show(async()=>{
+  let rendered;
+  refreshSelected=async()=>{
     const root=base(),session=el("session").value;
     const action=await request(root+"/map/actions/"+encodeURIComponent(session)+"/"+encodeURIComponent(node.facts.browser_event_id));
     if(!panel.isConnected) return;
+    const state=JSON.stringify(action);
+    if(rendered===state) return;
+    rendered=state;
+    panel.replaceChildren();
     if(!action.requests.length) add(panel,"p","시간상 연관된 요청이 없습니다.");
     for(const item of action.requests){
       const section=add(panel,"section");
@@ -135,7 +160,8 @@ function inspectAction(node, side){
       else add(section,"p","연결된 Gori Flow 없음");
       showReference(section,item.ref);
     }
-  });
+  };
+  show(refreshSelected);
 }
 function inspect(node){
   const side=el("evidence");
@@ -163,6 +189,12 @@ function inspect(node){
       summary.replaceChildren();
       facts(summary,{observations:data.observations,parameters:data.parameters.map(x=>x.location+"."+x.name),
         responses:[...new Set(flows.map(x=>x.status).filter(x=>x!==null))],gori_flows:flows.slice(0,10).map(x=>"#"+x.fid)});
+      if(data.openapi_sample){
+        const schema=add(summary,"details");
+        add(schema,"summary","OpenAPI 관찰 기반 스키마");
+        add(schema,"p",data.openapi_sample.match==="TEMPLATE"?"템플릿 경로 후보":"경로·Method 일치");
+        add(schema,"pre",JSON.stringify(data.openapi_sample.payload,null,2));
+      }
     };
     show(refreshSelected);
   }
@@ -341,7 +373,7 @@ async function refresh(preserve=false){
   const coverage=el("coverage"),scope=overview.scope;
   coverage.replaceChildren();
   add(coverage,"p",scope.session?scope.session.origin+" · "+scope.session.started+" ~ "+(scope.session.ended||"진행 중"):"프로젝트 전체 · "+scope.origins.join(", "));
-  add(coverage,"p","프로젝트에서 캡처한 JS 경로 "+scope.captured+"개 · 최신 캡처 분석 완료 "+scope.analyzed+"개 · 분석 공백 "+scope.gap_count+"건");
+  add(coverage,"p","캡처한 JS "+scope.captured+"개 · 분석 대기 "+scope.pending+"개 · 완료 "+scope.analyzed+"개 · 실패 "+scope.failures+"개");
   add(coverage,"p","탐색에서 로드되지 않은 번들은 조사 범위에 포함되지 않습니다.");
   const gaps=add(coverage,"ul");
   for(const gap of scope.gaps) add(gaps,"li",referenceLocation(gap));
@@ -358,6 +390,7 @@ async function refresh(preserve=false){
   el("changes").replaceChildren();
   for(const change of changes) add(el("changes"),"li",[change.at,change.kind,change.subject,change.detail].join(" · "));
   el("csv").href=root+"/map/inventory.csv";
+  el("review-csv").href=root+"/map/review.csv";
 }
 function clearEvidence(){
   refreshSelected=null;
@@ -393,6 +426,25 @@ function drawActivity(requests){
       const badge=document.createElement("p");
       badge.textContent="선택한 요청 · Gori Flow #"+row.fid+" · "+(row.pending?"응답 대기":"HTTP "+(row.status??"없음"));
       el("evidence").prepend(badge);
+      const context=add(el("evidence"),"div");
+      const refreshEndpoint=refreshSelected;
+      async function refreshContext(){
+        if(refreshEndpoint) await refreshEndpoint();
+        const data=await request(root+"/activity/"+encodeURIComponent(row.source)+"/"+row.fid);
+        if(!context.isConnected) return;
+        context.replaceChildren();
+        if(!data.matches.length) add(context,"p","연결된 탐색 세션 없음 · 확장 수집 또는 자동 연결 대기");
+        if(data.matches.length>1) add(context,"p","여러 탐색 세션에서 관찰됨");
+        for(const match of data.matches){
+          const label=[match.feature||"탐색",match.action||"동작 미연결",stateLabels[match.state]].filter(Boolean).join(" · ");
+          const link=add(context,"a",label);
+          link.href="/map?project="+encodeURIComponent(el("project").value)+"&session="+encodeURIComponent(match.session);
+          add(context,"br");
+        }
+        if(data.more) add(context,"p","최근 연결 10개 표시");
+      }
+      refreshSelected=refreshContext;
+      void show(refreshContext);
     });
   }
   list.scrollTop=scroll;
@@ -420,8 +472,9 @@ async function liveTick(){
     const data=await request(root+"/activity");
     if(root!==base()) return;
     const rows=JSON.stringify(data.requests);
-    const signature=rows+":"+data.browser_revision;
+    const signature=rows+":"+data.browser_revision+":"+data.map_revision;
     drawSyncStatus(data.sync, data.requests.length>0);
+    if(data.analysis_error) el("activity-summary").textContent+=" · "+data.analysis_error;
     if(rows!==activityRows){
       activityRows=rows;
       drawActivity(data.requests);
@@ -440,19 +493,61 @@ async function liveTick(){
     if(root===base()) el("activity-summary").textContent=error.message;
   }finally{activityBusy=false;}
 }
+function fillRoleSessions(sessions, reset){
+  const available=sessions.filter(s=>roleNames[s.role]);
+  for(const [id,index] of [["role-left",0],["role-right",1]]){
+    const select=el(id),current=select.value;
+    select.replaceChildren(new Option("선택",""),...available.map(s=>new Option(
+      roleNames[s.role]+" · "+(s.feature||s.origin)+" · "+new Date(s.started).toLocaleString(),s.id)));
+    select.value=!reset&&available.some(s=>s.id===current)?current:available[index]?.id||"";
+  }
+}
+async function compareRoles(){
+  const left=el("role-left").value,right=el("role-right").value,root=base();
+  const status=el("role-status"),target=el("role-results");
+  if(!left||!right||left===right){
+    status.textContent="역할을 지정한 서로 다른 두 세션을 선택하세요.";
+    return;
+  }
+  try{
+    const params=new URLSearchParams({left,right,offset:roleOffset});
+    const data=await request(root+"/map/roles?"+params);
+    if(root!==base()||left!==el("role-left").value||right!==el("role-right").value) return;
+    target.replaceChildren();
+    status.textContent=[data.left.origin,data.total+"개 경로",
+      "비교 미확인 "+(data.left.unresolved+data.right.unresolved)+"건",data.left.truncated||data.right.truncated?"일부 이벤트만 비교":""].filter(Boolean).join(" · ");
+    const table=add(target,"table");
+    const header=add(table,"thead").insertRow();
+    for(const value of ["요청",roleNames[data.left.role],roleNames[data.right.role]]) add(header,"th",value);
+    const body=add(table,"tbody");
+    const counts=side=>Object.entries(side).map(([code,n])=>(code==="unknown"?"응답 미확인":code)+" × "+n).join(", ")||"이 세션에서 미관찰";
+    for(const row of data.observations){
+      const tr=body.insertRow();
+      for(const value of [row.method+" "+row.path,counts(row.left),counts(row.right)]) add(tr,"td",value);
+    }
+    el("role-prev").hidden=roleOffset===0;
+    el("role-next").hidden=!data.more;
+  }catch(error){if(root===base()) status.textContent=error.message;}
+}
 async function loadSessions(root, initial=false){
   const current=el("session").value;
   const sessions=await request(root+"/browser/sessions");
   if(root!==base()) return;
   el("session").replaceChildren(new Option("프로젝트 전체",""),...sessions.map(s=>new Option(
     (s.feature||"탐색")+" · "+new Date(s.started).toLocaleString(),s.id)));
-  el("session").value=initial?sessions[0]?.id||"":current;
+  const fromLink=new URLSearchParams(location.search).get("session");
+  el("session").value=initial?(sessions.some(s=>s.id===fromLink)?fromLink:sessions[0]?.id||""):current;
+  fillRoleSessions(sessions,initial);
 }
 async function projectChanged(){
   const root=base();
   offset=0;
   activitySignature=activityRows=focusedEndpoint=undefined;
   clearEvidence();
+  roleOffset=0;
+  el("role-results").replaceChildren();
+  el("role-status").textContent="확장에서 역할을 지정한 탐색 세션 두 개를 선택하세요.";
+  el("role-prev").hidden=el("role-next").hidden=true;
   el("activity-list").replaceChildren();
   await loadSessions(root,true);
   if(root!==base()) return;
@@ -464,6 +559,9 @@ el("graph-mode").onchange=()=>{drawTree();drawGraph();el("evidence").textContent
 for(const field of ["session","category","search"]) el(field).onchange=()=>{focusedEndpoint=null;offset=0;show(refresh)};
 el("clear-focus").onclick=()=>{focusedEndpoint=null;show(refresh);};
 el("refresh").onclick=()=>show(refresh);
+el("compare-roles").onclick=()=>{roleOffset=0;compareRoles();};
+el("role-prev").onclick=()=>{roleOffset=Math.max(0,roleOffset-100);compareRoles();};
+el("role-next").onclick=()=>{roleOffset+=100;compareRoles();};
 el("prev").onclick=()=>{offset=Math.max(0,offset-dataset.page_size);show(refresh)};
 el("next").onclick=()=>{offset+=dataset.page_size;show(refresh)};
 el("fit").onclick=()=>graph?.fit(undefined,28);
@@ -476,6 +574,8 @@ el("sync").onclick=()=>show(async()=>{
 show(async()=>{
   const projects=await request("/api/v1/projects");
   el("project").replaceChildren(...projects.map(id=>new Option(id,id)));
+  const linked=new URLSearchParams(location.search).get("project");
+  if(projects.includes(linked)) el("project").value=linked;
   await projectChanged();
   setInterval(liveTick,2000);
 });

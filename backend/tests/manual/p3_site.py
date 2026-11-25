@@ -152,6 +152,7 @@ origins=["{origin}"]
 safe_names=["api","items","detail","page","id","shop","detail-chunk.js","frame","redirect","export","latest"]
 browser_labels=["상품 조회","목록 열기","상세 보기","상품 상세","닫기","탭 이동"]
 interval=1
+reconcile=2
 ''')
         os.environ["WEBMAP_BROWSER_TOKEN"] = __import__("secrets").token_urlsafe(32)
         uv(create_app(config), ui_port)

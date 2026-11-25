@@ -14,11 +14,12 @@ from fastapi.responses import FileResponse
 from .gori import Gori
 from .path_display import shown
 from .resources import is_static_path
+from .sensitive_hints import scan as sensitive_hints
 from .settings import origin
-from .store import connect
+from .store import bump, connect
 
 FILE = Path(__file__).with_name("js-analysis.cjs")
-VERSION = "p4-" + hashlib.sha256(FILE.read_bytes()).hexdigest()[:12]
+VERSION = "p4-review-" + hashlib.sha256(FILE.read_bytes()).hexdigest()[:12]
 JS_LIMIT = 512 * 1024
 MAP_LIMIT = 1024 * 1024
 SOURCE_MAP = re.compile(r"(?m)//[#@]\s*sourceMappingURL=([^\s]+)[ \t]*$")
@@ -176,7 +177,9 @@ def safe_target(project, secret, asset_url, row):
             for token in parsed.path.split("/")
         ]
         return org, "/".join(parts), "DYNAMIC_UNRESOLVED"
-    kind = "COMMENT_ONLY" if row["library"] == "comment" else "STATIC_REFERENCE"
+    kind = {"comment": "COMMENT_ONLY", "navigation": "NAVIGATION"}.get(
+        row["library"], "STATIC_REFERENCE"
+    )
     return org, project.path(parsed.path, secret), kind
 
 
@@ -232,7 +235,6 @@ def asset_query():
 def analyze(p, source, fid, gori=None):
     gori = gori or Gori(p)
     with connect(p) as db:
-        db.execute("BEGIN IMMEDIATE")
         asset = db.execute(
             asset_query() + " AND f.source=? AND f.fid=?", (p.generation, source, fid)
         ).fetchone()
@@ -297,11 +299,12 @@ def analyze(p, source, fid, gori=None):
                     output = parser(text, source_map)
                     state = output["status"]
                     payload = sanitize(p, secret, url, output, map_state)
+                    payload["sensitive_candidates"] = sensitive_hints(text)
                     if state == "ANALYZER_ERROR":
                         key = None  # 설치·시간 초과 등은 다음 시도에서 복구 가능
                     else:
                         db.execute(
-                            "INSERT INTO js_analysis_cache VALUES(?,?,?,?,?)",
+                            "INSERT OR IGNORE INTO js_analysis_cache VALUES(?,?,?,?,?)",
                             (
                                 key,
                                 state,
@@ -310,12 +313,17 @@ def analyze(p, source, fid, gori=None):
                                 json.dumps(payload, ensure_ascii=False),
                             ),
                         )
-        db.execute(
+        written = db.execute(
             """INSERT INTO js_analysis_flows VALUES(?,?,?,?,?,?)
           ON CONFLICT(gen,source,fid) DO UPDATE SET cache_key=excluded.cache_key,
-          status=excluded.status,map_fid=excluded.map_fid""",
+          status=excluded.status,map_fid=excluded.map_fid
+          WHERE js_analysis_flows.cache_key IS NOT excluded.cache_key
+             OR js_analysis_flows.status<>excluded.status
+             OR js_analysis_flows.map_fid IS NOT excluded.map_fid""",
             (p.generation, source, fid, key, state, map_fid),
         )
+        if written.rowcount:
+            bump(db, "map_revision")
     return {"status": state, "cached": cached}
 
 

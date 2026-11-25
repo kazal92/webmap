@@ -32,6 +32,8 @@ TITLES = {
     "inventory_map_1000_endpoints_paging": "P5 API 1,000개 페이지 분할",
     "js_only_catalog_review_and_scope_survive_changes": "P5 미관찰 집계·근거 변경·검토 상태 유지",
     "recent_requests_and_sync_exclusion_counts": "실시간 요청 순서·재호출·수집 제외 집계",
+    "observed_openapi_keeps_structure_only": "OpenAPI 구조 표본의 값 및 비허용 키 제외",
+    "role_comparison_and_review_export_keep_evidence_bounded": "역할별 HTTP 관찰과 검토 메모 내보내기",
     "history_matches_har": "HAR와 History의 요청·응답 대조",
     "sitemap_and_export": "Sitemap과 OpenAPI의 Method·상태 대조",
     "params_samples_are_present": "Params 출력의 이름·위치·샘플 값 확인",
@@ -342,6 +344,29 @@ def p5_results():
                 and r["liveObservations"] == 16
                 and r["viewportPreserved"],
             )
+        )
+    if "autoCorrelation" in r:
+        rows.extend(
+            [
+                (
+                    "자동 수집 연결",
+                    "수동 버튼 없이 상세 Flow와 지연 JS 연결",
+                    f"Flow #{r['flow']} · {r['jsFile']}",
+                    r["autoCorrelation"] and r["autoJs"],
+                ),
+                (
+                    "역할별 관찰",
+                    "지정한 두 세션의 HTTP 근거 표시",
+                    "상품 최신 요청: 일반 사용자 미관찰 · 관리자 HTTP 200",
+                    r["roleComparison"],
+                ),
+                (
+                    "검토 근거",
+                    "OpenAPI 구조, JS 노출 후보와 메모 CSV",
+                    f"HTTP 200 구조 · JS 위치 후보 {r['sensitiveHints']}건 · 메모 내보냄",
+                    r["schema"] and r["sensitiveHints"] > 0 and r["reviewNote"],
+                ),
+            ]
         )
     return (
         "<h2>P5 상품 흐름 통합 지도 실측</h2><p>"

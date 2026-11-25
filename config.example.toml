@@ -8,10 +8,6 @@ gori_db = "/absolute/path/to/gori-project.sqlite"
 origins = ["https://p0.invalid:443"]
 # 개인정보가 아닌 고정 경로 조각과 보관 가능한 파라미터 이름
 safe_names = ["api", "items", "page", "category", "app.js", "preview"]
-# 다음 목록에는 공개 가능한 고정 경로 전체를 입력한다.
-unmasked_paths = []
-# true이면 로컬 대시보드에서 Gori에 남아 있는 원래 URL 경로를 표시한다.
-show_raw_paths = false
 sources = ["proxy"]
 generation = 1
 interval = 60

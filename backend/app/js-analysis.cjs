@@ -114,6 +114,9 @@ traverse(ast,{
   JSXAttribute(path) {
     const node=path.node;
     const value=node.value;
+    if (path.parent.name?.name==="a" && node.name.name==="href") {
+      add(path,"navigation",null,boundLiteral(path,value?.expression||value));
+    }
     if (hints.length<500 && /^on[A-Z][A-Za-z]+$/.test(node.name.name || "") && value?.type==="JSXExpressionContainer") {
       const binding = path.scope.getBinding(value.expression.name || "");
       const def=binding?.path.isFunctionDeclaration()?binding.path:binding?.path.isVariableDeclarator()?binding.path.get("init"):null;
@@ -122,6 +125,9 @@ traverse(ast,{
   },
   CallExpression(path) {
     const n=path.node, c=n.callee, d=dotted(c), [a,b]=n.arguments;
+    if (["location.assign","location.replace","window.location.assign","window.location.replace"].includes(d)) {
+      return add(path,"navigation",null,boundLiteral(path,a));
+    }
     if (c.type==="Import" && hints.length<500) hints.push({kind:"DYNAMIC_IMPORT",...location(n)});
     if (d==="fetch" && !path.scope.getBinding("fetch") || d==="window.fetch" || d==="globalThis.fetch") {
       return add(path,"fetch",selectMethod(b,"method","GET"),boundLiteral(path,a));

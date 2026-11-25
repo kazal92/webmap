@@ -78,7 +78,7 @@ async function json(url) {
     await until(()=>evalIn(page,"!!document.querySelector('#list')"));
     await rpc({type:"config",connection:{server:base,key:process.env.WEBMAP_BROWSER_TOKEN}});
     const tab = await evalIn(control,"chrome.tabs.query({}).then(ts=>ts.find(t=>t.url==="+JSON.stringify(site+"/shop")+").id)");
-    await rpc({type:"start",project:"shop",origin:site,tab,feature:"상품 조회"});
+    await rpc({type:"start",project:"shop",origin:site,tab,feature:"상품 조회",role:"member"});
     const sid = await evalIn(control,"chrome.storage.local.get('capture').then(x=>x.capture.active.session)");
     const prefix = base+"/api/v1/projects/shop";
     const eventUrl = prefix+"/browser/sessions/"+sid+"/events";
@@ -100,17 +100,20 @@ async function json(url) {
       assert.equal(res.status,200);
       return json(results);
     }
+    const mapDemo=process.env.WEBMAP_DEMO_STAGE==="P5";
     const matched = await until(async ()=>{
-      const rows=await refresh();
+      const rows=await (mapDemo?json(results):refresh());
       return rows.find(r=>r.path==="/api/items/detail" && r.state==="MATCHED" && r.temporal?.label==="상세 보기");
     });
     assert.equal(matched.selected.status,200);
     const firstId = matched.selected.fid;
-    if (process.env.WEBMAP_DEMO_STAGE === "P5") {
-      const asset = await until(async () => (await json(prefix+"/javascript")).find(r=>r.path==="/detail-chunk.js"));
-      const analysis = await fetch(prefix+"/javascript/"+asset.source+"/"+asset.fid,
-        {method:"POST",headers:{"X-Webmap-Action":"sync"}});
-      assert.equal((await analysis.json()).status,"OK");
+    if (mapDemo) {
+      const asset = await until(async () => (await json(prefix+"/javascript")).find(r=>r.path==="/detail-chunk.js" && r.status==="OK"),"자동 JS 분석");
+      const analysis=await json(prefix+"/javascript/"+asset.source+"/"+asset.fid);
+      assert(analysis.sensitive_candidates.length>0);
+      assert(!JSON.stringify(analysis).includes("SYNTHETIC_REVIEW_SECRET_ONLY"));
+      const activity=await json(prefix+"/activity/proxy/"+firstId);
+      assert(activity.matches.some(m=>m.session===sid && m.action==="상세 보기"));
       await rpc({type:"stop"});
       const data = await json(prefix+"/map/graph?session="+sid);
       assert(data.tree.some(row=>row.action==="상세 보기" && row.request==="POST /api/items/detail" && row.endpoint_node));
@@ -120,6 +123,9 @@ async function json(url) {
       assert(data.edges.some(e=>e.kind==="FLOW_OBSERVES_ENDPOINT" && e.evidence_ref.id===firstId));
       const view = await attach(await cdp.call("Target.createTarget",{url:base+"/map"}));
       await until(()=>evalIn(view,"!!document.querySelector('#graph canvas') && document.querySelector('#tree').textContent.includes('상세 보기')"));
+      await until(()=>evalIn(view,"!!document.querySelector('#activity-list button[data-flow=\""+firstId+"\"]')"),"최근 요청 목록");
+      await evalIn(view,"document.querySelector('#activity-list button[data-flow=\""+firstId+"\"]').click()");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('상세 보기')"),"최근 요청에서 클릭 근거 확인");
       await evalIn(view,"[...document.querySelectorAll('#tree details')].find(d=>d.firstChild.textContent==='상세 보기').querySelector('.action-evidence').click()");
       await until(()=>evalIn(view,"['POST /api/items/detail','Gori Flow #"+firstId+"','HTTP 200','detail()','실행 미확인'].every(t=>document.querySelector('#evidence').textContent.includes(t))"));
       assert.equal(await evalIn(view,"graph.nodes().filter(n=>n.data('label')==='POST /api/items/detail').length"),1);
@@ -146,7 +152,9 @@ async function json(url) {
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('exportItems()')"));
       await evalIn(view,"document.querySelector('#evidence select').value='IN_REVIEW'; document.querySelector('#evidence select').dispatchEvent(new Event('change'))");
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('저장됨')"));
+      await evalIn(view,"document.querySelector('#evidence textarea').value='상품 내보내기 확인 대기'; [...document.querySelectorAll('#evidence button')].find(b=>b.textContent==='메모 저장').click()");
       const url=prefix+"/map/references/"+initial[0].facts.review_key+"?session="+sid;
+      await until(async()=> (await json(url)).note==="상품 내보내기 확인 대기","메모 저장 확인");
       await evalIn(page,"fetch('/api/items/export',{method:'POST'}).then(r=>r.ok)");
       await until(async()=> (await json(prefix+"/endpoints?q=export")).some(n=>n.method==="POST"));
       assert.equal((await jsOnly()).length,1);
@@ -155,6 +163,8 @@ async function json(url) {
       assert.equal((await jsOnly()).length,0);
       assert.equal((await json(prefix+"/map/overview")).js_only,0);
       assert.equal(final.review,"IN_REVIEW");
+      assert.equal(final.note,"상품 내보내기 확인 대기");
+      assert((await (await fetch(prefix+"/map/review.csv")).text()).includes("상품 내보내기 확인 대기"));
       assert.equal(final.session_observed,false);
       assert(final.evidence.some(e=>e.function==="exportItems"));
       await evalIn(view,"document.querySelector('#category').value='js-references'; document.querySelector('#category').dispatchEvent(new Event('change'))");
@@ -175,11 +185,28 @@ async function json(url) {
       await until(()=>evalIn(view,"graph.nodes().some(n=>n.data('kind')==='UI_ACTION')"),"탐색 세션 그래프 복귀");
       await evalIn(view,"document.querySelector('#activity-list button').click()");
       await until(()=>evalIn(view,"!document.querySelector('#clear-focus').hidden && graph.$(':selected').first().data('label')==='GET /api/items/latest' && document.querySelector('#evidence').textContent.includes('선택한 요청')"),"세션 범위 밖 최신 요청의 API 그래프");
+      await rpc({type:"start",project:"shop",origin:site,tab,feature:"상품 조회",role:"admin"});
+      const admin = await evalIn(control,"chrome.storage.local.get('capture').then(x=>x.capture.active.session)");
+      await evalIn(page,"fetch('/api/items/latest',{cache:'no-store'}).then(r=>r.ok)");
+      await until(async()=> (await json(prefix+"/browser/sessions")).some(s=>s.id===admin),"관리자 세션 수신");
+      await until(async()=> (await json(prefix+"/browser/sessions/"+admin+"/events")).some(e=>e.path==="/api/items/latest" && e.kind==="NETWORK_RESPONSE"));
+      await rpc({type:"stop"});
+      const comparison=await json(prefix+"/map/roles?left="+sid+"&right="+admin);
+      assert.equal(comparison.left.role,"member");
+      assert.equal(comparison.right.role,"admin");
+      assert.deepEqual(comparison.observations.find(r=>r.path==="/api/items/latest").right,{"200":1});
+      assert.deepEqual(comparison.observations.find(r=>r.path==="/api/items/latest").left,{});
+      await until(()=>evalIn(view,"[...document.querySelector('#role-right').options].some(o=>o.value==="+JSON.stringify(admin)+")"),"역할별 세션 UI 갱신");
+      await evalIn(view,"document.querySelector('#role-left').value="+JSON.stringify(sid)+"; document.querySelector('#role-right').value="+JSON.stringify(admin)+"; document.querySelector('#compare-roles').closest('details').open=true; document.querySelector('#compare-roles').click()");
+      await until(()=>evalIn(view,"[...document.querySelectorAll('#role-results tbody tr')].some(t=>['/api/items/latest','이 세션에서 미관찰','200 × 1'].every(x=>t.textContent.includes(x)))"),"역할 비교 응답 표시");
+      const anchor=recent.requests.find(r=>r.fid===firstId);
+      await until(async()=> (await json(prefix+"/endpoints/"+anchor.endpoint_id)).openapi_sample?.payload.responses["200"],"OpenAPI 관찰 기반 스키마");
       console.log(JSON.stringify({browser:Browser,session:sid,action:matched.temporal.label,endpoint:matched.method+" "+matched.path,
         flow:firstId,jsFile:edge.evidence_ref.file,line:edge.evidence_ref.line,column:edge.evidence_ref.column,
         nodes:data.nodes.length,edges:data.edges.length,graphRendered:true,actionPanel:true,
         jsOnlyInitial:initial.length,jsOnlyAfterPost:1,jsOnlyAfterGet:0,reviewState:final.review,
-        liveRows:recent.requests.length,liveObservations:16,viewportPreserved:true}));
+        liveRows:recent.requests.length,liveObservations:16,viewportPreserved:true, autoCorrelation:true, autoJs:true,
+        roleComparison:true, schema:true, sensitiveHints:analysis.sensitive_candidates.length, reviewNote:true}));
       return;
     }
     // 같은 브라우저 페이지에서 5개 요청을 동시에 발생시킨다.

@@ -35,7 +35,7 @@ class Project:
     correlation_window_ms: int = 2000
     correlation_offset_ms: int = 0
     unmasked_paths: frozenset[str] = frozenset()
-    show_raw_paths: bool = False
+    show_raw_paths: bool = True
 
     def path(self, path, secret):
         if path in self.unmasked_paths:
@@ -116,7 +116,7 @@ def load(path):
             if u.path not in ("", "/") or u.query or u.fragment:
                 raise ValueError("origins에는 경로 제외")
         unmasked_paths = p.get("unmasked_paths", [])
-        show_raw_paths = p.get("show_raw_paths", False)
+        show_raw_paths = p.get("show_raw_paths", True)
         if not isinstance(show_raw_paths, bool):
             raise TypeError("show_raw_paths에는 true 또는 false를 입력하세요.")
         if not isinstance(unmasked_paths, list) or any(

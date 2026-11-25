@@ -9,10 +9,11 @@ from threading import Lock
 from urllib.parse import parse_qsl, urlsplit
 
 from .gori import Gori
+from .observed_schema import update_samples
 from .reconcile import comparison
 from .resources import is_static_path
 from .settings import origin
-from .store import connect, event, init, put
+from .store import bump, connect, event, init, put
 
 
 def digest(*values):
@@ -109,7 +110,7 @@ def observe(db, p, gen, r, secret):
         )
     event(db, "ENDPOINT_ADDED", ep)
     old = db.execute(
-        "SELECT ep,stamp FROM flows WHERE gen=? AND source=? AND fid=?",
+        "SELECT ep,stamp,status,media,pending,missing FROM flows WHERE gen=? AND source=? AND fid=?",
         (gen, r["source"], r["id"]),
     ).fetchone()
     if old and (old["stamp"] != stamp or old["ep"] != ep):
@@ -153,7 +154,11 @@ def observe(db, p, gen, r, secret):
     for key in keys:
         parameter(db, ep, "query", key)
     if old:
-        return "existing"
+        return (
+            "updated"
+            if tuple(old)[2:] != (status, media, int(r["state"] == "pending"), 0)
+            else "existing"
+        )
     return "repeat" if known else "new"
 
 
@@ -235,6 +240,8 @@ class Sync:
             ):
                 raise RuntimeError("원본 교체: generation 확인 필요")
             newgen = oldgen < p.generation
+            if newgen:
+                bump(db, "capture_revision")
             pending = db.execute(
                 "SELECT 1 FROM flows WHERE gen=? AND pending=1 AND missing=0 LIMIT 1",
                 (p.generation,),
@@ -316,6 +323,7 @@ class Sync:
                     (p.generation,),
                 ).fetchall():
                     if tuple(r) not in present:
+                        counts["missing"] += 1
                         db.execute(
                             "UPDATE flows SET missing=1 WHERE gen=? AND source=? AND fid=?",
                             (p.generation, *r),
@@ -380,6 +388,8 @@ class Sync:
         put(db, "last_cycle", json.dumps(counts))
         if counts:
             put(db, "last_nonempty_cycle", json.dumps(counts))
+        if any(counts[key] for key in ("new", "repeat", "updated", "missing")):
+            bump(db, "capture_revision")
         put(db, "error", "")
 
     def reconcile(self, db, secret):
@@ -446,3 +456,4 @@ class Sync:
             comparison(db, p, secret, sitemap, export)
             + ". Params 최대 2000 Flow, Export 최대 5000 Flow/1000 operation. 표본 부재로 삭제를 판정하지 않습니다.",
         )
+        update_samples(db, p, secret, export)

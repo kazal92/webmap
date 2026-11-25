@@ -11,6 +11,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .browser import router as browser_router
 from .correlation import router as correlation_router
 from .javascript import router as javascript_router
+from .maintenance import maintenance_tick
+from .observed_schema import api_sample
 from .path_display import PathDisplay, search_aliases, shown
 from .settings import load
 from .store import connect
@@ -40,8 +42,20 @@ def create_app(config=None, *, automatic=True):
                 except TimeoutError:
                     pass
 
+        async def analyses(engine):
+            while not stop.is_set():
+                await asyncio.to_thread(maintenance_tick, engine)
+                try:
+                    await asyncio.wait_for(stop.wait(), 2)
+                except TimeoutError:
+                    pass
+
         tasks = (
-            [asyncio.create_task(worker(e)) for e in engines.values()]
+            [
+                asyncio.create_task(job(e))
+                for e in engines.values()
+                for job in (worker, analyses)
+            ]
             if automatic
             else []
         )
@@ -197,6 +211,10 @@ def create_app(config=None, *, automatic=True):
             ),
         }
         paths = display(pid)
+        with connect(project(pid)) as db:
+            result["openapi_sample"] = api_sample(
+                db, project(pid), key[0], result["path"], key[1]
+            )
         for item in [result, *result["members"]]:
             item["path"] = shown(paths, key[0], item["path"])
         result["canonical"] = shown(paths, key[0], result["canonical"])
@@ -244,10 +262,17 @@ def create_app(config=None, *, automatic=True):
         browser_revision = rows(
             pid, "SELECT coalesce(max(rowid),0) AS revision FROM browser_events"
         )[0]["revision"]
+        analysis = rows(
+            pid,
+            "SELECT k,v FROM meta WHERE k IN ('map_revision','analysis_worker_error')",
+        )
+        analysis = {row["k"]: row["v"] for row in analysis}
         return {
             "requests": data,
             "sync": status(pid),
             "browser_revision": browser_revision,
+            "map_revision": int(analysis.get("map_revision", 0)),
+            "analysis_error": analysis.get("analysis_worker_error"),
         }
 
     @app.post(prefix + "/sync")
@@ -259,6 +284,25 @@ def create_app(config=None, *, automatic=True):
             raise HTTPException(503, str(exc)) from None
         displays[pid].invalidate()
         return status(pid)
+
+    @app.get(prefix + "/activity/{source}/{fid}")
+    def activity_context(pid: str, source: str, fid: int):
+        p = project(pid)
+        matches = rows(
+            pid,
+            """SELECT c.request,c.session,s.feature,s.role,s.started,
+                  json_extract(c.payload,'$.state') state,
+                  json_extract(c.payload,'$.temporal.label') action,
+                  json_extract(c.payload,'$.temporal.event_id') action_id
+               FROM correlations c JOIN browser_sessions s ON s.id=c.session
+               JOIN flows f ON f.gen=? AND f.source=? AND f.fid=? AND f.missing=0
+               WHERE json_extract(c.payload,'$.selected.gen')=f.gen
+                 AND json_extract(c.payload,'$.selected.source')=f.source
+                 AND json_extract(c.payload,'$.selected.fid')=f.fid
+               ORDER BY s.started DESC,c.request LIMIT 11""",
+            (p.generation, source, fid),
+        )
+        return {"matches": matches[:10], "more": len(matches) > 10}
 
     app.include_router(browser_router(project, projects, display))
     app.include_router(correlation_router(project, display))

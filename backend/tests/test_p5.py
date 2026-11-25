@@ -257,3 +257,64 @@ safe_names=["api","items","shop"]
         )
         assert detail["evidence"][0]["line"] == 9
         assert client.get(base + "/overview").raise_for_status().json()["js_only"] == 0
+
+
+def test_role_comparison_and_review_export_keep_evidence_bounded(tmp_path):
+    config, project = setup(tmp_path)
+    app = create_app(config, automatic=False)
+    request = {
+        "path": "/api/items",
+        "method": "GET",
+        "request_id": "1",
+        "resource": "xmlhttprequest",
+    }
+    member, _ = browser_rows(
+        project,
+        [
+            (0, "SESSION_START", {"role": "member"}),
+            (4, "NETWORK_REQUEST", request),
+            (9, "NETWORK_RESPONSE", request | {"status": 403}),
+        ],
+    )
+    admin, _ = browser_rows(
+        project,
+        [
+            (100, "SESSION_START", {"role": "admin"}),
+            (104, "NETWORK_REQUEST", request),
+            (109, "NETWORK_RESPONSE", request | {"status": 200}),
+        ],
+    )
+    insert_flows(project, [(7, 104, "/api/items", "GET")])
+    from app.map_references import reference_key
+
+    key = reference_key("http://127.0.0.1:8766", "/api/items", "GET")
+    base = "/api/v1/projects/shop/map"
+    with TestClient(
+        app, base_url="http://localhost", client=("127.0.0.1", 50000)
+    ) as client:
+        comparison = (
+            client.get(base + "/roles", params={"left": member, "right": admin})
+            .raise_for_status()
+            .json()
+        )
+        assert comparison["observations"][0]["left"] == {"403": 1}
+        assert comparison["observations"][0]["right"] == {"200": 1}
+        result = (
+            client.patch(
+                base + "/references/" + key,
+                headers={"X-Webmap-Action": "review"},
+                json={
+                    "state": "IN_REVIEW",
+                    "note": "비교 완료; token=NOT_A_REAL_VALUE; https://example.test/path?q=FIXTURE_VALUE",
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert "NOT_A_REAL_VALUE" not in result["note"]
+        assert "FIXTURE_VALUE" not in result["note"]
+        report = client.get(base + "/review.csv").raise_for_status().text
+        assert (
+            "/api/items" in report and "IN_REVIEW" in report and "비교 완료" in report
+        )
+        assert "NOT_A_REAL_VALUE" not in report and "FIXTURE_VALUE" not in report

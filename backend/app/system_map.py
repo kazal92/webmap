@@ -12,7 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .map_references import catalog, reference_key
 from .path_display import (
@@ -22,7 +22,9 @@ from .path_display import (
     shown,
     shown_label,
 )
-from .store import connect
+from .role_comparison import compare_roles
+from .sensitive_hints import redact_note
+from .store import bump, connect
 
 Filter = Literal[
     "all",
@@ -731,6 +733,7 @@ def overview(p, query="", session=None, paths=None):
 
 class ApiReview(BaseModel):
     state: Literal["UNREVIEWED", "IN_REVIEW", "REVIEWED"]
+    note: str | None = Field(None, max_length=1000)
 
 
 def action_detail(db, p, sid, event_id, paths):
@@ -887,7 +890,20 @@ def router(project, display):
                     datetime.now(UTC).isoformat(),
                 ),
             )
-        return {"state": body.state}
+            if body.note is not None:
+                db.execute(
+                    "INSERT INTO api_review_notes VALUES(?,?) ON CONFLICT(key) DO UPDATE SET note=excluded.note",
+                    (key, redact_note(body.note)),
+                )
+            bump(db, "map_revision")
+        return {
+            "state": body.state,
+            "note": redact_note(body.note) if body.note is not None else None,
+        }
+
+    @api.get(base + "/roles")
+    def roles(pid: str, left: UUID, right: UUID, offset: int = Query(0, ge=0)):
+        return compare_roles(project(pid), str(left), str(right), offset, display(pid))
 
     @api.get(base + "/settings")
     def settings(pid: str):
@@ -895,8 +911,6 @@ def router(project, display):
         return {
             "origins": sorted(p.origins),
             "browser_labels": p.browser_labels,
-            "unmasked_paths": sorted(p.unmasked_paths),
-            "show_raw_paths": p.show_raw_paths,
             "groups": p.groups,
             "generation": p.generation,
             "sync_interval_seconds": p.interval,
@@ -905,6 +919,64 @@ def router(project, display):
             "window_ms": p.correlation_window_ms,
             "clock_offset_ms": p.correlation_offset_ms,
         }
+
+    @api.get(base + "/review.csv")
+    def review_export(pid: str):
+        p = project(pid)
+        stream = io.StringIO()
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "origin",
+                "method",
+                "path",
+                "review",
+                "reviewed_at",
+                "last_seen",
+                "latest_flow",
+                "js_positions",
+                "note",
+            ]
+        )
+        with connect(p) as db:
+            refs, _ = catalog(db, p)
+            for ref in sorted(
+                refs.values(), key=lambda r: (r["origin"], r["path"], r["method"] or "")
+            ):
+                if ref["reviewed_at"] is None:
+                    continue
+                latest = db.execute(
+                    """SELECT f.fid FROM flows f JOIN endpoints e ON e.id=f.ep
+                    WHERE e.origin=? AND e.path=? AND e.method=? AND f.gen=? AND f.missing=0
+                    ORDER BY f.stamp DESC,f.fid DESC LIMIT 1""",
+                    (ref["origin"], ref["path"], ref["method"], p.generation),
+                ).fetchone()
+                positions = {
+                    (item["file"], item.get("line") or 0)
+                    for item in ref["evidence"] + ref["previous_evidence"]
+                }
+                js = ", ".join(f"{name}:{line}" for name, line in sorted(positions))
+                writer.writerow(
+                    [
+                        csv_value(v)
+                        for v in (
+                            ref["origin"],
+                            ref["method"] or "",
+                            ref["path"],
+                            ref["review"],
+                            ref["reviewed_at"],
+                            ref["last_seen"] or "",
+                            latest[0] if latest else "",
+                            js,
+                            ref["note"],
+                        )
+                    ]
+                )
+        return Response(
+            "\ufeff" + stream.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="api-review.csv"'},
+        )
 
     @api.get(base + "/inventory.csv")
     def export(pid: str):

@@ -37,6 +37,11 @@ CREATE INDEX IF NOT EXISTS flows_ep ON flows(ep);
 CREATE INDEX IF NOT EXISTS flows_recent ON flows(gen,stamp DESC,fid DESC,source);
 CREATE TABLE IF NOT EXISTS api_map_reviews (
  key TEXT PRIMARY KEY, state TEXT NOT NULL, evidence TEXT NOT NULL, reviewed_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_review_notes (
+ key TEXT PRIMARY KEY REFERENCES api_map_reviews(key), note TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_schema_samples (
+ gen INTEGER, origin TEXT, method TEXT, path TEXT, match TEXT, payload TEXT, captured TEXT,
+ PRIMARY KEY(gen,origin,method,path,match));
 CREATE TABLE IF NOT EXISTS flow_match_keys(
  gen INTEGER, source TEXT, fid INTEGER, origin TEXT NOT NULL, method TEXT NOT NULL,
  path TEXT NOT NULL, stamp_ms INTEGER NOT NULL, query_keys TEXT NOT NULL,
@@ -46,6 +51,11 @@ CREATE TABLE IF NOT EXISTS correlations(
  request TEXT PRIMARY KEY REFERENCES browser_events(id), session TEXT NOT NULL REFERENCES browser_sessions(id),
  payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS correlations_session ON correlations(session,request);
+CREATE INDEX IF NOT EXISTS correlations_selected_flow ON correlations(
+ json_extract(payload,'$.selected.gen'), json_extract(payload,'$.selected.source'), json_extract(payload,'$.selected.fid'));
+CREATE TABLE IF NOT EXISTS live_correlation_state(
+ session TEXT PRIMARY KEY REFERENCES browser_sessions(id), browser_revision INTEGER NOT NULL,
+ capture_revision INTEGER NOT NULL, status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS correlation_reviews(
  request TEXT REFERENCES correlations(request), session TEXT NOT NULL,
  gen INTEGER, source TEXT, fid INTEGER, state TEXT NOT NULL, reviewed_at TEXT NOT NULL,
@@ -76,6 +86,13 @@ def init(p):
 
 def put(db, key, value):
     db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(value)))
+
+
+def bump(db, key):
+    db.execute(
+        "INSERT INTO meta VALUES(?,1) ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1",
+        (key,),
+    )
 
 
 def event(db, kind, subject, detail=""):

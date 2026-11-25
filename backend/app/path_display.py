@@ -36,6 +36,8 @@ class PathDisplay:
 
     def collect(self):
         p = self.project
+        if not p.source.is_file():
+            return {}
         with connect(p) as db:
             secret, *_ = db.execute("SELECT v FROM meta WHERE k='path_key'").fetchone()
         paths = {}
