@@ -138,6 +138,25 @@ def test_generation_and_window(config):
         assert db.execute("SELECT count(*) FROM flows WHERE fid=1").fetchone()[0] == 2
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        (b"--since=ID\n--before-id=ID", True),
+        (b"--before-id=ID", False),
+    ],
+)
+def test_history_help_detection_ignores_windows_codepage(
+    monkeypatch, options, expected
+):
+    def help_output(args, *, timeout):
+        assert args == ["gori", "run", "history", "--help"]
+        assert timeout == 10
+        return "History — 옵션\n".encode() + options
+
+    monkeypatch.setattr("app.gori.subprocess.check_output", help_output)
+    assert Gori(None).supports_since is expected
+
+
 def test_adapter_partial_output(config, monkeypatch):
     import subprocess
 

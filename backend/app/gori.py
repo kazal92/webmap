@@ -36,12 +36,12 @@ class Gori:
     @cached_property
     def supports_since(self):
         try:
-            help_text = subprocess.check_output(
-                ["gori", "run", "history", "--help"], timeout=10, text=True
+            help_output = subprocess.check_output(
+                ["gori", "run", "history", "--help"], timeout=10
             )
         except (OSError, subprocess.SubprocessError):
             raise RuntimeError("Gori History 기능 확인 실패") from None
-        return "--since=ID" in help_text and "--before-id=ID" in help_text
+        return b"--since=ID" in help_output and b"--before-id=ID" in help_output
 
     def history_since(self, cursor, limit):
         return self.read("history", f"--since={cursor}", f"--limit={limit}", lines=True)
