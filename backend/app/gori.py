@@ -1,0 +1,85 @@
+"""Gori의 로컬 조회 명령만 호출한다."""
+
+import json
+import subprocess
+from functools import cached_property
+
+
+class Gori:
+    def __init__(self, config):
+        self.config = config
+
+    def read(self, command, *options, lines=False):
+        args = [
+            "gori",
+            "run",
+            *command.split(),
+            f"--db={self.config.source}",
+            *options,
+            "--format="
+            + (
+                "jsonl"
+                if lines
+                else "openapi"
+                if command == "sitemap export"
+                else "json"
+            ),
+        ]
+        try:
+            result = subprocess.run(args, capture_output=True, timeout=90, check=True)
+            if lines:
+                return [json.loads(line) for line in result.stdout.splitlines()]
+            return json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError(f"Gori {command} 조회 실패") from None
+
+    @cached_property
+    def supports_since(self):
+        try:
+            help_text = subprocess.check_output(
+                ["gori", "run", "history", "--help"], timeout=10, text=True
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("Gori History 기능 확인 실패") from None
+        return "--since=ID" in help_text and "--before-id=ID" in help_text
+
+    def history_since(self, cursor, limit):
+        return self.read("history", f"--since={cursor}", f"--limit={limit}", lines=True)
+
+    def history_at(self, fid):
+        rows = self.read("history", f"--before-id={fid + 1}", "--limit=1", lines=True)
+        return rows[0] if rows and rows[0]["id"] == fid else None
+
+    def history(self, limit):
+        return self.read("history", f"--limit={limit}", lines=True)
+
+    def javascript_capture(self, fid, limit):
+        return self.read("show", str(fid), "--response-only", f"--max-body={limit}")
+
+    def sourcemap_candidates(self, path):
+        return self.read("history", "--query=path:" + path, "--limit=25", lines=True)
+
+    def asset_digest(self, fid):
+        import hashlib
+
+        body = self.read("show", str(fid), "--max-body=65536")["response"].get(
+            "body", {}
+        )
+        if body.get("encoding") == "text" and body.get("truncated") is False:
+            return hashlib.sha256(body["text"].encode()).hexdigest()
+        return None
+
+    def supplements(self):
+        params = self.read("sitemap params", "--in-scope", "--samples=1")
+        options = ["--scan"] if self.config.scan else []
+        refs = self.read("sitemap js", "--in-scope", "--all", *options)
+        sitemap = self.read("sitemap", "--in-scope")
+        try:
+            export = self.read("sitemap export", "--in-scope")
+        except RuntimeError:
+            export = None  # 참고 자료 실패는 상태 화면에 표시한다.
+        if not all(isinstance(x, list) for x in (params, refs, sitemap)) or (
+            export is not None and export.get("openapi") != "3.0.3"
+        ):
+            raise ValueError("지원하지 않는 Gori 출력")
+        return params, refs, sitemap, export

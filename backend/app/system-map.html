@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>시스템 지도 · Pentest Map</title>
+<style>
+:root{color-scheme:light;--ink:#173044;--muted:#516676;--line:#d9e2e7;--paper:#fff;--surface:#f1f5f7;--accent:#155f73}
+*{box-sizing:border-box}body{margin:0;background:var(--surface);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+.site-header{background:#142f3d;color:#fff;padding:1rem max(1rem,calc((100vw - 1480px)/2));display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
+.site-header strong{margin-right:auto;letter-spacing:.03em}.site-header a{color:#e3f2f3;text-decoration:none}.site-header a:hover{text-decoration:underline}
+main{max-width:1480px;margin:auto;padding:1.2rem 1rem 2rem}h1{font-size:1.8rem;margin:0 0 .2rem}h2{font-size:1rem;margin:0 0 .7rem}p{margin:.35rem 0}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:.65rem;margin:1rem 0}
+.metric,.panel,.toolbar{background:var(--paper);border:1px solid var(--line);border-radius:.7rem;padding:.8rem}
+.metric strong{display:block;font-size:1.45rem}.muted{color:var(--muted);font-size:.86rem}
+.toolbar{display:flex;gap:.65rem;align-items:end;flex-wrap:wrap}
+label{display:grid;gap:.2rem;font-size:.87rem}select,input,button{font:inherit;border:1px solid #aec3cf;background:#fff;color:var(--ink);border-radius:.4rem;padding:.45rem .62rem}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:hover:enabled{background:#eaf4f6}button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #247a93;outline-offset:2px}
+.primary{background:var(--accent);color:#fff;border-color:var(--accent)}.primary:hover:enabled{background:#124e60}
+.grid{display:grid;grid-template-columns:minmax(205px,1fr) minmax(380px,2.6fr) minmax(238px,1.14fr);gap:.65rem;margin:1rem 0;align-items:start}
+#graph{height:590px;background:#f8fbfc;border:1px solid var(--line);border-radius:.5rem}
+#tree{max-height:590px;overflow:auto}#tree ol{margin:.35rem 0;padding-left:1.05rem}#tree button,#evidence button.edge{width:100%;text-align:left;overflow-wrap:anywhere;margin-bottom:.25rem}
+#evidence{overflow-wrap:anywhere}#evidence dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem .65rem}dt{color:var(--muted)}dd{margin:0}
+.legend,.paging{display:flex;gap:.7rem;flex-wrap:wrap;align-items:center;margin-top:.6rem}
+.rule{display:inline-block;width:1.4rem;border-top:2px solid #517387;margin-right:.3rem;vertical-align:middle}
+.rule.dash{border-top-style:dashed;border-color:#96600d}.rule.dot{border-top-style:dotted;border-color:#6452a0}
+details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:1050px){.grid{grid-template-columns:minmax(180px,1fr) 3fr}.evidence{grid-column:1/-1}}
+@media(max-width:650px){.grid{display:flex;flex-direction:column}.grid>.panel{width:100%}#graph{height:440px}.toolbar>*{max-width:100%}}
+</style>
+</head>
+<body>
+<header class="site-header"><strong>Pentest Map</strong><a href="/">API 인벤토리</a><a href="/browser">탐색 타임라인</a><a href="/correlations">요청 연결 검토</a><a href="/javascript">JavaScript 분석</a><a href="/test-results">테스트 결과</a></header>
+<main>
+<h1>시스템 지도</h1>
+<section class="metrics" id="metrics" aria-label="프로젝트 요약"></section>
+<div class="toolbar">
+<label>프로젝트<select id="project"></select></label>
+<label>세션<select id="session"></select></label>
+<label>표시 범위<select id="category">
+<option value="all">전체</option><option value="observed">HTTP 관찰</option><option value="js-only">JS 참조만</option>
+<option value="js-references">전체 JS 참조</option>
+<option value="unmatched">미연결·확인 필요</option><option value="unknown-method">Method 미확인</option>
+<option value="stale">과거·원본 부재</option><option value="ai-suggested">AI 제안</option>
+</select></label>
+<label>경로 검색<input id="search" maxlength="200" placeholder="/api/items"></label>
+<button id="refresh" class="primary">지도 갱신</button><button id="sync">지금 동기화</button>
+<a id="csv" href="#">CSV 내보내기</a>
+</div>
+<p id="status" class="muted" role="status"></p>
+<details class="panel"><summary>탐색·JS 분석 범위</summary><div id="coverage"></div></details>
+<div class="grid">
+<section class="panel"><h2>기능 트리</h2><div id="tree"></div></section>
+<section class="panel"><h2>관계 그래프</h2><label>그래프 보기<select id="graph-mode"><option value="feature">기능 흐름</option><option value="evidence">상세 근거 그래프</option></select></label><div id="graph" aria-label="프로젝트 관계 그래프"></div>
+<div class="legend muted"><span><i class="rule"></i>관찰·사용자 확인</span><span><i class="rule dash"></i>시간 연관·검토 후보</span><span><i class="rule dot"></i>코드상 참조</span></div>
+<div class="paging"><button id="prev">이전</button><span id="page"></span><button id="next">다음</button><button id="fit">그래프 맞춤</button></div></section>
+<section class="panel evidence"><h2>근거</h2><div id="evidence">노드나 연결을 선택하세요.</div></section>
+</div>
+<details class="panel"><summary>변경 이력</summary><ol id="changes"></ol></details>
+<details class="panel"><summary>프로젝트 설정</summary><p class="muted">변경은 프로젝트 TOML과 기존 실행 설정에서 관리합니다.</p><pre id="settings"></pre></details>
+</main>
+<script src="/map/cytoscape.js" defer></script><script src="/map.js" defer></script>
+</body></html>

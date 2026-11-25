@@ -1,0 +1,200 @@
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .browser import router as browser_router
+from .correlation import router as correlation_router
+from .javascript import router as javascript_router
+from .settings import load
+from .store import connect
+from .sync import Sync
+from .system_map import router as system_map_router
+
+
+def create_app(config=None, *, automatic=True):
+    projects = load(config or os.environ["WEBMAP_CONFIG"])
+    engines = {key: Sync(p) for key, p in projects.items()}
+
+    @asynccontextmanager
+    async def lifespan(app):
+        stop = asyncio.Event()
+
+        async def worker(engine):
+            while not stop.is_set():
+                try:
+                    await asyncio.to_thread(engine.run)
+                except RuntimeError:
+                    pass  # 프로젝트별 sync/status에 기록됨
+                try:
+                    await asyncio.wait_for(stop.wait(), engine.p.interval)
+                except TimeoutError:
+                    pass
+
+        tasks = (
+            [asyncio.create_task(worker(e)) for e in engines.values()]
+            if automatic
+            else []
+        )
+        yield
+        stop.set()
+        await asyncio.gather(*tasks)
+
+    def local_access(request: Request):
+        if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403)
+        if request.url.path == "/api/v1/ingest/browser/events":
+            return  # 전용 토큰과 Origin은 수신 라우터에서 검사한다.
+        if request.method in {"POST", "PATCH"} and request.headers.get(
+            "origin"
+        ) not in (
+            None,
+            str(request.base_url).rstrip("/"),
+        ):
+            raise HTTPException(403)
+        expected = "review" if request.method == "PATCH" else "sync"
+        if (
+            request.method in {"POST", "PATCH"}
+            and request.headers.get("x-webmap-action") != expected
+        ):
+            raise HTTPException(403)
+
+    app = FastAPI(
+        lifespan=lifespan,
+        dependencies=[Depends(local_access)],
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
+    )
+
+    def project(pid):
+        if pid not in projects:
+            raise HTTPException(404)
+        return projects[pid]
+
+    def rows(pid, sql, args=()):
+        with connect(project(pid)) as db:
+            return [dict(r) for r in db.execute(sql, args)]
+
+    prefix = "/api/v1/projects/{pid}"
+
+    @app.get("/")
+    def home():
+        return HTMLResponse(Path(__file__).with_name("index.html").read_text())
+
+    @app.get("/test-results")
+    def test_results():
+        return HTMLResponse(Path(__file__).with_name("test-results.html").read_text())
+
+    @app.get("/api/v1/projects")
+    def listing():
+        return list(projects)
+
+    @app.get(prefix + "/summary")
+    def summary(pid: str):
+        return rows(
+            pid,
+            "SELECT (SELECT count(*) FROM inventory_http) endpoints, (SELECT count(*) FROM flows) observations",
+        )[0]
+
+    @app.get(prefix + "/endpoints")
+    def endpoints(
+        pid: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=200),
+        q: str = "",
+    ):
+        return rows(
+            pid,
+            """SELECT * FROM (
+          SELECT e.*,CASE WHEN EXISTS(SELECT 1 FROM current_routes m JOIN refs r
+          ON r.origin=m.origin AND r.path=m.path WHERE m.origin=e.origin AND m.method=e.method AND m.canonical=e.path)
+          THEN 'HTTP + JS 경로 참조' ELSE 'HTTP' END source FROM inventory_http e UNION ALL
+          SELECT NULL,r.origin,'UNKNOWN',r.path,min(f.stamp),max(f.stamp),'JS 참조' FROM refs r
+          LEFT JOIN flows f ON f.gen=r.gen AND f.fid=r.fid WHERE NOT EXISTS
+          (SELECT 1 FROM endpoints e WHERE e.origin=r.origin AND e.path=r.path) GROUP BY r.origin,r.path)
+          WHERE instr(path,?)>0 ORDER BY origin,path,method LIMIT ? OFFSET ?""",
+            (q, limit, offset),
+        )
+
+    @app.get(prefix + "/endpoints/{eid}")
+    def detail(pid: str, eid: int):
+        ep = rows(pid, "SELECT * FROM current_routes WHERE id=?", (eid,))
+        if not ep:
+            raise HTTPException(404)
+        key = (ep[0]["origin"], ep[0]["method"], ep[0]["canonical"])
+        members = (
+            "SELECT id FROM current_routes WHERE origin=? AND method=? AND canonical=?"
+        )
+        return {
+            **ep[0],
+            "generation": project(pid).generation,
+            "members": rows(
+                pid,
+                f"""SELECT e.path,c.pattern AS candidate FROM endpoints e
+            LEFT JOIN route_candidates c ON c.ep=e.id WHERE e.id IN ({members}) ORDER BY e.path""",
+                key,
+            ),
+            "parameters": rows(
+                pid,
+                f"SELECT DISTINCT location,name FROM parameters WHERE ep IN ({members}) ORDER BY location,name",
+                key,
+            ),
+            "observations": rows(
+                pid,
+                f"SELECT count(*) AS total FROM flows WHERE ep IN ({members}) AND missing=0 AND gen=?",
+                (*key, project(pid).generation),
+            )[0]["total"],
+            "recent_evidence": rows(
+                pid,
+                f"SELECT * FROM flows WHERE ep IN ({members}) ORDER BY stamp DESC,fid DESC LIMIT 100",
+                key,
+            ),
+            "route_group": next(
+                iter(
+                    rows(
+                        pid,
+                        "SELECT label,version FROM route_overrides WHERE path=? ORDER BY version DESC LIMIT 1",
+                        (ep[0]["path"],),
+                    )
+                ),
+                None,
+            ),
+        }
+
+    @app.get(prefix + "/changes")
+    def changes(pid: str, offset: int = Query(0, ge=0)):
+        return rows(
+            pid, "SELECT * FROM changes ORDER BY id DESC LIMIT 100 OFFSET ?", (offset,)
+        )
+
+    @app.get(prefix + "/sync/status")
+    def status(pid: str):
+        with connect(project(pid)) as db:
+            return dict(
+                db.execute(
+                    "SELECT k,v FROM meta WHERE k IN ('anchor','generation','error','last_success','inventory_note','history_mode')"
+                )
+            )
+
+    @app.post(prefix + "/sync")
+    def sync(pid: str):
+        project(pid)
+        try:
+            engines[pid].run(True)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from None
+        return status(pid)
+
+    app.include_router(browser_router(project, projects))
+    app.include_router(correlation_router(project))
+    app.include_router(javascript_router(project))
+    app.include_router(system_map_router(project))
+    return app

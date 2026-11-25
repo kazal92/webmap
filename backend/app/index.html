@@ -1,0 +1,26 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>Pentest Map · API 인벤토리</title>
+<style>body{font:16px system-ui;color:#203040;max-width:1100px;margin:3rem auto;padding:0 1rem}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.45rem;border-bottom:1px solid #ddd}pre{white-space:pre-wrap}button,select,input{padding:.4rem}tr[data-id]{cursor:pointer}</style>
+<h1>API 인벤토리</h1><p><a href="/map">통합 시스템 지도</a> · <a href="/test-results">테스트 결과 보기</a> · <a href="/browser">탐색 타임라인</a> · <a href="/correlations">요청 연결 검토</a> · <a href="/javascript">JavaScript 분석</a></p><label>프로젝트 <select id="project"></select></label>
+<label>경로 검색 <input id="search"></label> <button id="sync">지금 동기화</button>
+<p id="status" role="status"></p><table><thead><tr><th>출처<th>Method<th>Origin · 경로<th>최초 관찰<th>최근 관찰</thead><tbody id="items"></tbody></table>
+<button id="prev">이전</button> <button id="next">다음</button>
+<h2>파라미터와 최근 근거</h2><pre id="detail"></pre><h2>최근 변경 이력</h2><ol id="changes"></ol>
+<script>
+const el=id=>document.getElementById(id); let offset=0, revision=0, selected=null;
+async function get(url,opts){const r=await fetch(url,opts);if(!r.ok)throw Error('조회 실패 '+r.status);return r.json()}
+const base=()=>'/api/v1/projects/'+encodeURIComponent(el('project').value);
+async function refresh(){const token=++revision, b=base();const [rows,status,changes]=await Promise.all([
+get(b+'/endpoints?offset='+offset+'&q='+encodeURIComponent(el('search').value)),get(b+'/sync/status'),get(b+'/changes')]);
+if(token!==revision||b!==base())return;
+el('status').textContent=[status.error,status.last_success?'최근 성공 '+status.last_success:'수집 대기',status.inventory_note].filter(Boolean).join(' · ');
+el('items').replaceChildren();el('changes').replaceChildren();
+for(const r of rows){const tr=el('items').insertRow();for(const v of [r.source,r.method,r.origin+r.path,r.first_seen,r.last_seen])tr.insertCell().textContent=v||'—';
+if(r.id){tr.dataset.id=r.id;tr.onclick=()=>show(async()=>{selected=r.id;const d=await get(b+'/endpoints/'+r.id);if(b===base()&&selected===r.id)el('detail').textContent=JSON.stringify(d,null,2)})}}
+for(const c of changes){const li=document.createElement('li');li.textContent=[c.at,c.kind,c.subject,c.detail].join(' · ');el('changes').append(li)}
+el('prev').disabled=!offset;el('next').disabled=rows.length<50}
+async function show(fn){try{await fn()}catch(e){el('status').textContent=e.message}}
+el('sync').onclick=()=>show(async()=>{try{await get(base()+'/sync',{method:'POST',headers:{'X-Webmap-Action':'sync'}})}finally{await refresh()}});
+el('prev').onclick=()=>{offset-=50;show(refresh)};el('next').onclick=()=>{offset+=50;show(refresh)};
+el('search').onchange=el('project').onchange=()=>{offset=0;selected=null;el('detail').textContent='';show(refresh)};
+show(async()=>{for(const p of await get('/api/v1/projects'))el('project').add(new Option(p,p));await refresh();setInterval(()=>{if(!document.hidden)show(refresh)},5000)});
+</script></html>

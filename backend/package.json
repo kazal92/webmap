@@ -1,0 +1,13 @@
+{
+  "name": "webmap-p4-analyzer",
+  "private": true,
+  "devDependencies": {
+    "webpack": "^5.108.0"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.20.15",
+    "@babel/traverse": "^7.20.13",
+    "@jridgewell/trace-mapping": "^0.3.17",
+    "cytoscape": "3.33.1"
+  }
+}

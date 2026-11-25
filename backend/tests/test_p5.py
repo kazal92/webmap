@@ -1,0 +1,251 @@
+import json
+
+from app.correlation import recompute
+from app.main import create_app
+from app.store import connect
+from app.system_map import PAGE_SIZE, graph_data
+from fastapi.testclient import TestClient
+from test_p3 import browser_rows, insert_flows, setup
+
+
+def test_map_joins_evidence_and_keeps_uncertainty(tmp_path):
+    config, project = setup(tmp_path)
+    with config.open("a") as stream:
+        stream.write("""
+[[projects]]
+id="other"
+gori_db="other.sqlite"
+origins=["http://127.0.0.1:8766"]
+safe_names=["api","items"]
+""")
+    app = create_app(config, automatic=False)
+    req = {
+        "path": "/api/items",
+        "method": "GET",
+        "resource": "xmlhttprequest",
+        "request_id": "4",
+    }
+    session, records = browser_rows(
+        project,
+        [
+            (0, "SESSION_START", {"feature": "상세 보기"}),
+            (10, "PAGE_VIEW", {}),
+            (20, "CLICK", {"label": "상세 보기"}),
+            (50, "NETWORK_REQUEST", req),
+            (75, "NETWORK_RESPONSE", req | {"status": 200}),
+            (5000, "NETWORK_REQUEST", req | {"request_id": "5"}),
+        ],
+    )
+    insert_flows(
+        project, [(7, 52, "/api/items", "GET"), (8, 200, "/api/items", "POST")]
+    )
+    # 분석기는 기존 Flow를 출처로 갖는 정제된 근거 객체를 저장한다.
+    with connect(project) as db:
+        payload = {
+            "functions": [{"id": "10", "name": "detail", "line": 2, "column": 1}],
+            "edges": [],
+            "calls": [
+                {
+                    "origin": "http://127.0.0.1:8766",
+                    "path": "/api/items",
+                    "method": "GET",
+                    "state": "STATIC_REFERENCE",
+                    "function": "10",
+                    "line": 3,
+                    "column": 4,
+                    "original": {"file": "detail.js", "line": 8, "column": 2},
+                }
+            ],
+        }
+        db.execute(
+            "INSERT INTO js_analysis_cache VALUES(?,?,?,?,?)",
+            ("test", "OK", "a" * 64, "ast-test", json.dumps(payload)),
+        )
+        db.execute(
+            "INSERT INTO js_analysis_flows VALUES(?,?,?,?,?,?)",
+            (1, "proxy", 8, "test", "OK", 2),
+        )
+    recompute(project, session)
+    with TestClient(
+        app, base_url="http://localhost", client=("127.0.0.1", 50000)
+    ) as client:
+        url = "/api/v1/projects/shop/map/graph"
+        data = client.get(url, params={"session": session}).raise_for_status().json()
+        row = data["tree"][0]
+        assert row["feature_node"] and row["page_node"] and row["action_node"]
+        assert (
+            next(n for n in data["nodes"] if n["id"] == row["request_node"])["facts"][
+                "resource"
+            ]
+            == "xmlhttprequest"
+        )
+        endpoint_id = row["endpoint_node"].split(":")[1]
+        detail = client.get(f"/api/v1/projects/shop/endpoints/{endpoint_id}").json()
+        assert (
+            detail["generation"] == project.generation and detail["observations"] == 1
+        )
+        assert client.get("/map").status_code == 200
+        assert client.get("/map.js").status_code == 200
+        edges = {e["kind"]: e for e in data["edges"]}
+        assert {
+            "FEATURE_HAS_PAGE",
+            "PAGE_HAS_ACTION",
+            "BROWSER_REQUEST_MATCHES_GORI_FLOW",
+            "FLOW_OBSERVES_ENDPOINT",
+            "FUNCTION_REFERENCES_PATH",
+            "CANDIDATE_MATCHES_ENDPOINT",
+        } <= edges.keys()
+        temporal = edges["ACTION_TEMPORALLY_ASSOCIATED_WITH_REQUEST"]
+        assert temporal["evidence_ref"]["click"] == records[2]["event_id"]
+        assert temporal["verification_state"] == "SUGGESTED"
+        assert (
+            edges["FUNCTION_REFERENCES_PATH"]["evidence_ref"]["original"]["line"] == 8
+        )
+        assert all(
+            e["evidence_ref"] and e["first_seen"] and e["source_version"]
+            for e in data["edges"]
+        )
+        unlinked = client.get(
+            url, params={"session": session, "category": "unmatched"}
+        ).json()
+        assert [r["request_node"] for r in unlinked["tree"]] == [
+            "BROWSER_REQUEST:" + records[-1]["event_id"]
+        ]
+        assert (
+            client.get(
+                "/api/v1/projects/other/map/graph", params={"session": session}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get("/api/v1/projects/other/map/overview").json()["http_endpoints"]
+            == 0
+        )
+        assert (
+            "GET,/api/items"
+            in client.get("/api/v1/projects/shop/map/inventory.csv").text
+        )
+        with connect(project) as db:
+            db.execute("UPDATE flows SET missing=1 WHERE fid=7")
+        stale = client.get(url, params={"session": session, "category": "stale"}).json()
+        assert any(
+            e["kind"] == "BROWSER_REQUEST_MATCHES_GORI_FLOW"
+            and e["verification_state"] == "STALE"
+            for e in stale["edges"]
+        )
+
+
+def test_inventory_map_1000_endpoints_paging(tmp_path):
+    config, project = setup(tmp_path)
+    create_app(config, automatic=False)
+    insert_flows(project, [(i, i, f"/api/items/{i}", "GET") for i in range(1, 1001)])
+    visited = set()
+    for offset in range(0, 1000, PAGE_SIZE):
+        data = graph_data(project, offset=offset)
+        ids = {n["id"] for n in data["nodes"] if n["kind"] == "ENDPOINT"}
+        assert len(ids) <= PAGE_SIZE and not (visited & ids)
+        visited |= ids
+    assert len(visited) == 1000 and not data["more"]
+
+
+def test_js_only_catalog_review_and_scope_survive_changes(tmp_path):
+    config, project = setup(tmp_path)
+    with config.open("a") as stream:
+        stream.write("""
+[[projects]]
+id="other"
+gori_db="other.sqlite"
+origins=["http://127.0.0.1:8766"]
+safe_names=["api","items","shop"]
+""")
+    app = create_app(config, automatic=False)
+    insert_flows(project, [(7, 1, "/shop", "GET"), (8, 2, "/api/items", "POST")])
+    session, _ = browser_rows(project, [(0, "SESSION_START", {})])
+    origin = "http://127.0.0.1:8766"
+    call = {
+        "origin": origin,
+        "path": "/api/items",
+        "method": "GET",
+        "state": "STATIC_REFERENCE",
+        "function": "1",
+        "line": 3,
+        "column": 4,
+        "library": "fetch",
+    }
+    payload = {
+        "functions": [{"id": "1", "name": "exportItems"}],
+        "edges": [],
+        "calls": [
+            call,
+            call | {"method": None, "path": "/api/comment", "state": "COMMENT_ONLY"},
+            call | {"path": None, "state": "DYNAMIC_UNRESOLVED"},
+        ],
+    }
+    with connect(project) as db:
+        db.execute("UPDATE flows SET media='application/javascript' WHERE fid=7")
+        db.execute(
+            "INSERT INTO js_analysis_cache VALUES(?,?,?,?,?)",
+            ("a", "OK", "1" * 64, "test", json.dumps(payload)),
+        )
+        db.execute(
+            "INSERT INTO js_analysis_flows VALUES(?,?,?,?,?,?)",
+            (1, "proxy", 7, "a", "OK", None),
+        )
+        db.execute(
+            "INSERT INTO refs VALUES(?,?,?,?,?)",
+            (origin, "/api/items", origin + "/shop", 1, 7),
+        )
+    base = "/api/v1/projects/shop/map"
+    options = {"base_url": "http://localhost", "client": ("127.0.0.1", 50000)}
+    with TestClient(app, **options) as client:
+        graph = (
+            client.get(
+                base + "/graph", params={"category": "js-only", "session": session}
+            )
+            .raise_for_status()
+            .json()
+        )
+        choices = [n for n in graph["nodes"] if n["kind"] == "PATH_CANDIDATE"]
+        stats = (
+            client.get(base + "/overview", params={"session": session})
+            .raise_for_status()
+            .json()
+        )
+        assert stats["js_only"] == len(choices) == 1
+        assert stats["scope"]["gaps"][0]["kind"] == "DYNAMIC_UNRESOLVED"
+        url = base + "/references/" + choices[0]["facts"]["review_key"]
+        detail = client.get(url, params={"session": session}).raise_for_status().json()
+        assert not detail["session_observed"] and not detail["last_seen"]
+        assert {e["kind"] for e in detail["evidence"]} == {
+            "STATIC_REFERENCE",
+            "GORI_REFERENCE",
+        }
+        assert client.get(url.replace("/shop/", "/other/")).status_code == 404
+        assert client.patch(url, json={"state": "IN_REVIEW"}).status_code == 403
+        client.patch(
+            url, json={"state": "IN_REVIEW"}, headers={"X-Webmap-Action": "review"}
+        ).raise_for_status()
+    insert_flows(project, [(9, 4, "/api/items", "GET"), (10, 5, "/shop", "GET")])
+    with connect(project) as db:
+        db.execute("UPDATE flows SET media='application/javascript' WHERE fid=10")
+        replacement = payload | {"calls": [call | {"line": 9}]}
+        db.execute(
+            "INSERT INTO js_analysis_cache VALUES(?,?,?,?,?)",
+            ("b", "OK", "2" * 64, "test", json.dumps(replacement)),
+        )
+        db.execute(
+            "INSERT INTO js_analysis_flows VALUES(?,?,?,?,?,?)",
+            (1, "proxy", 10, "b", "OK", None),
+        )
+    with TestClient(create_app(config, automatic=False), **options) as client:
+        detail = client.get(url, params={"session": session}).raise_for_status().json()
+        assert (
+            detail["review"] == "IN_REVIEW"
+            and detail["last_seen"]
+            and not detail["session_observed"]
+        )
+        assert (
+            detail["evidence_changed"] and detail["previous_evidence"][0]["line"] == 3
+        )
+        assert detail["evidence"][0]["line"] == 9
+        assert client.get(base + "/overview").raise_for_status().json()["js_only"] == 0

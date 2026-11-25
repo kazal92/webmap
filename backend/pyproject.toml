@@ -1,0 +1,15 @@
+[project]
+name = "pentest-map"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.116,<1","uvicorn>=0.35,<1"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10","httpx>=0.28,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.package-data]
+app = ["index.html", "test-results.html", "browser.html", "browser-ui.js", "correlations.html", "correlations.js", "javascript.html", "javascript.js", "js-analysis.cjs", "system-map.html", "system-map.js"]

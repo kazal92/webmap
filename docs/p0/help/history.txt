@@ -1,0 +1,22 @@
+Usage: gori run history [QL query] [options]   (alias: ls)
+
+Subcommands: history show <id> · history delete <id> · history clear --yes
+        --project=NAME               Project to read (default: $GORI_PROJECT, else the `project switch` pin, else the most-recently-active project)
+        --db=PATH                    Explicit SQLite db file to read
+    -qQL, --query=QL                 Filter with a QL query (host: status:>=500 size:>10000 dur:>500 header: body~rx …)
+    -nN, --limit=N                   Max rows, newest first (default 50)
+        --count                      Print how many flows match (the same filters as the listing) instead of listing them
+        --sort=RANK                  List the top -n matches by slowest (duration) or largest (response size) instead of newest first
+        --view=NAME                  Apply a saved History view — ANDed with -q, like the TUI's `v` picker (see `gori run views`)
+        --in-scope                   Only flows in the project's configured scope (the TUI's `s` lens; capture still records everything)
+        --hide-static                Leave out static assets — images, fonts, media (the TUI's hide-static lens; same as -q -static:true)
+        --lenient                    Don't refuse a query naming an unknown field — search that token as text (old behaviour)
+        --column=SPEC                Show an extracted value per row: [LABEL=][req|res:]kind:selector — e.g. header:x-request-id, RID=jsonpath:data.id, position:0:32 (repeatable; replaces this project's configured History columns)
+        --no-columns                 Don't draw this project's configured History columns (see the TUI's Columns… on the History tab)
+        --format=FMT                 Output: text (default) | json (one array) | jsonl (one object per line) | har (one HAR 1.2 log)
+        --json                       Same as --format=json
+        --include-sensitive          Emit Authorization/Cookie/Set-Cookie/API-key values in --format json's per-row headers instead of [REDACTED]
+        --redact [PROFILE]           Sanitize request/response BODIES before printing, using PROFILE (default: the project's, else the global one, else the built-in `default`)
+        --no-redact                  Print bodies exactly as captured, even when redaction is the configured default
+        --redact-preview             List what --redact would replace and print nothing else
+    -h, --help                       Show this help

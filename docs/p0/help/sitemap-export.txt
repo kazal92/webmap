@@ -1,0 +1,26 @@
+Usage: gori run sitemap export [QL query] [options]
+
+Write the captured API as an OpenAPI 3.0.3 document on stdout: templated paths
+(/users/123 → /users/{userId}), query/header/cookie parameters, request bodies
+and responses per status with inferred JSON schemas, servers, and the security
+schemes credentials imply. What was left out and why goes to stderr.
+No example values unless --examples, and those pass the redaction profile;
+credential values (Authorization, API-key headers, session cookies) are never
+written. The same flow set always exports to the same bytes.
+        --project=NAME               Project to read (default: $GORI_PROJECT, else the `project switch` pin, else the most-recently-active project)
+        --db=PATH                    Explicit SQLite db file to read
+    -qQL, --query=QL                 Only flows matching this QL query
+        --host=HOST                  Only this host (exact, case-insensitive) — one API per document
+        --origin=URL                 Only this origin — scheme, host and port, e.g. http://127.0.0.1:19021
+        --path=PREFIX                Only endpoints whose path starts with PREFIX
+        --in-scope                   Only flows in the project's configured scope
+        --hide-static                Leave out static assets — images, fonts, media (the TUI's hide-static lens)
+        --include-gori               Keep the requests gori itself sent (Repeater, Fuzzer, Miner, Discover, …); left out by default
+        --format=FMT                 Output: openapi (JSON, default) | openapi-yaml
+        --examples                   Add example values from one sample each, redacted through the profile
+        --redact=PROFILE             Redaction profile the examples pass through (default: the project's, else the global one, else `default`)
+        --max-samples=N              Flows read per operation (default 20)
+        --max-flows=N                Newest flows read in all (default 5000)
+        --max-endpoints=N            Operations in the document (default 1000)
+        --lenient                    Don't refuse a query naming an unknown field — search that token as text
+    -h, --help                       Show this help

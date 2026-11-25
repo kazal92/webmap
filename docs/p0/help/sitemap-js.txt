@@ -1,0 +1,24 @@
+Usage: gori run sitemap js [--scan [QL query]] [options]
+
+List the endpoints captured JavaScript references — string literals in JS
+responses and inline <script> blocks, like fetch("/api/v1/users") — that no
+captured request has reached. Nothing is sent: --scan reads bodies already in
+the project (the newest unscanned JS/HTML responses) and stores what they
+reference. A reference to a host gori never captured is listed only when a scope
+include names it (--all-hosts lists it anyway).
+        --project=NAME               Project to read (default: $GORI_PROJECT, else the `project switch` pin, else the most-recently-active project)
+        --db=PATH                    Explicit SQLite db file to read
+        --scan                       First scan the JS/HTML responses not scanned yet (writes derived rows, sends nothing)
+        --rescan                     Like --scan, but read already-scanned responses again
+    -qQL, --query=QL                 With --scan: only scan flows matching this QL query
+        --max-flows=N                With --scan: newest responses to read (default 500)
+        --host=HOST                  Only references to this host (exact, case-insensitive)
+        --path=PREFIX                Only references whose path starts with PREFIX
+        --all                        Also list references that captured traffic already reached
+        --all-hosts                  Also list references to hosts gori never captured and no scope include names
+        --no-comments                Leave out references that only ever appeared inside a comment
+        --in-scope                   Only references the project scope includes (and, with --scan, only in-scope flows read)
+        --lenient                    Don't refuse a query naming an unknown field — search that token as text
+        --format=FMT                 Output: text (default) | json | urls (one URL per line, to pipe into other tools)
+        --json                       Same as --format=json
+    -h, --help                       Show this help

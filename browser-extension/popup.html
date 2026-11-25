@@ -1,0 +1,14 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>Pentest Map 탐색</title>
+<style>body{font:14px system-ui;min-width:300px;padding:12px}label{display:block;margin:8px 0}input,select{display:block;width:100%;box-sizing:border-box;padding:4px}button{margin-top:6px}</style>
+<h1>탐색 세션</h1>
+<label>로컬 서버 <input id="server" value="http://127.0.0.1:8765"></label>
+<label>등록 키 <input id="key" type="password"></label>
+<button id="connect">연결</button>
+<label>프로젝트 <select id="project"></select></label>
+<label>수집 Origin <select id="origin"></select></label>
+<label>기능 <select id="feature"></select></label>
+<label>역할 <select id="role"><option value="">선택 안 함</option><option value="guest">게스트</option><option value="member">일반</option><option value="admin">관리자</option></select></label>
+<button id="start" disabled>탐색 시작</button> <button id="pause">일시정지</button> <button id="stop">탐색 종료</button>
+<p id="status" role="status"></p>
+<script src="popup.js"></script>
+</html>

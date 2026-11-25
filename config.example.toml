@@ -1,0 +1,16 @@
+[[projects]]
+id = "demo"
+# 실제 프로젝트에서 Gori가 사용하는 DB 경로. 읽기는 Gori CLI만 수행한다.
+gori_db = "/absolute/path/to/gori-project.sqlite"
+origins = ["https://p0.invalid:443"]
+# 개인정보가 아닌 고정 경로 조각과 보관 가능한 파라미터 이름
+safe_names = ["api", "items", "page", "category", "app.js", "preview"]
+sources = ["proxy"]
+generation = 1
+interval = 60
+reconcile = 300
+max_rows = 64000
+scan_js = false
+# 선택: 상세 화면의 정제 경로들을 같은 목표 경로에 매핑하면 목록에서 병합한다.
+# [projects.route_groups]
+# "/api/items/{masked-...}" = "/api/items/{id}"

@@ -1,0 +1,21 @@
+Usage: gori run show <flow-id> [options]
+        --project=NAME               Project to read (default: $GORI_PROJECT, else the `project switch` pin, else the most-recently-active project)
+        --db=PATH                    Explicit SQLite db file to read
+        --format=FMT                 Output: text (default) | json | raw (exact bytes) | har (a one-entry HAR 1.2 log) | curl | python | fetch | go | httpie (the request as runnable client code) | csrf (a self-submitting HTML CSRF PoC)
+        --json                       Same as --format=json
+        --request-only               Only the request side
+        --response-only              Only the response side
+        --headers-only               text/json: print the request line/status line and headers only — each body is replaced by a line naming its size, and the sections derived from bodies (decoded views, gRPC messages, WebSocket frames, SSE events) are left out, named with their counts where they have one
+        --max-body=BYTES             text/json: print at most BYTES of each decoded body, then a marker naming its full size; the sections derived from bodies are left out as with --headers-only
+        --original                   Show each side as it was BEFORE Match&Replace or an Intercept edit changed it (the client's request, the origin's response), in any --format; a side nothing changed is shown as stored
+        --ws-match=QUERY             Only the WebSocket messages matching QUERY, as the QL ws term matches them: ws:needle (case-insensitive), ws~regex, or a bare needle
+        --redact [PROFILE]           Sanitize request/response BODIES before printing, using PROFILE (default: the project's, else the global one, else the built-in `default`)
+        --no-redact                  Print bodies exactly as captured, even when redaction is the configured default
+        --redact-preview             List what --redact would replace and print nothing else
+        --find=REGEX                 Print the matches of REGEX (as QL body~) in the response body, or the request with --request-only, as offset/length/snippet; offsets are get_response_body_chunk offsets for the same part
+        --find-from=OFFSET           --find: start at this byte offset (a previous run's next_offset)
+        --find-max=N                 --find: at most N matches (default 20)
+        --find-context=BYTES         --find: snippet bytes either side of a match (default 40, max 200)
+        --find-raw                   --find: search the response's stored wire bytes, not its content-decoded body
+        --include-sensitive          --find: also search a request head or chunked trailers carrying a credential (withheld otherwise, as MCP paging withholds them)
+    -h, --help                       Show this help

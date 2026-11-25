@@ -1,0 +1,196 @@
+// 격리된 WSL Chrome과 p2_site.py --audit 전용 수용 시험.
+const assert = require("node:assert/strict");
+
+const base = process.env.WEBMAP_DEMO_UI || "http://127.0.0.1:8768";
+const site = process.env.WEBMAP_DEMO_SITE || "http://127.0.0.1:8767";
+const debug = process.env.WEBMAP_DEMO_DEBUG || "http://127.0.0.1:9231";
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function until(fn, subject = "조건") {
+  for (let i = 0; i < 100; i++) {
+    const value = await fn();
+    if (value) return value;
+    await delay(150);
+  }
+  throw Error(subject+" 대기 시간 초과");
+}
+
+async function connect(url) {
+  const socket = new WebSocket(url);
+  await new Promise((resolve,reject) => {
+    socket.addEventListener("open",resolve,{once:true});
+    socket.addEventListener("error",reject,{once:true});
+  });
+  let serial = 0;
+  const jobs = new Map();
+  socket.addEventListener("message", ({data}) => {
+    const message = JSON.parse(data);
+    const job = jobs.get(message.id);
+    if (!job) return;
+    jobs.delete(message.id);
+    clearTimeout(job.timer);
+    if (message.error) job.reject(Error(message.error.message));
+    else job.resolve(message.result);
+  });
+  function call(method,params={},sessionId) {
+    return new Promise((resolve,reject) => {
+      const id = ++serial;
+      const timer = setTimeout(() => {jobs.delete(id);reject(Error(method+" timeout"));},8000);
+      jobs.set(id,{resolve,reject,timer});
+      socket.send(JSON.stringify({id,method,params,sessionId}));
+    });
+  }
+  return {call,close:()=>socket.close()};
+}
+
+async function json(url) {
+  const response=await fetch(url);
+  if (!response.ok) throw Error("HTTP "+response.status);
+  return response.json();
+}
+
+(async () => {
+  const {webSocketDebuggerUrl, Browser} = await json(debug + "/json/version");
+  const cdp = await connect(webSocketDebuggerUrl);
+  try {
+    const targets = async () => (await cdp.call("Target.getTargets")).targetInfos;
+    const worker = await until(async () => (await targets()).find(t => t.url.endsWith("/worker.js") && t.type === "service_worker"));
+    const ext = worker.url.split("/").slice(0,3).join("/");
+    const shop = await until(async () => (await targets()).find(t => t.url === site + "/shop" && t.type === "page"));
+    const popup = await cdp.call("Target.createTarget", {url:ext+"/popup.html"});
+    async function attach(target) {
+      const {sessionId} = await cdp.call("Target.attachToTarget",{targetId:target.targetId,flatten:true});
+      return (method,params) => cdp.call(method,params,sessionId);
+    }
+    const page = await attach(shop), control = await attach(popup);
+    async function evalIn(target,expression) {
+      const result = await target("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true,userGesture:true});
+      if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description);
+      return result.result.value;
+    }
+    async function rpc(msg) {
+      const r = await evalIn(control,"chrome.runtime.sendMessage("+JSON.stringify(msg)+")");
+      if (r.error) throw Error(r.error);
+      return r.value;
+    }
+    await until(()=>evalIn(control,"!!globalThis.chrome?.runtime?.sendMessage"));
+    await until(()=>evalIn(page,"!!document.querySelector('#list')"));
+    await rpc({type:"config",connection:{server:base,key:process.env.WEBMAP_BROWSER_TOKEN}});
+    const tab = await evalIn(control,"chrome.tabs.query({}).then(ts=>ts.find(t=>t.url==="+JSON.stringify(site+"/shop")+").id)");
+    await rpc({type:"start",project:"shop",origin:site,tab,feature:"상품 조회"});
+    const sid = await evalIn(control,"chrome.storage.local.get('capture').then(x=>x.capture.active.session)");
+    const prefix = base+"/api/v1/projects/shop";
+    const eventUrl = prefix+"/browser/sessions/"+sid+"/events";
+    const compute = prefix+"/browser/sessions/"+sid+"/correlations";
+    const results = prefix+"/correlations?session="+sid;
+    await cdp.call("Target.activateTarget",{targetId:shop.targetId});
+    async function click(selector) {
+      const point = await evalIn(page,"(()=>{const r=document.querySelector("+JSON.stringify(selector)+").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()");
+      for (const type of ["mousePressed","mouseReleased"]) await page("Input.dispatchMouseEvent",{type,...point,button:"left",clickCount:1});
+    }
+    await click("#list");
+    await until(()=>evalIn(page,"!document.querySelector('#detail').disabled"));
+    await click("#detail");
+    await until(()=>evalIn(page,"document.querySelector('#modal').open"));
+    await until(async()=> (await json(eventUrl)).some(e=>e.kind==="VIEW_CHANGE"));
+    await until(async()=> (await json(prefix+"/summary")).observations>=2);
+    async function refresh() {
+      const res=await fetch(compute,{method:"POST",headers:{"X-Webmap-Action":"sync"}});
+      assert.equal(res.status,200);
+      return json(results);
+    }
+    const matched = await until(async ()=>{
+      const rows=await refresh();
+      return rows.find(r=>r.path==="/api/items/detail" && r.state==="MATCHED" && r.temporal?.label==="상세 보기");
+    });
+    assert.equal(matched.selected.status,200);
+    const firstId = matched.selected.fid;
+    if (process.env.WEBMAP_DEMO_STAGE === "P5") {
+      const asset = await until(async () => (await json(prefix+"/javascript")).find(r=>r.path==="/detail-chunk.js"));
+      const analysis = await fetch(prefix+"/javascript/"+asset.source+"/"+asset.fid,
+        {method:"POST",headers:{"X-Webmap-Action":"sync"}});
+      assert.equal((await analysis.json()).status,"OK");
+      await rpc({type:"stop"});
+      const data = await json(prefix+"/map/graph?session="+sid);
+      assert(data.tree.some(row=>row.action==="상세 보기" && row.request==="POST /api/items/detail" && row.endpoint_node));
+      const edge = data.edges.find(e=>e.kind==="FUNCTION_REFERENCES_PATH");
+      assert(edge && edge.evidence_ref.file==="/detail-chunk.js" && edge.evidence_ref.line===1);
+      assert(data.edges.some(e=>e.kind==="ACTION_TEMPORALLY_ASSOCIATED_WITH_REQUEST" && e.verification_state==="SUGGESTED"));
+      assert(data.edges.some(e=>e.kind==="FLOW_OBSERVES_ENDPOINT" && e.evidence_ref.id===firstId));
+      const view = await attach(await cdp.call("Target.createTarget",{url:base+"/map"}));
+      await until(()=>evalIn(view,"!!document.querySelector('#graph canvas') && document.querySelector('#tree').textContent.includes('상세 보기')"));
+      await evalIn(view,"[...document.querySelectorAll('#tree details')].find(d=>d.firstChild.textContent==='상세 보기').querySelector('.action-evidence').click()");
+      await until(()=>evalIn(view,"['POST /api/items/detail','Gori Flow #"+firstId+"','HTTP 200','detail()','실행 미확인'].every(t=>document.querySelector('#evidence').textContent.includes(t))"));
+      assert.equal(await evalIn(view,"graph.nodes().filter(n=>n.data('label')==='POST /api/items/detail').length"),1);
+      assert.equal(await evalIn(view,"graph.nodes().filter(n=>['FLOW_OBSERVATION','JS_ASSET','PARAMETER'].includes(n.data('kind'))).length"),0);
+      assert.equal(await evalIn(view,"graph.edges().filter(e=>e.data('kind')==='ACTION_TO_API' && e.data('verification_state')==='SUGGESTED').length"),2);
+      await evalIn(view,"[...document.querySelectorAll('#tree button')].find(b=>b.textContent==='POST /api/items/detail').click()");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('HTTP 관찰 건수')"));
+      await evalIn(view,"[...document.querySelectorAll('#evidence button')].find(b=>b.textContent.includes('/detail-chunk.js')).click()");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('/detail-chunk.js')"));
+      await evalIn(view,"document.querySelector('#graph-mode').value='evidence'; document.querySelector('#graph-mode').dispatchEvent(new Event('change'))");
+      assert(await evalIn(view,"graph.nodes().filter(n=>n.data('kind')==='FLOW_OBSERVATION').length>0"));
+      await evalIn(view,"[...document.querySelectorAll('#tree button')].find(b=>b.textContent==='POST /api/items/detail').click()");
+      await evalIn(view,"[...document.querySelectorAll('#evidence button')].find(b=>b.textContent.includes('Flow가 관찰한 API')).click()");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('근거 ID"+firstId+"') || document.querySelector('#evidence').textContent.includes('Flow ID 복사')"));
+      await evalIn(view,"void graph.edges().filter(e=>e.data('kind')==='FUNCTION_REFERENCES_PATH').first().emit('tap')");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('/detail-chunk.js')"));
+      const jsOnly = async()=> (await json(prefix+"/map/graph?category=js-only")).nodes.filter(n=>n.kind==="PATH_CANDIDATE");
+      const initial = await jsOnly();
+      assert.deepEqual(initial.map(n=>n.label),["GET /api/items/export"]);
+      assert.equal((await json(prefix+"/map/overview")).js_only,1);
+      await evalIn(view,"document.querySelector('#category').value='js-only'; document.querySelector('#category').dispatchEvent(new Event('change'))");
+      await until(()=>evalIn(view,"document.querySelector('#tree button')?.textContent==='GET /api/items/export'"));
+      await evalIn(view,"document.querySelector('#tree button').click()");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('exportItems()')"));
+      await evalIn(view,"document.querySelector('#evidence select').value='IN_REVIEW'; document.querySelector('#evidence select').dispatchEvent(new Event('change'))");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('저장됨')"));
+      const url=prefix+"/map/references/"+initial[0].facts.review_key+"?session="+sid;
+      await evalIn(page,"fetch('/api/items/export',{method:'POST'}).then(r=>r.ok)");
+      await until(async()=> (await json(prefix+"/endpoints?q=export")).some(n=>n.method==="POST"));
+      assert.equal((await jsOnly()).length,1);
+      await evalIn(page,"fetch('/api/items/export').then(r=>r.ok)");
+      const final=await until(async()=>{const r=await json(url);return r.last_seen&&r;});
+      assert.equal((await jsOnly()).length,0);
+      assert.equal((await json(prefix+"/map/overview")).js_only,0);
+      assert.equal(final.review,"IN_REVIEW");
+      assert.equal(final.session_observed,false);
+      assert(final.evidence.some(e=>e.function==="exportItems"));
+      await evalIn(view,"document.querySelector('#category').value='js-references'; document.querySelector('#category').dispatchEvent(new Event('change'))");
+      await until(()=>evalIn(view,"[...document.querySelectorAll('#tree button')].some(b=>b.textContent==='POST /api/items/detail')"),"전체 JS 참조 목록 전환");
+      await evalIn(view,"[...document.querySelectorAll('#tree button')].find(b=>b.textContent==='GET /api/items/export').click()");
+      await until(()=>evalIn(view,"['프로젝트 HTTP 관찰','선택 세션 요청 미관찰','exportItems()'].every(t=>document.querySelector('#evidence').textContent.includes(t)) && document.querySelector('#evidence select')?.value==='IN_REVIEW'"),"관찰 후 JS와 검토 상태");
+      console.log(JSON.stringify({browser:Browser,session:sid,action:matched.temporal.label,endpoint:matched.method+" "+matched.path,
+        flow:firstId,jsFile:edge.evidence_ref.file,line:edge.evidence_ref.line,column:edge.evidence_ref.column,
+        nodes:data.nodes.length,edges:data.edges.length,graphRendered:true,actionPanel:true,
+        jsOnlyInitial:initial.length,jsOnlyAfterPost:1,jsOnlyAfterGet:0,reviewState:final.review}));
+      return;
+    }
+    // 같은 브라우저 페이지에서 5개 요청을 동시에 발생시킨다.
+    await evalIn(page,"Promise.all(Array.from({length:5},()=>fetch('/api/items/detail?id=7',{method:'POST'}))).then(rs=>rs.every(r=>r.ok))");
+    await until(async () => (await json(eventUrl)).filter(e=>e.kind==="NETWORK_RESPONSE" && e.path==="/api/items/detail").length===6);
+    await until(async () => (await json(prefix+"/summary")).observations>=7);
+    const ambiguous=await until(async()=>{
+      const rows=(await refresh()).filter(r=>r.path==="/api/items/detail" && r.state==="AMBIGUOUS");
+      return rows.length>=5 && rows;
+    });
+    const boardTarget=await cdp.call("Target.createTarget",{url:base+"/correlations"});
+    const board=await attach(boardTarget);
+    await until(()=>evalIn(board,"document.querySelectorAll('[data-state=AMBIGUOUS]').length>=5"));
+    await evalIn(board,"document.querySelector('[data-state=AMBIGUOUS] button').click()");
+    await until(async()=> (await json(results)).some(r=>r.state==="MANUAL_VERIFIED"));
+    const verified=(await json(results)).find(r=>r.state==="MANUAL_VERIFIED");
+    assert.equal((await refresh()).find(r=>r.request===verified.request).state,"MANUAL_VERIFIED");
+    await evalIn(board,"document.querySelector('[data-state=MANUAL_VERIFIED] .candidate button:nth-of-type(2)').click()");
+    await until(async()=> (await json(results)).some(r=>r.request===verified.request && r.candidates.some(c=>c.review==="REJECTED")));
+    const final=await refresh();
+    assert(final.find(r=>r.request===verified.request).candidates.some(c=>c.review==="REJECTED"));
+    await rpc({type:"stop"});
+    console.log(JSON.stringify({browser:Browser, session:sid, firstFlow:firstId, firstAction:matched.temporal.label,
+      firstStatus:matched.selected.status, concurrentAmbiguous:ambiguous.length, verifiedPersisted:true,
+      rejectedPersisted:true, rendered:true, offsetMs:matched.selected.delta_ms}));
+  } finally {
+    cdp.close();
+  }
+})().catch(error=>{console.error(error.stack);process.exitCode=1});
