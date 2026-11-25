@@ -50,14 +50,87 @@ async function json(url) {
   return response.json();
 }
 
+async function clickAt(view, point) {
+  for (const type of ["mousePressed","mouseReleased"]) {
+    await view("Input.dispatchMouseEvent",{type,...point,button:"left",clickCount:1});
+  }
+}
+
+async function clickControl(view, evalIn, selector) {
+  const point=await evalIn(view,`(()=>{
+    const node=document.querySelector(${JSON.stringify(selector)});
+    node.scrollIntoView({block:'center'});
+    const r=node.getBoundingClientRect();
+    return {x:r.x+r.width/2,y:r.y+r.height/2};
+  })()`);
+  await clickAt(view,point);
+}
+
+async function exerciseCardInventory({cdp,attach,evalIn,page}) {
+  const target=await cdp.call("Target.createTarget",{url:base+"/map?project=shop"});
+  const view=await attach(target);
+  await cdp.call("Target.activateTarget",{targetId:target.targetId});
+  const board=expression=>evalIn(view,expression);
+  await until(()=>board("document.querySelector('.card-api[data-path=\"/api/items\"]') && document.querySelector('#cards-gori').getAttribute('aria-pressed')==='true'"),"기본 카드 지도");
+  assert(await board("document.querySelector('#cards-session').disabled"));
+  await board("document.querySelector('#search').value='GET /api/items';document.querySelector('#search').dispatchEvent(new Event('input'))");
+  await until(()=>board("document.querySelector('.card-api[data-path=\"/api/items\"][data-search=true][aria-pressed=true]') && document.querySelector('#evidence code')?.textContent.endsWith('/api/items')"),"검색과 API 상세");
+  await board("document.querySelector('#card-zoom-in').click();window.keptCard=document.querySelector('#evidence strong')");
+  assert(await evalIn(page,"fetch('/api/items/latest',{cache:'no-store'}).then(r=>r.ok)"));
+  await until(()=>board("document.querySelector('.card-api[data-path=\"/api/items/latest\"] .card-new')?.textContent==='신규'"),"실제 신규 API 반영");
+  assert(await board("window.keptCard===document.querySelector('#evidence strong') && cards.zoom===1.15"));
+  await clickControl(view,evalIn,"#graph-fullscreen");
+  await until(()=>board("document.fullscreenElement===document.querySelector('#map-workspace') && document.querySelector('#graph-fullscreen').getAttribute('aria-pressed')==='true'"),"브라우저 전체화면 진입");
+  assert(await board("window.keptCard===document.querySelector('#evidence strong') && cards.zoom===1.15"));
+  await clickControl(view,evalIn,"#graph-fullscreen");
+  await until(()=>board("!document.fullscreenElement && document.querySelector('#graph-fullscreen').getAttribute('aria-pressed')==='false'"),"전체화면 닫기");
+  assert(await board("document.querySelector('.card-api[data-path=\"/api/items\"]').getAttribute('aria-pressed')==='true' && cards.zoom===1.15"));
+  assert(await board(`(()=>{
+    const origin='https://fixture.invalid';
+    const endpoints=new Map(Array.from({length:1001},(_,id)=>{
+      const path='/api/items/'+id;
+      return [id,{id,origin,path,canonical:path,method:'GET',observations:1}];
+    }));
+    cards.update('fixture',inventoryCardGroups(endpoints,false),[],new Set());
+    cards.search('GET /api/items/1000');
+    return document.querySelector('#card-search-status').textContent==='1곳 일치'
+      && Boolean(document.querySelector('.card-api[data-path="/api/items/1000"][data-search=true]'))
+      && Boolean(document.querySelector('.card-api[data-path="/api/items/0"]'));
+  })()`));
+}
+
+async function exerciseSessionCards({cdp,attach,evalIn,sid,firstId}) {
+  const target=await cdp.call("Target.createTarget",{url:base+"/map?project=shop&session="+sid});
+  const view=await attach(target);
+  await cdp.call("Target.activateTarget",{targetId:target.targetId});
+  const board=expression=>evalIn(view,expression);
+  await until(()=>board("document.querySelector('.card-api[data-path=\"/api/items/detail\"]')?.closest('.card-flow')?.querySelector('.card-action')?.textContent==='상세 보기'"),"동작과 실제 요청 카드");
+  await board("document.querySelector('.card-api[data-path=\"/api/items/detail\"]').click()");
+  await until(()=>board("cards.hits.some(hit=>hit.item.kind==='request' && hit.item.request.path==='/api/items/detail')"),"연관 화살표");
+  const point=await board(`(()=>{
+    document.querySelector('#card-viewport').scrollIntoView({block:'center'});
+    const hit=cards.hits.find(hit=>hit.item.kind==='request' && hit.item.request.path==='/api/items/detail');
+    const rect=document.querySelector('#card-arrows').getBoundingClientRect();
+    return {x:rect.left+(hit.points[2][0]+hit.points[3][0])/2,y:rect.top+hit.points[2][1]};
+  })()`);
+  await clickAt(view,point);
+  await until(()=>board(`document.querySelector('#evidence').textContent.includes('클릭과 요청의 시간상 연관')
+    && document.querySelector('#evidence').textContent.includes('Gori Flow #${firstId}')
+    && document.querySelector('#evidence tbody').textContent.includes('응답 · HTTP 200')`),"화살표의 실제 관찰 기록");
+  await board("document.querySelector('#cards-gori').click()");
+  await until(()=>board("document.querySelector('#session').value==='' && document.querySelector('#cards-gori').getAttribute('aria-pressed')==='true' && document.querySelector('.card-api[data-path=\"/api/items/detail\"]') && !document.querySelector('.card-action')"),"Gori 단독 전환");
+  await board("document.querySelector('#cards-session').click()");
+  await until(()=>board("document.querySelector('#session').value==="+JSON.stringify(sid)+" && document.querySelector('.card-action')"),"같은 탐색 세션 복귀");
+}
+
 async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
   const source=base+"/api/v1/projects/shop";
-  const testPage=await cdp.call("Target.createTarget",{url:base+"/map"});
+  const testPage=await cdp.call("Target.createTarget",{url:base+"/map?view=feature"});
   const view=await attach(testPage);
   await cdp.call("Target.activateTarget",{targetId:testPage.targetId});
   const board=expression=>evalIn(view,expression);
   await until(()=>board("typeof sitemap!=='undefined' && sitemap.loaded"),"기본 사이트맵 열기");
-  assert.equal(await board("document.querySelector('#graph-mode').selectedOptions[0].textContent"),"사이트맵");
+  assert.equal(await board("document.querySelector('#graph-mode').selectedOptions[0].textContent"),"경로 그래프");
   assert(await board(`(()=>{
     const panel=document.createElement('div');
     const tree=new SitemapView(panel,()=>{},()=>{});
@@ -123,8 +196,10 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
   await board("document.querySelector('#search').value='/api/items/detail';document.querySelector('#search').dispatchEvent(new Event('input')); document.querySelector('#sitemap-tree .sitemap-leaf').click()");
   await until(()=>board("document.querySelector('[data-section=calls]').textContent.includes('detail() → fetch → POST /api/items/detail')"),"프록시 캡처의 JS 호출 구조");
   assert.deepEqual(await json(source+"/browser/sessions"),[]);
+  await exerciseCardInventory({cdp,attach,evalIn,page});
   return {browser:Browser,proxyOnly:true,globalSearch:true,closedGroupUpdated:true,selectionPreserved:true,
-    observations:3,flow:latest.fid,path:latest.path,queryAndBody:true,callStructure:true};
+    observations:3,flow:latest.fid,path:latest.path,queryAndBody:true,callStructure:true,
+    cardView:true,newBadge:true,fullscreen:true};
 }
 
 (async () => {
@@ -203,7 +278,7 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
       assert(edge && edge.evidence_ref.file==="/detail-chunk.js" && edge.evidence_ref.line===1);
       assert(data.edges.some(e=>e.kind==="ACTION_TEMPORALLY_ASSOCIATED_WITH_REQUEST" && e.verification_state==="SUGGESTED"));
       assert(data.edges.some(e=>e.kind==="FLOW_OBSERVES_ENDPOINT" && e.evidence_ref.id===firstId));
-      const view = await attach(await cdp.call("Target.createTarget",{url:base+"/map?project=shop&session="+sid}));
+      const view = await attach(await cdp.call("Target.createTarget",{url:base+"/map?project=shop&view=feature&session="+sid}));
       await until(()=>evalIn(view,"!!document.querySelector('#graph canvas') && document.querySelector('#tree').textContent.includes('상세 보기')"));
       await evalIn(view,"document.querySelector('#recent-tools').open=true");
       await until(()=>evalIn(view,"!!document.querySelector('#activity-list button[data-flow=\""+firstId+"\"]')"),"최근 요청 목록");
@@ -286,12 +361,14 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
       await until(()=>evalIn(view,"[...document.querySelectorAll('#role-results tbody tr')].some(t=>['/api/items/latest','이 세션에서 미관찰','200 × 1'].every(x=>t.textContent.includes(x)))"),"역할 비교 응답 표시");
       const anchor=recent.requests.find(r=>r.fid===firstId);
       await until(async()=> (await json(prefix+"/endpoints/"+anchor.endpoint_id)).openapi_sample?.payload.responses["200"],"OpenAPI 관찰 기반 스키마");
+      await exerciseSessionCards({cdp,attach,evalIn,sid,firstId});
       console.log(JSON.stringify({browser:Browser,session:sid,action:matched.temporal.label,endpoint:matched.method+" "+matched.path,
         flow:firstId,jsFile:edge.evidence_ref.file,line:edge.evidence_ref.line,column:edge.evidence_ref.column,
         nodes:data.nodes.length,edges:data.edges.length,graphRendered:true,actionPanel:true,
         jsOnlyInitial:initial.length,jsOnlyAfterPost:1,jsOnlyAfterGet:0,reviewState:final.review,
         liveRows:recent.requests.length,liveObservations:16,viewportPreserved:true, autoCorrelation:true, autoJs:true,
-        roleComparison:true, schema:true, sensitiveHints:analysis.sensitive_candidates.length, reviewNote:true}));
+        roleComparison:true, schema:true, sensitiveHints:analysis.sensitive_candidates.length, reviewNote:true,
+        sessionCards:true, arrowEvidence:true}));
       return;
     }
     // 같은 브라우저 페이지에서 5개 요청을 동시에 발생시킨다.

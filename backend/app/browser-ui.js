@@ -4,6 +4,7 @@ let revision = 0;
 const labels = {SESSION_START:"탐색 시작",SESSION_END:"탐색 종료",PAGE_VIEW:"화면 진입",
   CLICK:"클릭",SPA_NAVIGATION:"SPA 이동",VIEW_CHANGE:"화면 상태 변경",NETWORK_REQUEST:"요청",
   NETWORK_RESPONSE:"응답",JS_RESOURCE:"JS 로드"};
+const pathStatuses = {confirmed:"Gori 원본 경로",candidate:"Gori 경로 후보",unavailable:"원본 경로 미확보"};
 async function get(url) {
   const response = await fetch(url);
   if (!response.ok) throw new Error("조회 오류 " + response.status);
@@ -25,9 +26,10 @@ async function refresh() {
   for (const e of events) {
     const row = el("events").insertRow();
     row.dataset.kind=e.kind;
-    for (const value of [new Date(e.at).toLocaleTimeString(),labels[e.kind], e.label || e.path,
+    const path = e.path_candidate || (e.path_status === "unavailable" ? e.path.replaceAll("{masked}", "…") : e.path);
+    for (const value of [new Date(e.at).toLocaleTimeString(),labels[e.kind], e.label || path,
       [e.method,e.status,e.result,e.suppressed?"레이블 숨김":"",e.response_missing?"응답 미관찰":"",e.frame===null?"":"프레임 "+e.frame,
-        e.query_keys.length?"키 "+e.query_keys.join(", "):""].filter(Boolean).join(" · ")]) {
+        e.query_keys.length?"키 "+e.query_keys.join(", "):"",pathStatuses[e.path_status]].filter(Boolean).join(" · ")]) {
       row.insertCell().textContent = value;
     }
     row.title = e.event_id;

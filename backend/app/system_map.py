@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from .map_cards import session_cards
 from .map_inventory import endpoint_callers, sitemap_index
 from .map_references import catalog, reference_key
 from .path_display import (
@@ -812,6 +813,18 @@ def router(project, display):
     @api.get("/map/sitemap.js")
     def sitemap_script():
         return FileResponse(APP / "sitemap-ui.js", media_type="text/javascript")
+
+    @api.get("/map/cards.js")
+    def cards_script():
+        return FileResponse(APP / "map-cards.js", media_type="text/javascript")
+
+    @api.get("/map/cards.css")
+    def cards_style():
+        return FileResponse(APP / "map-cards.css", media_type="text/css")
+
+    @api.get(base + "/sessions/{sid}/cards")
+    def cards(pid: str, sid: UUID):
+        return session_cards(project(pid), str(sid), display(pid))
 
     @api.get(base + "/sitemap")
     def sitemap(pid: str):

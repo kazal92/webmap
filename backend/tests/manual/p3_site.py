@@ -21,7 +21,7 @@ from p0_proxy import QuietHandler, serve
 from p2_site import product_site
 
 ROOT = Path(__file__).resolve().parents[3]
-SITE, UI, DEBUG = 8767, 8768, 9231
+SITE, UI = 8767, 8768
 
 
 def wait_port(p):
@@ -41,9 +41,8 @@ def available_port():
 
 
 def run(tmp, chrome, keep, map_demo=False, sitemap_demo=False):
-    site_port, ui_port, debug_port = (
-        (8771, 8770, 9232) if map_demo or sitemap_demo else (SITE, UI, DEBUG)
-    )
+    site_port, ui_port = (8771, 8770) if map_demo or sitemap_demo else (SITE, UI)
+    debug_port = available_port()
     origin = f"http://127.0.0.1:{site_port}"
     dashboard = f"http://127.0.0.1:{ui_port}"
     with ExitStack() as stack:

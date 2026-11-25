@@ -17,6 +17,7 @@ class SitemapView {
     this.endpoints = new Map();
     this.expanded = new Set();
     this.additions = new Map();
+    this.newEndpoints = new Set();
     this.visibleLimits = new Map();
     this.activeGroup = null;
     this.activeEndpoint = null;
@@ -73,7 +74,10 @@ class SitemapView {
       endpoint.parent.endpoints.push(endpoint);
       const before = previous.get(endpoint.id);
       const added = this.loaded && endpoint.observations > 0 && (!before || before.observations === 0);
-      if (added) addedCount++;
+      if (added) {
+        this.newEndpoints.add(endpoint.id);
+        addedCount++;
+      }
       for (let group = endpoint.parent; group; group = group.parent) {
         group.total++;
         group.observations += endpoint.observations;

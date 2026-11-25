@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 from app.browser import Batch, save_batch
@@ -179,6 +180,81 @@ def test_five_concurrent_requests_remain_ambiguous(tmp_path):
         ]
     assert all(r["state"] == "AMBIGUOUS" and r["temporal"] is None for r in rows)
     assert sorted(len(r["candidates"]) for r in rows) == [1, 5, 5, 5, 5, 5]
+
+
+def test_timeline_displays_gori_paths_with_evidence(tmp_path, monkeypatch):
+    cfg, p = setup(tmp_path)
+    p.source.touch()
+    catalog, alternate = "/api/catalog.js", "/api/alternate.js"
+    gori = Mock()
+    gori.history.return_value = [
+        {"url": ORIGIN + path + "?id=SYNTHETIC_PRIVATE", "source": "proxy"}
+        for path in (catalog, alternate)
+    ]
+    gori.javascript_references.return_value = []
+    monkeypatch.setattr("app.sync.Gori", lambda _: gori)
+    app = create_app(cfg, automatic=False)
+    req = {
+        "path": "/api/{masked}",
+        "request_id": "7",
+        "method": "GET",
+        "resource": "script",
+        "query_keys": ["id"],
+    }
+    sid, events = browser_rows(
+        p,
+        [
+            (0, "SESSION_START", {}),
+            (100, "NETWORK_REQUEST", req),
+            (110, "JS_RESOURCE", req),
+            (120, "NETWORK_RESPONSE", req | {"status": 200, "result": "complete"}),
+            (130, "NETWORK_RESPONSE", req | {"frame": 2, "status": 200}),
+            (140, "NETWORK_RESPONSE", req | {"redirect_step": 1, "status": 302}),
+            (150, "PAGE_VIEW", {"path": "/{masked}"}),
+        ],
+    )
+    insert_flows(p, [(1, 100, catalog + "?id=SYNTHETIC_PRIVATE", "GET")])
+    root = "/api/v1/projects/shop"
+    timeline = f"{root}/browser/sessions/{sid}/events"
+    compute = f"{root}/browser/sessions/{sid}/correlations"
+    options = {"base_url": "http://localhost", "client": ("127.0.0.1", 50000)}
+    with TestClient(app, **options) as client:
+        client.post(compute, headers=WRITE).raise_for_status()
+        rows = client.get(timeline).raise_for_status().json()
+        for row in rows[1:4]:
+            assert (row["path"], row["path_status"], row["path_candidate"]) == (
+                req["path"],
+                "candidate",
+                catalog,
+            )
+        assert all(row["path_status"] == "unavailable" for row in rows[4:])
+
+        insert_flows(p, [(2, 101, alternate + "?id=SYNTHETIC_PRIVATE", "GET")])
+        client.post(compute, headers=WRITE).raise_for_status()
+        rows = client.get(timeline).raise_for_status().json()
+        assert all(row["path_status"] == "unavailable" for row in rows[1:])
+
+        client.patch(
+            root + "/correlations/" + events[1]["event_id"],
+            headers=REVIEW,
+            json={"gen": 1, "source": "proxy", "fid": 1, "decision": "MANUAL_VERIFIED"},
+        ).raise_for_status()
+        reply = client.get(timeline, params={"offset": 2}).raise_for_status()
+        assert [(r["path"], r["path_status"]) for r in reply.json()[:2]] == [
+            (catalog, "confirmed"),
+            (catalog, "confirmed"),
+        ]
+        assert "SYNTHETIC_PRIVATE" not in reply.text
+
+    with connect(p) as db:
+        payloads = "".join(r[0] for r in db.execute("SELECT payload FROM browser_events"))
+        assert catalog not in payloads and alternate not in payloads
+
+    cfg.write_text(cfg.read_text() + "\nshow_raw_paths=false\n")
+    with TestClient(create_app(cfg, automatic=False), **options) as client:
+        reply = client.get(timeline).raise_for_status()
+        assert catalog not in reply.text
+        assert reply.json()[1]["path"] == req["path"]
 
 
 def test_overlapping_clicks_and_polling_are_not_attributed(tmp_path):

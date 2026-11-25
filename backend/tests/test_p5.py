@@ -8,6 +8,63 @@ from fastapi.testclient import TestClient
 from test_p3 import browser_rows, insert_flows, setup
 
 
+def test_card_map_uses_recorded_connections_and_responses(tmp_path):
+    config, project = setup(tmp_path)
+    app = create_app(config, automatic=False)
+    request = {"path": "/api/items", "resource": "xmlhttprequest"}
+    post = request | {"method": "POST", "request_id": "1"}
+    listing = request | {"method": "GET", "request_id": "2"}
+    again = listing | {"request_id": "3"}
+    sid, events = browser_rows(
+        project,
+        [
+            (0, "SESSION_START", {"feature": "상세 보기"}),
+            (10, "PAGE_VIEW", {}),
+            (15, "CLICK", {"label": "상세 보기"}),
+            (21, "NETWORK_REQUEST", post),
+            (26, "NETWORK_REQUEST", listing),
+            (29, "NETWORK_RESPONSE", listing | {"frame": 2, "status": 500}),
+            (31, "NETWORK_RESPONSE", listing | {"status": 200}),
+            (41, "NETWORK_RESPONSE", post | {"status": 200}),
+            (45, "NETWORK_REQUEST", request | {"path": "/shop", "method": "GET", "resource": "script"}),
+            (5000, "SPA_NAVIGATION", {"path": "/api/items"}),
+            (5005, "CLICK", {"path": "/api/items", "label": "상세 보기"}),
+            (5010, "NETWORK_REQUEST", again),
+            (5040, "NETWORK_RESPONSE", again | {"status": 200}),
+            (10000, "NETWORK_REQUEST", listing | {"request_id": "7"}),
+        ],
+    )
+    insert_flows(project, [(1, 21, "/api/items", "POST"), (2, 26, "/api/items", "GET"),
+                           (3, 5010, "/api/items", "GET")])
+    recompute(project, sid)
+    url = f"/api/v1/projects/shop/map/sessions/{sid}/cards"
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        data = client.get(url).raise_for_status().json()
+        assert [group["path"] for group in data["groups"]] == ["/shop", "/api/items"]
+        assert len(data["moves"]) == 1
+        move = data["moves"][0]
+        assert (move["from_event"], move["id"]) == (events[1]["event_id"], events[9]["event_id"])
+        first, second = data["groups"]
+        click = first["actions"][0]
+        assert click["id"] == events[2]["event_id"]
+        assert click["kind"] == "CLICK"
+        post_row, get_row = click["requests"]
+        assert post_row["flow"]["id"] == 1 and post_row["response"]["status"] == 200
+        assert get_row["response"]["event_id"] == events[6]["event_id"]
+        assert get_row["response"]["status"] == 200
+        assert get_row["endpoint_id"] == second["actions"][0]["requests"][0]["endpoint_id"]
+        assert second["actions"][1]["kind"] == "OBSERVED"
+        assert second["actions"][1]["requests"][0]["flow"] is None
+        assert client.get("/map/cards.js").status_code == 200
+        assert client.get("/map/cards.css").status_code == 200
+
+        with connect(project) as db:
+            db.execute("UPDATE flows SET missing=1 WHERE fid=2")
+        old = client.get(url).raise_for_status().json()["groups"][0]["actions"][0]["requests"][1]
+        assert old["endpoint_id"] is None
+        assert old["state"] == "STALE" and old["flow"]["stale"]
+
+
 def test_map_joins_evidence_and_keeps_uncertainty(tmp_path):
     config, project = setup(tmp_path)
     with config.open("a") as stream:
