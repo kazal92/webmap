@@ -61,6 +61,7 @@ details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-
 <div class="toolbar">
 <label>Gori 프로젝트<select id="project"></select></label>
 <button id="project-list-refresh" type="button" hidden>목록 새로고침</button>
+<a id="choose-scope" href="/start" hidden>범위 변경</a>
 <label>세션<select id="session"></select></label>
 <label>그래프 범위<select id="category">
 <option value="all">전체</option><option value="observed">HTTP 관찰</option><option value="js-only">JS 참조만</option>
@@ -89,6 +90,15 @@ details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-
 <p id="activity-summary" role="status"></p>
 <p id="map-update" class="muted" role="status"></p>
 <details class="panel"><summary>탐색·JS 분석 범위</summary><div id="coverage"></div></details>
+<section id="site-summary" class="panel" hidden>
+<h2>사이트별 요약</h2>
+<div class="toolbar" id="site-summary-list"></div>
+</section>
+<div class="paging" id="site-pages" hidden>
+<button id="site-previous" type="button">이전 API</button>
+<span id="site-page"></span>
+<button id="site-next" type="button">다음 API</button>
+</div>
 <div id="map-workspace">
 <section class="panel graph-panel">
 <div class="graph-header">
@@ -122,7 +132,7 @@ details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-
 <section class="panel evidence"><h2>API 상세와 근거</h2><div id="evidence">지도에서 API 또는 연결을 선택하세요.</div></section>
 </div>
 <section class="panel">
-<details><summary>전체 엔드포인트 사이트맵</summary><div id="sitemap-tree" aria-label="전체 엔드포인트 사이트맵"></div></details>
+<details id="sitemap-tools"><summary>엔드포인트 사이트맵</summary><div id="sitemap-tree" aria-label="엔드포인트 사이트맵"></div></details>
 <details id="scope-tree" class="map-tools" hidden open><summary>세션 흐름·참조 목록</summary><div id="tree"></div></details>
 <details id="recent-tools" class="map-tools"><summary>최근 요청</summary><div id="activity-list"></div></details>
 <details class="map-tools"><summary>Gori Flow 확인</summary>

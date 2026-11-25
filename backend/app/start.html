@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pentest Map · 범위 선택</title>
+<style>
+:root{font:16px system-ui,sans-serif;color:#172f3c;background:#edf3f5}
+body{margin:0}main{max-width:42rem;margin:clamp(1rem,6vh,4rem) auto;padding:1.5rem}
+form,details{background:#fff;border:1px solid #ccd9df;border-radius:.65rem;padding:1.25rem;margin:1rem 0}
+h1{margin:0;font-size:1.65rem}label,legend{font-weight:600}
+button,select,input{font:inherit;border:1px solid #9bb0b9;border-radius:.3rem;padding:.45rem .65rem;color:inherit;background:#fff}
+button{cursor:pointer}button:disabled{cursor:default;opacity:.6}
+#open-map{background:#0c586a;border-color:#0c586a;color:#fff}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}
+#project{min-width:10rem;max-width:100%;flex:1}
+fieldset{max-height:19rem;overflow:auto;min-width:0;border:1px solid #ccd9df;margin:1rem 0}
+#sites label{display:flex;align-items:baseline;gap:.45rem;padding:.4rem;font-weight:400;overflow-wrap:anywhere}
+#settings label{display:grid;gap:.35rem;margin:.65rem 0}
+p{line-height:1.55}#status,#settings-status{color:#3f5663}
+</style>
+<main>
+  <h1>Pentest Map</h1>
+  <form id="chooser">
+    <div class="row">
+      <label for="project">Gori 프로젝트</label>
+      <select id="project" required><option value="">프로젝트 선택</option></select>
+      <button type="button" id="reload">목록 새로고침</button>
+    </div>
+    <fieldset id="site-choices" hidden><legend>이번에 볼 사이트</legend><div id="sites"></div></fieldset>
+    <p id="status" role="status"></p>
+    <button id="open-map" disabled>지도 열기</button>
+  </form>
+  <details id="options">
+    <summary>설정</summary>
+    <form id="settings">
+      <label>Gori 실행 파일 경로 <input id="gori-exe" placeholder="비워 두면 PATH에서 찾습니다"></label>
+      <label>대시보드 포트 <input id="port" type="number" min="1" max="65535" required></label>
+      <label>새 요청 확인 간격 (초) <input id="interval" type="number" min="1" max="86400" placeholder="프로젝트 기본값"></label>
+      <label>Chrome 확장 등록 키 <input id="browser-key" type="password" autocomplete="off" minlength="32"></label>
+      <button>저장</button>
+      <p id="settings-status" role="status">저장한 설정은 다음 실행부터 적용됩니다.</p>
+    </form>
+  </details>
+</main>
+<script>
+const byId=id=>document.getElementById(id);
+const project=byId("project"), status=byId("status"), sites=byId("sites"), open=byId("open-map");
+let revision=0, opening=false;
+const picked=()=>Array.from(sites.querySelectorAll("input:checked"),box=>box.value);
+async function api(path,value){
+  const response=await fetch(path,value===undefined?undefined:{
+    method:"POST",headers:{"Content-Type":"application/json","X-Webmap-Action":"sync"},
+    body:JSON.stringify(value),
+  });
+  const data=await response.json();
+  if(!response.ok) throw new Error(typeof data.detail==="string"?data.detail:"요청 실패 "+response.status);
+  return data;
+}
+async function readSites(){
+  const id=project.value, choice=++revision;
+  sites.replaceChildren();
+  byId("site-choices").hidden=true;
+  open.disabled=true;
+  status.textContent=id?"기록된 사이트 확인 중":"지도에서 볼 프로젝트를 고르세요.";
+  if(!id) return;
+  try{
+    const data=await api("/api/v1/gori/projects/"+encodeURIComponent(id)+"/sites");
+    if(choice!==revision) return;
+    for(const origin of data.origins){
+      const label=document.createElement("label"), box=document.createElement("input");
+      box.type="checkbox"; box.value=origin;
+      label.append(box,origin); sites.append(label);
+    }
+    byId("site-choices").hidden=!data.origins.length;
+    status.textContent=data.limited?"Gori 사이트맵 조회 한도 내에서 확인된 사이트를 표시합니다.":
+      data.origins.length?"이번에 볼 사이트를 체크하세요.":"기록된 사이트가 없습니다. Gori에서 기록한 뒤 새로고침하세요.";
+  }catch(error){if(choice===revision) status.textContent=error.message;}
+}
+async function readProjects(refresh=false, preferred=""){
+  const choice=++revision;
+  sites.replaceChildren(); byId("site-choices").hidden=true; open.disabled=true;
+  status.textContent="Gori 프로젝트 확인 중";
+  try{
+    const data=await api("/api/v1/gori/projects"+(refresh?"?refresh=true":""));
+    if(choice!==revision) return;
+    project.replaceChildren(new Option("프로젝트 선택",""),
+      ...data.projects.map(item=>new Option(item.name,item.id)));
+    if(data.projects.some(item=>item.id===preferred)) project.value=preferred;
+    if(project.value) await readSites();
+    else status.textContent=data.error||(!data.projects.length?"Gori 프로젝트가 없습니다.":"지도에서 볼 프로젝트를 고르세요.");
+  }catch(error){if(choice===revision) status.textContent=error.message;}
+}
+sites.onchange=()=>{open.disabled=opening||!picked().length;};
+project.onchange=readSites;
+byId("reload").onclick=()=>readProjects(true,project.value);
+byId("chooser").onsubmit=async event=>{
+  event.preventDefault();
+  const id=project.value, origins=picked();
+  if(opening||!id||!origins.length) return;
+  opening=true;
+  const controls=[project,byId("reload"),open,...sites.querySelectorAll("input")];
+  controls.forEach(control=>{control.disabled=true;});
+  status.textContent="선택한 범위의 지도 준비 중";
+  try{
+    await api("/api/v1/gori/projects/"+encodeURIComponent(id)+"/open",{origins});
+    location.assign("/map?"+new URLSearchParams({project:id}));
+  }catch(error){
+    status.textContent=error.message;
+    controls.forEach(control=>{control.disabled=false;});
+    opening=false;
+  }
+};
+byId("options").ontoggle=async()=>{
+  if(!byId("options").open) return;
+  try{
+    const data=await api("/api/v1/launcher/settings");
+    byId("gori-exe").value=data.gori_executable;
+    byId("port").value=data.port;
+    byId("interval").value=data.interval??"";
+    byId("browser-key").placeholder=data.browser_key_set?"기존 키 사용 중 · 변경할 때 입력":"확장을 연결할 때 입력";
+  }catch(error){byId("settings-status").textContent=error.message;}
+};
+byId("settings").onsubmit=async event=>{
+  event.preventDefault();
+  try{
+    await api("/api/v1/launcher/settings",{
+      gori_executable:byId("gori-exe").value.trim(),port:Number(byId("port").value),
+      interval:byId("interval").value?Number(byId("interval").value):null,
+      browser_token:byId("browser-key").value,
+    });
+    byId("browser-key").value="";
+    byId("settings-status").textContent="설정을 저장했습니다. 다음 실행부터 적용됩니다.";
+  }catch(error){byId("settings-status").textContent=error.message;}
+};
+void readProjects(false,new URLSearchParams(location.search).get("project")||"");
+</script>
+</html>

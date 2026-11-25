@@ -29,6 +29,9 @@ let selectedRequest, refreshSelected, focusedEndpoint;
 let sessionCards, lastCardSession="";
 const base=()=>"/api/v1/projects/"+encodeURIComponent(el("project").value);
 let projectOptions=[], projectReady="", projectChoice=0, targetUrl="";
+let selectionMode=false, sitemapOffset=0, searchTimer, lastSummaryHasRequests=false;
+const SITE_PAGE_SIZE=100;
+const summaryOnly=()=>selectionMode&&!targetUrl&&!el("session").value;
 
 function withTarget(path){
   return targetUrl ? path+(path.includes("?")?"&":"?")+new URLSearchParams({target:targetUrl}) : path;
@@ -51,7 +54,9 @@ async function request(url,options){
   const response=await fetch(url,options);
   if(!response.ok){
     const data=await response.json().catch(()=>null);
-    throw Error(typeof data?.detail==="string"?data.detail:"요청 실패 "+response.status);
+    const error=Error(typeof data?.detail==="string"?data.detail:"요청 실패 "+response.status);
+    error.status=response.status;
+    throw error;
   }
   return response.json();
 }
@@ -734,24 +739,61 @@ function drawPageControls(){
   el("next").disabled=Boolean(focusedEndpoint)||!dataset.more;
   el("page").textContent=inventory?"경로 그룹":focusedEndpoint?"선택한 API":String(Math.floor(offset/dataset.page_size)+1)+" 페이지";
 }
+function setSummaryView(summary){
+  el("site-summary").hidden=!summary;
+  for(const id of ["map-workspace","sitemap-tools","recent-tools","site-pages"]){
+    el(id).hidden=summary||id==="site-pages";
+  }
+}
+function drawSiteSummary(sites){
+  setSummaryView(true);
+  el("site-summary-list").replaceChildren();
+  el("metrics").replaceChildren();
+  el("coverage").replaceChildren();
+  el("activity-list").replaceChildren();
+  for(const site of sites){
+    const button=add(el("site-summary-list"),"button",site.origin+" · API "+site.endpoints+"개");
+    button.type="button";
+    button.onclick=()=>show(()=>applyTarget(site.origin));
+  }
+  el("status").textContent=sites.some(site=>site.endpoints)?"":"선택한 사이트의 요청을 동기화하는 중입니다.";
+  el("map-update").textContent="요약 반영 "+new Date().toLocaleTimeString();
+}
 async function refresh(preserve=false){
   if(!projectReady||projectReady!==el("project").value) return false;
   const token=++revision, root=base();
+  if(summaryOnly()){
+    const sites=await request(root+"/map/sites");
+    if(token!==revision||root!==base()) return false;
+    lastSummaryHasRequests=sites.some(site=>site.endpoints>0);
+    drawSiteSummary(sites);
+    el("csv").href=root+"/map/inventory.csv";
+    el("review-csv").href=root+"/map/review.csv";
+    return true;
+  }
   const query=new URLSearchParams({category:el("category").value,q:el("search").value.trim(),offset});
   if(el("session").value) query.set("session",el("session").value);
   const graphQuery=new URLSearchParams(query);
+  const indexQuery=selectionMode?new URLSearchParams({
+    limit:SITE_PAGE_SIZE,offset:sitemapOffset,q:el("search").value.trim(),
+  }):"";
   if(focusedEndpoint) graphQuery.set("focus",focusedEndpoint);
   const cardMode=usingCards(), session=el("session").value;
   const [data,overview,settings,changes,index,sessionView]=await Promise.all([
     usingSitemap()||cardMode?null:request(withTarget(root+"/map/graph?"+graphQuery)),
-    request(withTarget(root+"/map/overview?"+query)),request(root+"/map/settings"),request(root+"/changes"),request(withTarget(root+"/map/sitemap")),
+    request(withTarget(root+"/map/overview?"+query)),request(root+"/map/settings"),request(root+"/changes"),request(withTarget(root+"/map/sitemap"+(indexQuery?"?"+indexQuery:""))),
     cardMode&&session?request(withTarget(root+"/map/sessions/"+encodeURIComponent(session)+"/cards")):null,
   ]);
   if(token!==revision||root!==base()) return false;
+  setSummaryView(false);
+  el("site-pages").hidden=!selectionMode||!index.more&&!sitemapOffset;
+  el("site-previous").disabled=!sitemapOffset;
+  el("site-next").disabled=!index.more;
+  el("site-page").textContent="API "+(sitemapOffset/SITE_PAGE_SIZE+1)+" 페이지";
   const next=JSON.stringify(index);
   if(next!==sitemapSignature){
     sitemapSignature=next;
-    sitemap.update(index);
+    sitemap.update(index,!selectionMode);
   }
   dataset=data||{nodes:[],edges:[],tree:[],page_size:0,more:false};
   sessionCards=sessionView;
@@ -772,7 +814,7 @@ async function refresh(preserve=false){
   for(const gap of scope.gaps) add(gaps,"li",referenceLocation(gap));
   if(scope.gap_count>scope.gaps.length) add(coverage,"p","최근 분석 공백 50건 표시");
   el("metrics").replaceChildren();
-  for(const [label,count] of [["전체 API",index.endpoints.length],["HTTP 관찰",index.endpoints.filter(row=>row.observations).length],["JS 참조만",overview.js_only],
+  for(const [label,count] of [[selectionMode?"이 페이지 API":"전체 API",index.endpoints.length],[selectionMode?"이 페이지 HTTP 관찰":"HTTP 관찰",index.endpoints.filter(row=>row.observations).length],["JS 참조만",overview.js_only],
     ["탐색 세션",overview.sessions],["관찰한 화면",overview.browser_pages],["검토 필요",overview.needs_review]]){
     const card=add(el("metrics"),"div");
     card.className="metric";
@@ -868,7 +910,7 @@ function drawSyncStatus(sync, hasRequests){
   el("activity-summary").textContent=labels.filter(Boolean).join(" · ");
 }
 async function refreshActivity(root){
-  if(activityBusy||!projectReady||projectReady!==el("project").value) return;
+  if(activityBusy||summaryOnly()||!projectReady||projectReady!==el("project").value) return;
   activityBusy=true;
   const url=withTarget(root+"/activity");
   const choice=projectChoice;
@@ -893,9 +935,12 @@ async function liveTick(){
   try{
     const sync=await request(root+"/sync/status");
     if(root!==base()||choice!==projectChoice) return;
-    drawSyncStatus(sync, sitemap.endpoints.size>0);
+    drawSyncStatus(sync, summaryOnly()?lastSummaryHasRequests:sitemap.endpoints.size>0);
+    if(summaryOnly()&&sync.last_success&&!lastSummaryHasRequests){
+      el("status").textContent="선택한 사이트에서 저장된 HTTP 요청이 없습니다.";
+    }
     if(sync.analysis_worker_error) el("activity-summary").textContent+=" · "+sync.analysis_worker_error;
-    const signature=[sync.capture_revision,sync.map_revision,sync.browser_revision].join(":");
+    const signature=[sync.scope_version,sync.capture_revision,sync.map_revision,sync.browser_revision].join(":");
     if(mapSignature!==signature){
       await loadSessions(root);
       if(root!==base()||choice!==projectChoice) return;
@@ -905,6 +950,7 @@ async function liveTick(){
       }
     }
   }catch(error){
+    if(selectionMode&&error.status===404&&root===base()) location.replace("/start");
     if(root===base()) el("activity-summary").textContent=error.message;
   }finally{mapBusy=false;}
 }
@@ -989,6 +1035,12 @@ async function loadSessions(root, initial=false){
 async function projectChanged(){
   const root=base(), pid=el("project").value, choice=++projectChoice;
   projectReady="";
+  lastSummaryHasRequests=false;
+  sitemapOffset=0;
+  clearTimeout(searchTimer);
+  el("site-summary-list").replaceChildren();
+  el("site-summary").hidden=true;
+  el("choose-scope").href="/start?"+new URLSearchParams({project:pid});
   targetUrl=el("target-url").value="";
   offset=0;
   ++revision;
@@ -1056,8 +1108,14 @@ async function connectProject(pid, origins){
 async function loadProjects(refreshList=false, preferred=null){
   const data=await request("/api/v1/gori/projects"+(refreshList?"?refresh=true":""));
   const selected=preferred??el("project").value;
-  projectOptions=data.projects;
-  el("project-list-refresh").hidden=!data.enabled;
+  selectionMode=data.selection===true;
+  projectOptions=selectionMode?data.projects.filter(item=>item.state==="ready"):data.projects;
+  el("choose-scope").hidden=!selectionMode;
+  el("project-list-refresh").hidden=!data.enabled||selectionMode;
+  if(selectionMode&&!projectOptions.length){
+    location.replace("/start");
+    return;
+  }
   el("project-status").textContent=data.error||(!projectOptions.length?"Gori 프로젝트가 없습니다.":"");
   el("project").replaceChildren(...projectOptions.map(item=>new Option(item.name,item.id)));
   if(projectOptions.some(item=>item.id===selected)) el("project").value=selected;
@@ -1077,7 +1135,8 @@ async function applyTarget(value){
     value=full?url.origin+url.pathname:url.hostname;
   }
   el("target-url").value=targetUrl=value;
-  offset=0;
+  offset=sitemapOffset=0;
+  if(selectionMode) el("search").value="";
   ++revision;
   focusedEndpoint=activityRows=undefined;
   clearEvidence();
@@ -1165,11 +1224,20 @@ el("card-fit").onclick=()=>cards.setZoom(1,true);
 el("clear-focus").onclick=()=>{focusedEndpoint=null;show(refresh);};
 el("refresh").onclick=()=>show(()=>refresh(true));
 el("search").oninput=()=>{
+  if(selectionMode){
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(()=>{
+      sitemapOffset=offset=0;
+      focusedEndpoint=null;
+      show(refresh);
+    },200);
+    return;
+  }
   sitemap.render(el("search").value);
   if(usingCards()) cards.search(el("search").value,true);
 };
 el("search").onchange=()=>{
-  if(usingSitemap()||usingCards()) return;
+  if(selectionMode||usingSitemap()||usingCards()) return;
   focusedEndpoint=null;
   offset=0;
   show(refresh);
@@ -1181,6 +1249,8 @@ el("role-prev").onclick=()=>{roleOffset=Math.max(0,roleOffset-100);compareRoles(
 el("role-next").onclick=()=>{roleOffset+=100;compareRoles();};
 el("prev").onclick=()=>{offset=Math.max(0,offset-dataset.page_size);show(refresh)};
 el("next").onclick=()=>{offset+=dataset.page_size;show(refresh)};
+el("site-previous").onclick=()=>{sitemapOffset=Math.max(0,sitemapOffset-SITE_PAGE_SIZE);focusedEndpoint=null;show(refresh);};
+el("site-next").onclick=()=>{sitemapOffset+=SITE_PAGE_SIZE;focusedEndpoint=null;show(refresh);};
 el("fit").onclick=()=>graph?.fit(undefined,28);
 el("sync").onclick=()=>show(async()=>{
   const root=base(), button=el("sync");

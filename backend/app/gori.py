@@ -5,10 +5,10 @@ import subprocess
 from functools import cached_property
 
 
-def list_projects():
+def list_projects(executable="gori"):
     try:
         result = subprocess.run(
-            ["gori", "run", "project", "list", "--all", "--format=json"],
+            [executable, "run", "project", "list", "--all", "--format=json"],
             capture_output=True, timeout=10, check=True,
         )
         rows = json.loads(result.stdout)
@@ -25,39 +25,34 @@ def list_projects():
         raise RuntimeError("Gori 프로젝트 목록을 읽지 못했습니다. 설치된 Gori 버전과 실행 상태를 확인하세요.") from None
 
 
+def read_project(source, command, *options, lines=False, executable="gori"):
+    fmt = "jsonl" if lines else "openapi" if command == "sitemap export" else "json"
+    args = [executable, "run", *command.split(), f"--db={source}", *options, f"--format={fmt}"]
+    try:
+        result = subprocess.run(args, capture_output=True, timeout=90, check=True)
+        if lines:
+            return [json.loads(line) for line in result.stdout.splitlines()]
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError(f"Gori {command} 조회 실패") from None
+
+
 class Gori:
     def __init__(self, config):
         self.config = config
+        self.executable = getattr(config, "gori_executable", "gori")
 
     def read(self, command, *options, lines=False):
-        args = [
-            "gori",
-            "run",
-            *command.split(),
-            f"--db={self.config.source}",
-            *options,
-            "--format="
-            + (
-                "jsonl"
-                if lines
-                else "openapi"
-                if command == "sitemap export"
-                else "json"
-            ),
-        ]
-        try:
-            result = subprocess.run(args, capture_output=True, timeout=90, check=True)
-            if lines:
-                return [json.loads(line) for line in result.stdout.splitlines()]
-            return json.loads(result.stdout)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise RuntimeError(f"Gori {command} 조회 실패") from None
+        return read_project(
+            self.config.source, command, *options, lines=lines,
+            executable=self.executable,
+        )
 
     @cached_property
     def supports_since(self):
         try:
             help_output = subprocess.check_output(
-                ["gori", "run", "history", "--help"], timeout=10
+                [self.executable, "run", "history", "--help"], timeout=10
             )
         except (OSError, subprocess.SubprocessError):
             raise RuntimeError("Gori History 기능 확인 실패") from None

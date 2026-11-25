@@ -843,8 +843,11 @@ def router(project, display):
         return session_cards(project(pid), str(sid), display(pid), target)
 
     @api.get(base + "/sitemap")
-    def sitemap(pid: str, target=Depends(parse_target)):
-        return sitemap_index(project(pid), display(pid), target)
+    def sitemap(
+        pid: str, target=Depends(parse_target), limit: int | None = Query(None, ge=1, le=200),
+        offset: int = Query(0, ge=0), q: str = Query("", max_length=200),
+    ):
+        return sitemap_index(project(pid), display(pid), target, limit, offset, q)
 
     @api.get(base + "/sitemap/{eid}/calls")
     def callers(pid: str, eid: int, session: UUID | None = None, target=Depends(parse_target)):

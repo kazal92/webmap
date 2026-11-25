@@ -5,7 +5,8 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.settings import server_settings
-from app.windows_launcher import prepare_config
+from app.launcher import prepare_config
+from app.launcher_config import options
 from test_p1 import Fixture
 
 
@@ -19,7 +20,7 @@ def test_discovery_connect_filter_and_restart(tmp_path, monkeypatch):
         {"id": str(i), "name": source.stem, "db_path": str(source)}
         for i, source in enumerate(sources)
     ]
-    monkeypatch.setattr("app.discovery.list_projects", lambda: projects.copy())
+    monkeypatch.setattr("app.discovery.list_projects", lambda _exe: projects.copy())
 
     class History(Fixture):
         def __init__(self, project):
@@ -108,7 +109,7 @@ def test_existing_project_reused_when_gori_lists_same_database(tmp_path, monkeyp
         'origins=["https://p0.invalid"]\nsafe_names=[]\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr("app.discovery.list_projects", lambda: [
+    monkeypatch.setattr("app.discovery.list_projects", lambda _exe: [
         {"id": "gori-old", "name": "My capture", "db_path": str(source)}
     ])
     with TestClient(
@@ -137,3 +138,105 @@ def test_launcher_creates_config_and_preserves_existing_settings(tmp_path):
     original = config.read_bytes()
     assert prepare_config(config, 8877) == 8888
     assert config.read_bytes() == original
+
+
+def test_python_start_requires_scope_each_run_and_reuses_matching_cache(tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\nport = 8877\n", encoding="utf-8")
+    source = tmp_path / "source.sqlite"
+    source.touch()
+    monkeypatch.setenv("WEBMAP_SELECT_SCOPE", "1")
+    monkeypatch.setattr("app.discovery.list_projects", lambda _exe: [
+        {"id": "capture", "name": "Shop", "db_path": str(source)}
+    ])
+    shop, admin = "https://shop.invalid:443", "https://admin.invalid:443"
+    def project_metadata(_source, command, *args, **_kwargs):
+        if command == "project scope":
+            return {"enabled": False, "rules": []}
+        assert command == "sitemap" and "--in-scope" not in args
+        return [{"origin": shop, "endpoints": 2}, {"origin": admin, "endpoints": 1}]
+
+    monkeypatch.setattr("app.discovery.read_project", project_metadata)
+
+    class History(Fixture):
+        def __init__(self, project):
+            super().__init__()
+            self.rows = [
+                dict(self.rows[-1], id=i, source="proxy", url=url)
+                for i, url in reversed(list(enumerate(
+                    (shop + "/api/items", shop + "/other", admin + "/audit"), 1
+                )))
+            ]
+
+        def supplements(self):
+            return [], [], [], None
+
+    monkeypatch.setattr("app.sync.Gori", History)
+    headers = {"X-Webmap-Action": "sync"}
+
+    def client():
+        return TestClient(
+            create_app(config, automatic=False), base_url="http://localhost",
+            client=("127.0.0.1", 8877),
+        )
+
+    with client() as c:
+        assert c.get("/map", follow_redirects=False).headers["location"] == "/start"
+        assert 'id="chooser"' in c.get("/start").text
+        item, = c.get("/api/v1/gori/projects").json()["projects"]
+        root = "/api/v1/projects/" + item["id"]
+        setup = "/api/v1/gori/projects/" + item["id"]
+        assert c.get(root + "/map/sites").status_code == 404
+        assert c.get(setup + "/sites").json()["origins"] == [admin, shop]
+        for invalid in ([], ["https://unlisted.invalid"]):
+            assert c.post(setup + "/open", headers=headers, json={"origins": invalid}).status_code == 422
+        assert c.post(setup + "/open", headers=headers, json={"origins": [shop, admin]}).status_code == 200
+        assert c.post(root + "/sync", headers=headers).status_code == 200
+        assert c.get(root + "/map/sites").json() == [
+            {"origin": admin, "endpoints": 1}, {"origin": shop, "endpoints": 2},
+        ]
+        seen = []
+        for offset in range(2):
+            page = c.get(root + "/map/sitemap", params={"target": shop, "limit": 1, "offset": offset}).json()
+            assert len(page["endpoints"]) == 1
+            seen.append(page["endpoints"][0]["path"])
+            assert page["more"] is (offset == 0)
+        assert sorted(seen) == ["/api/items", "/other"]
+        assert c.get(root + "/map/sitemap", params={"target": shop, "limit": 1, "q": "other"}).json()["endpoints"][0]["path"] == "/other"
+        both_scope = c.get(root + "/sync/status").json()["scope_version"]
+        assert c.post(setup + "/open", headers=headers, json={"origins": [shop]}).status_code == 200
+        assert c.post(root + "/sync", headers=headers).status_code == 200
+        assert c.get(root + "/sync/status").json()["scope_version"] != both_scope
+        assert c.get(root + "/map/sitemap", params={"target": admin}).json()["endpoints"] == []
+        assert {r["origin"] for r in c.get(root + "/activity").json()["requests"]} == {shop}
+
+    with client() as c:
+        assert c.get("/api/v1/projects").json() == []
+        assert c.get("/api/v1/gori/projects").json()["projects"][0]["state"] == "scope"
+        assert c.post(setup + "/open", headers=headers, json={"origins": [admin, shop]}).status_code == 200
+        assert c.get(root + "/summary").json()["observations"] == 3
+        assert c.post(root + "/sync", headers=headers).status_code == 200
+        assert c.get(root + "/summary").json()["observations"] == 3
+
+
+def test_launcher_options_persist_without_exposing_browser_key(tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    prepare_config(config, 8877)
+    original = config.read_text(encoding="utf-8")
+    monkeypatch.setenv("WEBMAP_SELECT_SCOPE", "1")
+    with TestClient(
+        create_app(config, automatic=False), base_url="http://localhost",
+        client=("127.0.0.1", 8877),
+    ) as c:
+        key = "example-local-extension-key-for-testing"
+        path = "/api/v1/launcher/settings"
+        headers = {"X-Webmap-Action": "sync"}
+        payload = {"port": 8850, "interval": 45, "browser_token": key}
+        assert c.post(path, headers=headers, json=payload).json() == {"saved": True}
+        data = c.get(path).json()
+        assert data["browser_key_set"] is True
+        assert key not in json.dumps(data)
+        assert c.post(path, headers=headers, json={"port": 8851, "interval": 60}).status_code == 200
+        assert options(config, 8877)["browser_token"] == key
+        assert options(config, 8877)["port"] == 8851
+        assert config.read_text(encoding="utf-8") == original

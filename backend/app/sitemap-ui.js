@@ -27,7 +27,7 @@ class SitemapView {
     this.panel.replaceChildren();
   }
 
-  update(snapshot) {
+  update(snapshot, trackAdditions=true) {
     const previous = this.endpoints;
     this.origins = snapshot.origins;
     this.groups = new Map();
@@ -73,7 +73,7 @@ class SitemapView {
       }
       endpoint.parent.endpoints.push(endpoint);
       const before = previous.get(endpoint.id);
-      const added = this.loaded && endpoint.observations > 0 && (!before || before.observations === 0);
+      const added = trackAdditions && this.loaded && endpoint.observations > 0 && (!before || before.observations === 0);
       if (added) {
         this.newEndpoints.add(endpoint.id);
         addedCount++;

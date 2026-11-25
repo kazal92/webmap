@@ -1,6 +1,7 @@
-"""Windows에서 로컬 지도 서버를 준비하고 지도 화면을 연다."""
+"""로컬 서버를 준비하고 프로젝트·사이트 선택 화면을 연다."""
 
 import argparse
+import json
 import os
 import shutil
 import socket
@@ -12,14 +13,23 @@ from time import monotonic, sleep
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
+from .launcher_config import instance_key, options
 from .settings import config_location, server_port
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def port_socket():
+    listener = socket.socket()
+    if os.name != "nt":
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    return listener
+
+
 def runtime_python():
-    venv = ROOT / ".venv-win" / "launcher"
-    local = venv / "Scripts" / "python.exe"
+    windows = os.name == "nt"
+    venv = ROOT / (".venv-win" if windows else ".venv") / "launcher"
+    local = venv / ("Scripts/python.exe" if windows else "bin/python")
     check = (
         "import sys, fastapi, uvicorn, pydantic; "
         "assert sys.version_info >= (3, 12) and hasattr(pydantic.BaseModel, 'model_validate_json')"
@@ -43,7 +53,7 @@ def prepare_config(config, port):
     config.parent.mkdir(parents=True, exist_ok=True)
     if config.exists():
         return server_port(config, port)
-    with socket.socket() as listener:
+    with port_socket() as listener:
         try:
             listener.bind(("127.0.0.1", port))
         except OSError:
@@ -59,25 +69,38 @@ def prepare_config(config, port):
 
 def launch(open_browser):
     config, default = config_location()
-    port = prepare_config(config, default)
-    with socket.socket() as listener:
+    prepare_config(config, default)
+    setting = options(config, default)
+    port = setting["port"]
+    base = f"http://127.0.0.1:{port}"
+    url = base + "/start"
+    opener = build_opener(ProxyHandler({}))
+    with port_socket() as listener:
         try:
             listener.bind(("127.0.0.1", port))
         except OSError:
-            raise ValueError(f"포트 {port}에 연결할 수 없습니다. 실행 중인 서버 또는 [server] port를 확인하세요.") from None
+            try:
+                with opener.open(base + "/api/v1/launcher/status", timeout=2) as reply:
+                    same_instance = json.load(reply)["instance"] == instance_key(config)
+            except (OSError, ValueError, KeyError):
+                same_instance = False
+            if not same_instance:
+                raise ValueError(f"포트 {port}는 사용 중입니다. 이전 실행 창을 닫거나 설정의 포트를 바꾸세요.") from None
+            print(f"Pentest Map {url}", flush=True)
+            if open_browser:
+                webbrowser.open(url)
+            return 0
     python = runtime_python()
-    if not shutil.which("gori"):
-        print("Gori를 찾지 못했습니다. gori.exe 설치와 PATH를 확인한 뒤 지도에서 목록을 새로고침하세요.", flush=True)
-    env = os.environ | {"WEBMAP_CONFIG": str(config.resolve()), "WEBMAP_DISCOVER_GORI": "1"}
+    if not shutil.which(setting["gori_executable"] or "gori"):
+        print("Gori를 찾지 못했습니다. 시작 화면의 설정에서 Gori 실행 파일 경로를 확인하세요.", flush=True)
+    env = os.environ | {"WEBMAP_CONFIG": str(config.resolve()), "WEBMAP_SELECT_SCOPE": "1"}
     server = subprocess.Popen([str(python), "-B", "-m", "backend.app"], cwd=ROOT, env=env)
-    url = f"http://127.0.0.1:{port}/map"
-    opener = build_opener(ProxyHandler({}))
     try:
         until = monotonic() + 25
         while monotonic() < until and server.poll() is None:
             try:
                 with opener.open(url, timeout=1) as reply:
-                    if b'id="project"' in reply.read():
+                    if b'id="chooser"' in reply.read():
                         print(f"Pentest Map {url}", flush=True)
                         if open_browser:
                             webbrowser.open(url)

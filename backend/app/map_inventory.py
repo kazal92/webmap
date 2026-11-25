@@ -19,9 +19,17 @@ PARAMETER_ORDER = {
 }
 
 
-def sitemap_index(p, paths, target=None):
+def sitemap_index(p, paths, target=None, limit=None, offset=0, query=""):
     with connect(p) as db:
         bind_target(db, p, paths, target)
+        term = query.casefold()
+        db.create_function(
+            "webmap_search", 4,
+            lambda org, method, path, label: not term or term in " ".join(
+                (method, shown(paths, org, path), label or "")
+            ).casefold(),
+            deterministic=True,
+        )
         data = db.execute(
             """WITH counts AS (
                 SELECT ep,sum(gen=? AND missing=0) observations,
@@ -42,15 +50,19 @@ def sitemap_index(p, paths, target=None):
             FROM current_routes e JOIN counts c ON c.ep=e.id LEFT JOIN labels l ON l.path=e.path
             WHERE webmap_target(e.origin,e.path)
             GROUP BY e.origin,e.method,e.canonical HAVING max(c.has_http)=1
-            ORDER BY e.origin,e.canonical,e.method""",
-            (p.generation, target is None),
+              AND webmap_search(e.origin,e.method,e.canonical,max(l.label))
+            ORDER BY e.origin,e.canonical,e.method LIMIT ? OFFSET ?""",
+            (p.generation, target is None, limit + 1 if limit is not None else -1, offset),
         ).fetchall()
-    return {
+    result = {
         "origins": sorted(org for org in p.origins if target is None or target.includes_origin(org)),
         "endpoints": [
-            dict(r, path=shown(paths, r["origin"], r["canonical"])) for r in data
+            dict(r, path=shown(paths, r["origin"], r["canonical"])) for r in data[:limit]
         ],
     }
+    if limit is not None:
+        result["more"] = len(data) > limit
+    return result
 
 
 def route(db, eid):

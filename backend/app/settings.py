@@ -37,6 +37,7 @@ class Project:
     correlation_offset_ms: int = 0
     unmasked_paths: frozenset[str] = frozenset()
     show_raw_paths: bool = True
+    gori_executable: str = "gori"
 
     def path(self, path, secret):
         if path in self.unmasked_paths:

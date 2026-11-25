@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -13,12 +13,13 @@ from .browser import router as browser_router
 from .correlation import router as correlation_router
 from .discovery import Discovery
 from .javascript import router as javascript_router
+from .launcher_config import instance_key, options, update_options
 from .maintenance import maintenance_tick
 from .map_inventory import endpoint_detail
 from .path_display import PathDisplay, search_aliases, shown
-from .settings import browser_token, load, server_settings
+from .settings import browser_token, config_location, load, server_settings
 from .store import connect
-from .sync import Sync, route_observation
+from .sync import Sync, digest, route_observation
 from .system_map import router as system_map_router
 from .url_filter import bind_target, parse_target
 
@@ -26,15 +27,28 @@ from .url_filter import bind_target, parse_target
 class ProjectScope(BaseModel):
     origins: list[str] = Field(default_factory=list, max_length=256)
 
+class LauncherOptions(BaseModel):
+    port: int = Field(ge=1, le=65535)
+    interval: int | None = Field(default=None, ge=1, le=86400)
+    gori_executable: str = Field(default="", max_length=1024)
+    browser_token: str = Field(default="", max_length=1024)
+
 
 def create_app(config=None, *, automatic=True):
     config = config or os.environ["WEBMAP_CONFIG"]
+    selection = os.environ.get("WEBMAP_SELECT_SCOPE") == "1"
+    _, default_port = config_location()
+    launch_options = options(config, default_port) if selection else {}
     token = os.environ.get("WEBMAP_BROWSER_TOKEN")
     if token is None:
-        token = browser_token(config)
-    discover = os.environ.get("WEBMAP_DISCOVER_GORI") == "1" or server_settings(config).get("discover_gori") is True
-    projects = load(config, allow_empty=discover)
-    discovery = Discovery(Path(config).resolve().parent, projects.copy())
+        token = launch_options["browser_token"] if selection else browser_token(config)
+    discover = selection or os.environ.get("WEBMAP_DISCOVER_GORI") == "1" or server_settings(config).get("discover_gori") is True
+    configured = load(config, allow_empty=discover)
+    projects = {} if selection else configured.copy()
+    discovery = Discovery(
+        Path(config).resolve().parent, configured,
+        launch_options.get("gori_executable") or "gori", launch_options.get("interval"),
+    )
     engines = {key: Sync(p) for key, p in projects.items()}
     displays = {
         key: PathDisplay(engine.p, engine.gori) for key, engine in engines.items()
@@ -61,6 +75,12 @@ def create_app(config=None, *, automatic=True):
     def retire(pid):
         if stop := jobs.pop(pid, None):
             stop.set()
+
+    def deactivate(pid):
+        retire(pid)
+        projects.pop(pid, None)
+        engines.pop(pid, None)
+        displays.pop(pid, None)
 
     def schedule(engine):
         if automatic:
@@ -113,6 +133,8 @@ def create_app(config=None, *, automatic=True):
 
     @app.middleware("http")
     async def local_api_cache(request, call_next):
+        if selection and not projects and request.url.path == "/map":
+            return RedirectResponse("/start")
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -141,6 +163,8 @@ def create_app(config=None, *, automatic=True):
 
     @app.get("/")
     def home():
+        if selection and not projects:
+            return RedirectResponse("/start")
         return HTMLResponse(
             Path(__file__).with_name("index.html").read_text(encoding="utf-8")
         )
@@ -155,6 +179,50 @@ def create_app(config=None, *, automatic=True):
     def listing():
         return list(projects)
 
+    @app.get("/start")
+    def start_page():
+        if not selection:
+            return RedirectResponse("/map")
+        return FileResponse(Path(__file__).with_name("start.html"), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/launcher/settings")
+    def launcher_settings():
+        if not selection:
+            raise HTTPException(404)
+        pending = options(config, default_port)
+        return {
+            "port": pending["port"], "interval": pending["interval"],
+            "gori_executable": pending["gori_executable"],
+            "browser_key_set": bool(pending["browser_token"]),
+        }
+
+    @app.get("/api/v1/launcher/status")
+    def launcher_status():
+        if not selection:
+            raise HTTPException(404)
+        return {"instance": instance_key(config)}
+
+    @app.post("/api/v1/launcher/settings")
+    async def save_launcher_settings(body: LauncherOptions):
+        if not selection:
+            raise HTTPException(404)
+        values = body.model_dump()
+        exe = Path(body.gori_executable) if body.gori_executable else None
+        if exe and (not exe.is_absolute() or not exe.is_file()):
+            raise HTTPException(422, "Gori 실행 파일의 절대 경로를 입력하세요.")
+        if body.browser_token and (
+            len(body.browser_token) < 32 or body.browser_token != body.browser_token.strip()
+        ):
+            raise HTTPException(422, "확장 등록 키는 앞뒤 공백 없이 32자 이상이어야 합니다.")
+        if not body.browser_token:
+            values.pop("browser_token")
+        async with discovery_lock:
+            try:
+                await asyncio.to_thread(update_options, config, values)
+            except OSError:
+                raise HTTPException(503, "로컬 실행 설정을 저장할 수 없습니다.") from None
+        return {"saved": True}
+
     @app.get("/api/v1/gori/projects")
     async def gori_projects(refresh: bool = False):
         nonlocal discovered
@@ -168,34 +236,69 @@ def create_app(config=None, *, automatic=True):
                 else:
                     discovered = True
                     discovery.sources = sources
+                    discovery.site_lists.clear()
                     for pid in projects.keys() - discovery.configured.keys():
                         if pid not in sources or projects[pid].source != sources[pid][0] or not sources[pid][0].is_file():
-                            retire(pid)
-                            projects.pop(pid)
-                            engines.pop(pid)
-                            displays.pop(pid)
-            return {"enabled": discover, "projects": discovery.listing(projects), "error": error}
+                            deactivate(pid)
+            return {
+                "enabled": discover, "selection": selection,
+                "projects": discovery.listing(projects, selection), "error": error,
+            }
+
+    @app.get("/api/v1/gori/projects/{pid}/sites")
+    async def gori_sites(pid: str):
+        async with discovery_lock:
+            if not selection or (pid not in discovery.configured and pid not in discovery.sources):
+                raise HTTPException(404, "Gori 프로젝트 목록을 새로고침하세요.")
+            try:
+                return await asyncio.to_thread(discovery.sites, pid)
+            except (RuntimeError, OSError):
+                raise HTTPException(503, "Gori에서 기록된 사이트를 읽을 수 없습니다.") from None
 
     @app.post("/api/v1/gori/projects/{pid}/open")
     async def open_gori_project(pid: str, body: ProjectScope):
         async with discovery_lock:
-            if not discover or pid in discovery.configured or pid not in discovery.sources:
+            available = pid in discovery.sources or (selection and pid in discovery.configured)
+            if not discover or not available or (not selection and pid in discovery.configured):
                 raise HTTPException(404, "Gori 프로젝트 목록을 새로고침하세요.")
             try:
-                item, scopes = await asyncio.to_thread(discovery.prepare, pid, body.origins)
+                item, scopes = await asyncio.to_thread(discovery.prepare, pid, body.origins, selection)
                 if projects.get(pid) != item:
                     engine = await asyncio.to_thread(Sync, item)
-                    await asyncio.to_thread(discovery.save, scopes)
-                    retire(pid)
+                    if selection:
+                        for current in tuple(projects):
+                            deactivate(current)
+                    else:
+                        await asyncio.to_thread(discovery.save, scopes)
+                        retire(pid)
                     engines[pid] = engine
                     displays[pid] = PathDisplay(item, engine.gori)
                     projects[pid] = item
                     schedule(engine)
             except ValueError as error:
                 raise HTTPException(422, str(error)) from None
-            except OSError:
-                raise HTTPException(503, "로컬 프로젝트 설정을 저장할 수 없습니다.") from None
+            except (RuntimeError, OSError):
+                raise HTTPException(503, "Gori와 로컬 지도 DB를 연결할 수 없습니다.") from None
         return {"id": pid}
+
+    @app.get(prefix + "/map/sites")
+    def site_summary(pid: str):
+        p = project(pid)
+        counts = {
+            row["origin"]: row["endpoints"]
+            for row in rows(
+                pid,
+                """SELECT origin,count(*) AS endpoints FROM (
+                    SELECT e.origin,e.method,e.canonical FROM current_routes e
+                    JOIN flows f ON f.ep=e.id
+                    WHERE f.gen=? AND f.missing=0 AND f.media NOT IN
+                      ('application/javascript','text/javascript','application/ecmascript','text/ecmascript')
+                    GROUP BY e.origin,e.method,e.canonical)
+                    GROUP BY origin""",
+                (p.generation,),
+            )
+        }
+        return [{"origin": org, "endpoints": counts.get(org, 0)} for org in sorted(p.origins)]
 
     @app.get(prefix + "/summary")
     def summary(pid: str):
@@ -264,6 +367,7 @@ def create_app(config=None, *, automatic=True):
             ).fetchone()[0]
         return result | {
             "show_raw_paths": p.show_raw_paths,
+            "scope_version": digest(sorted(p.origins))[:16],
             "browser_revision": browser_revision,
             "capture_revision": int(result.get("capture_revision", 0)),
             "map_revision": int(result.get("map_revision", 0)),

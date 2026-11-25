@@ -10,11 +10,11 @@ pause
 exit /b 1
 
 :use_py
-py -3 -B -m backend.app.windows_launcher %*
+py -3 -B start.py %*
 goto done
 
 :use_python
-python -B -m backend.app.windows_launcher %*
+python -B start.py %*
 
 :done
 set "result=%errorlevel%"

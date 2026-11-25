@@ -1,5 +1,8 @@
+import os
+
 import uvicorn
 
+from .launcher_config import options
 from .main import create_app
 from .settings import config_location, server_port
 
@@ -7,7 +10,10 @@ from .settings import config_location, server_port
 def main():
     config, default_port = config_location()
     try:
-        port = server_port(config, default_port)
+        if os.environ.get("WEBMAP_SELECT_SCOPE") == "1":
+            port = options(config, default_port)["port"]
+        else:
+            port = server_port(config, default_port)
         app = create_app(config)
     except FileNotFoundError as error:
         if error.filename != str(config):
