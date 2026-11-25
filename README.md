@@ -24,11 +24,10 @@ export WEBMAP_CONFIG=~/.local/share/webmap/config.toml
 
 ## Windows PowerShell에서 실행
 
-Windows용 Python 3.12 이상과 `gori.exe`가 필요하다. 같은 PowerShell에서 `py -3 --version`과 `Get-Command gori`로 확인한다. 저장소 루트에서 Windows용 가상 환경과 로컬 설정을 만든다. WSL과 Windows를 같은 체크아웃에서 번갈아 사용할 경우 각 운영체제용 가상 환경 경로를 사용한다.
+Windows용 Python 3.12 이상과 `gori.exe`가 필요하다. 같은 PowerShell에서 `py -3 --version`과 `Get-Command gori`로 확인한다. 저장소 루트에서 `requirements.txt`의 실행 패키지를 설치하고, 로컬 설정을 처음 한 번 만든다.
 
 ```powershell
-py -3 -m venv .venv-win
-.\.venv-win\Scripts\python.exe -m pip install -e .\backend
+py -3 -m pip install -r .\requirements.txt
 
 $configDir = Join-Path $env:LOCALAPPDATA 'PentestMap'
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
@@ -42,7 +41,7 @@ notepad.exe $configFile
 `gori_db`에 Windows Gori가 실제로 사용하는 프로젝트 DB의 전체 경로를, `origins`에 탐색할 사이트의 Origin을 적고 저장한다. 대시보드 포트를 바꾸려면 같은 파일 맨 위의 `[server]`에서 `port = 8877`을 수정한다. 기존 설정 파일에 `[server]`가 없으면 맨 위에 추가할 수 있다. 앱 DB는 `%LOCALAPPDATA%\PentestMap\projects` 아래에 생긴다. 설정 파일은 UTF-8로 저장한다.
 
 ```powershell
-.\.venv-win\Scripts\python.exe -m app
+py -3 -m backend.app
 ```
 
 같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 서버 실행 전 `$env:WEBMAP_BROWSER_TOKEN`에 32자 이상의 키를 지정하고 확장에 같은 키와 대시보드 주소를 입력한다.
