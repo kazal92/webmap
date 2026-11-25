@@ -14,14 +14,18 @@ from .javascript import router as javascript_router
 from .maintenance import maintenance_tick
 from .observed_schema import api_sample
 from .path_display import PathDisplay, search_aliases, shown
-from .settings import load
+from .settings import browser_token, load
 from .store import connect
 from .sync import Sync
 from .system_map import router as system_map_router
 
 
 def create_app(config=None, *, automatic=True):
-    projects = load(config or os.environ["WEBMAP_CONFIG"])
+    config = config or os.environ["WEBMAP_CONFIG"]
+    token = os.environ.get("WEBMAP_BROWSER_TOKEN")
+    if token is None:
+        token = browser_token(config)
+    projects = load(config)
     engines = {key: Sync(p) for key, p in projects.items()}
     displays = {
         key: PathDisplay(engine.p, engine.gori) for key, engine in engines.items()
@@ -304,7 +308,7 @@ def create_app(config=None, *, automatic=True):
         )
         return {"matches": matches[:10], "more": len(matches) > 10}
 
-    app.include_router(browser_router(project, projects, display))
+    app.include_router(browser_router(project, projects, display, token))
     app.include_router(correlation_router(project, display))
     app.include_router(javascript_router(project, display))
     app.include_router(system_map_router(project, display))

@@ -2,7 +2,6 @@
 
 import hmac
 import json
-import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -102,11 +101,10 @@ class Batch(BaseModel):
     events: list[Event] = Field(min_length=1, max_length=50)
 
 
-def router(project, projects, display):
+def router(project, projects, display, token):
     api = APIRouter()
 
     def extension(request: Request):
-        token = os.environ.get("WEBMAP_BROWSER_TOKEN", "")
         supplied = request.headers.get("x-webmap-browser-key", "")
         sender = request.headers.get("origin")
         if (

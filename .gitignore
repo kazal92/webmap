@@ -1,5 +1,7 @@
 .venv/
 .venv-win/
+/config.toml
+/config.windows.toml
 __pycache__/
 .pytest_cache/
 *.egg-info/

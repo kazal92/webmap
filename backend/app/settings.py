@@ -87,14 +87,29 @@ def read_config(path):
     return tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def server_port(path, default=8765):
+def server_settings(path):
     server = read_config(path).get("server", {})
     if not isinstance(server, dict):
         raise TypeError("설정의 [server]는 TOML 테이블이어야 합니다.")
-    port = server.get("port", default)
+    return server
+
+
+def server_port(path, default=8765):
+    port = server_settings(path).get("port", default)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("설정의 [server] port는 1~65535 사이의 정수여야 합니다.")
     return port
+
+
+def browser_token(path):
+    token = server_settings(path).get("browser_token")
+    if token is None:
+        return ""
+    if not isinstance(token, str) or len(token) < 32 or token != token.strip():
+        raise ValueError(
+            "설정의 [server] browser_token은 앞뒤 공백 없는 32자 이상의 문자열이어야 합니다."
+        )
+    return token
 
 
 def load(path):

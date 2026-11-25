@@ -107,3 +107,33 @@ def test_p2_batch_idempotency_and_scope(tmp_path, monkeypatch):
         assert [row["kind"] for row in events if row["response_missing"]] == [
             "NETWORK_REQUEST"
         ]
+
+
+def test_server_config_browser_token_and_environment_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[server]\nbrowser_token = "{KEY}"\n'
+        '[[projects]]\nid="demo"\ngori_db="unused.db"\n'
+        'origins=["https://p0.invalid"]\nsafe_names=["api"]\n'
+    )
+    options = {"base_url": "http://127.0.0.1", "client": ("127.0.0.1", 50000)}
+    url = "/api/v1/browser/config"
+    origin = "chrome-extension://" + "a" * 32
+    headers = {"X-Webmap-Browser-Key": KEY, "Origin": origin}
+    with TestClient(create_app(config, automatic=False), **options) as client:
+        assert client.get(url).status_code == 403
+        assert client.get(url, headers=headers).status_code == 200
+        assert KEY not in client.get(url, headers=headers).text
+        assert KEY not in client.get("/api/v1/projects/demo/map/settings").text
+
+    override = KEY + "-override"
+    monkeypatch.setenv("WEBMAP_BROWSER_TOKEN", override)
+    with TestClient(create_app(config, automatic=False), **options) as client:
+        assert client.get(url, headers=headers).status_code == 403
+        assert (
+            client.get(
+                url, headers=headers | {"X-Webmap-Browser-Key": override}
+            ).status_code
+            == 200
+        )

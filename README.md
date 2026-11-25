@@ -44,7 +44,7 @@ notepad.exe $configFile
 py -3 -m backend.app
 ```
 
-같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 서버 실행 전 `$env:WEBMAP_BROWSER_TOKEN`에 32자 이상의 키를 지정하고 확장에 같은 키와 대시보드 주소를 입력한다.
+같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 아래 P2 안내에 따라 로컬 설정에 등록 키를 넣는다.
 
 ## 동기화와 복구
 
@@ -83,7 +83,7 @@ P1 수집기는 URL 경로의 마지막 확장자를 확인해 CSS, 이미지, �
 browser_labels = ["상품 조회", "목록 열기", "상세 보기", "상품 상세"]
 ```
 
-서버를 시작할 때 `WEBMAP_BROWSER_TOKEN`에 32자 이상의 로컬 등록 키를 넣는다. Chrome의 확장 관리 화면에서 개발자 모드를 켜고 `browser-extension/` 디렉터리를 압축 해제된 확장으로 로드한다. 대상 탭을 열고 확장에서 등록 키와 루프백 서버 주소를 입력해 연결한 뒤 프로젝트·Origin을 선택하고 **탐색 시작**을 누른다. 탐색은 선택한 한 탭과 허용 Origin을 대상으로 한다. 전송 실패 시 대기열을 보존하고 재시도하며, 대기열이 가득 차면 탐색을 일시정지한다.
+로컬 `config.toml`의 기존 `[server]`에 `browser_token = "생성한 등록 키"`를 넣고 서버를 재시작한다. 등록 키는 `python -c "import secrets; print(secrets.token_urlsafe(32))"`로 한 번 생성한다. `WEBMAP_BROWSER_TOKEN` 환경변수를 이미 지정했다면 그 값이 우선한다. Chrome의 확장 관리 화면에서 개발자 모드를 켜고 `browser-extension/` 디렉터리를 압축 해제된 확장으로 로드한다. 대상 탭을 열고 확장에서 등록 키와 루프백 서버 주소를 입력해 연결한 뒤 프로젝트·Origin을 선택하고 **탐색 시작**을 누른다. 탐색은 선택한 한 탭과 허용 Origin을 대상으로 한다. 전송 실패 시 대기열을 보존하고 재시도하며, 대기열이 가득 차면 탐색을 일시정지한다.
 
 기존 Gori 프로젝트와 분리된 상품 시험 서버는 아래 명령으로 실행한다. 기본 주소는 [상품 사이트](http://127.0.0.1:8766/shop), [타임라인](http://127.0.0.1:8766/browser), [테스트 결과](http://127.0.0.1:8766/test-results)다. 시험 전용 등록 키는 `.p2-local/pairing-key`에서 확인해 주소를 `http://127.0.0.1:8766`으로 등록한다.
 
