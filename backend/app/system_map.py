@@ -19,6 +19,8 @@ from .url_filter import bind_target, parse_target
 from .map_inventory import endpoint_callers, sitemap_index
 from .map_references import catalog, reference_key
 from .path_display import (
+    UNKNOWN_PATH,
+    path_label,
     search_aliases,
     show_asset_path,
     show_reference_paths,
@@ -681,24 +683,27 @@ def graph_data(
             else:
                 more = inventory_graph(db, p, g, root, category, query, offset, paths, target=target)
             js_more = attach_javascript(db, p, g, root)
-        if paths:
-            restored = set()
-            for node in g.nodes.values():
-                org = node["facts"].get("origin")
-                if node["kind"] in {"ENDPOINT", "PATH_CANDIDATE"}:
-                    label = shown_label(paths, org, node["label"])
-                    if label != node["label"]:
-                        restored.add(node["id"])
-                        node["label"] = label
-                if node["kind"] == "JS_ASSET":
-                    node["label"] = shown(paths, org, node["label"])
-            for row in tree:
-                if row["endpoint_node"] in restored:
-                    ep = g.nodes[row["endpoint_node"]]
-                    row["request"] = ep["label"]
-                    g.nodes[row["request_node"]]["label"] = ep["label"]
-            for edge in g.edges.values():
-                show_asset_path(paths, edge["evidence_ref"])
+        restored = set()
+        for node in g.nodes.values():
+            org = node["facts"].get("origin")
+            if node["kind"] in {"ENDPOINT", "PATH_CANDIDATE"}:
+                label = shown_label(paths, org, node["label"])
+                if label != node["label"]:
+                    restored.add(node["id"])
+                    node["label"] = label
+            elif node["kind"] == "JS_ASSET":
+                node["label"] = shown(paths, org, node["label"])
+            else:
+                node["label"] = path_label(node["label"])
+        for row in tree:
+            if row["endpoint_node"] in restored:
+                ep = g.nodes[row["endpoint_node"]]
+                row["request"] = ep["label"]
+                g.nodes[row["request_node"]]["label"] = ep["label"]
+            row["request"] = path_label(row["request"])
+            row["page"] = path_label(row["page"])
+        for edge in g.edges.values():
+            show_asset_path(paths, edge["evidence_ref"])
         return g.result(
             more,
             js_more=js_more,
@@ -726,7 +731,7 @@ def overview(p, query="", session=None, paths=None, target=None):
         scope["gaps"] = scope["gaps"][:50]
         for gap in scope["gaps"]:
             show_asset_path(paths, gap)
-            if p.show_raw_paths and "{masked-" in gap["file"]:
+            if gap["file"] == UNKNOWN_PATH:
                 gap["raw_file_unavailable"] = True
         return {
             "http_endpoints": total,
@@ -792,13 +797,11 @@ def action_detail(db, p, sid, event_id, paths):
             {
                 "id": request["event_id"],
                 "method": request["method"],
-                "path": shown(paths, request["origin"], path)
-                if paths
-                else request["path"],
+                "path": shown(paths, request["origin"], path if paths else request["path"]),
                 "at": request["at"],
                 "flow": capture,
                 "state": match["state"],
-                "ref": show_reference_paths(paths, ref) if paths and ref else ref,
+                "ref": show_reference_paths(paths, ref) if ref else None,
             }
         )
     return {"action": json.loads(action["payload"]).get("label"), "requests": items}

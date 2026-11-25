@@ -19,7 +19,6 @@ def measure(directory):
         .read_text()
         .replace("/absolute/path/to/gori-project.sqlite", str(db))
         .replace('["proxy"]', '["import"]')
-        .replace('"category"', '"category","first","second","initial"')
     )
 
     def add(path):

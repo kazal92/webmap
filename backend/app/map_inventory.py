@@ -4,7 +4,7 @@ from fastapi import HTTPException
 
 from .map_references import catalog, reference_key
 from .observed_schema import api_sample
-from .path_display import show_asset_path, shown
+from .path_display import UNKNOWN_PATH, path_label, show_asset_path, shown
 from .store import connect
 from .sync import PARAMETER_LOCATIONS
 from .url_filter import bind_target
@@ -76,7 +76,7 @@ def all_rows(db, sql, values):
     return [dict(r) for r in db.execute(sql, values)]
 
 
-def parameter_details(db, key, schema):
+def parameter_details(db, key, schema, observed):
     merged = {}
     for r in db.execute(
         f"""SELECT DISTINCT p.location,p.name,s.source FROM parameters p
@@ -86,6 +86,11 @@ def parameter_details(db, key, schema):
     ):
         sources = merged.setdefault((r["location"], r["name"]), set())
         sources.add(r["source"] or "LEGACY")
+
+    if observed:
+        for (eid,) in db.execute(MEMBER_IDS, key):
+            for loc, name in observed.get(eid, ()):
+                merged.setdefault((loc, name), set()).add("GORI_PARAMS")
 
     if schema:
         sample = schema["payload"]
@@ -121,7 +126,7 @@ def parameter_details(db, key, schema):
     return parameters, filtered
 
 
-def endpoint_detail(p, eid, paths, target=None):
+def endpoint_detail(p, eid, paths, target=None, observed=None):
     with connect(p) as db:
         db.execute("BEGIN")
         matches = bind_target(db, p, paths, target)
@@ -141,7 +146,7 @@ def endpoint_detail(p, eid, paths, target=None):
                 sample = api_sample(db, p, key[0], member["path"], key[1])
                 if sample is not None:
                     break
-        parameters, filtered = parameter_details(db, key, sample)
+        parameters, filtered = parameter_details(db, key, sample, observed)
         observations = db.execute(
             f"SELECT count(*) FROM flows WHERE ep IN ({MEMBER_IDS}) AND gen=? AND missing=0",
             (*key, p.generation),
@@ -166,12 +171,14 @@ def endpoint_detail(p, eid, paths, target=None):
 
     for item in [*members, *recent]:
         item["path"] = shown(paths, key[0], item["path"])
-        item["raw_path_missing"] = p.show_raw_paths and "{masked-" in item["path"]
+        item["raw_path_missing"] = item["path"] == UNKNOWN_PATH
+        if "candidate" in item:
+            item["candidate"] = path_label(item["candidate"])
     canonical = shown(paths, key[0], key[2])
     return dict(ep) | {
         "path": shown(paths, key[0], ep["path"]),
         "canonical": canonical,
-        "raw_path_missing": p.show_raw_paths and "{masked-" in canonical,
+        "raw_path_missing": canonical == UNKNOWN_PATH,
         "generation": p.generation,
         "members": members,
         "parameters": parameters,

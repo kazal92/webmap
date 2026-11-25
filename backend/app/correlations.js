@@ -48,7 +48,8 @@ async function results() {
   for (const row of rows) {
     const section = append(el("results"),"section","");
     section.dataset.state = row.state;
-    append(section,"h2",stateLabels[row.state]+" · "+row.method+" "+row.path);
+    const path=row.path.includes("{masked}") ? "경로 미확인" : row.path;
+    append(section,"h2",stateLabels[row.state]+" · "+row.method+" "+path);
     append(section,"p",new Date(row.at).toLocaleTimeString()+" · "+row.origin+" · 요청 이벤트 "+row.request);
     append(section,"p","기능 "+row.group.label+(row.group.provenance==="MANUAL"?" · 지정됨":" · 제안"));
     if (row.temporal) append(section,"p","시간상 연관 · "+(row.temporal.label || row.temporal.kind)+" · "+row.temporal.event_id);

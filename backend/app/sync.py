@@ -73,6 +73,27 @@ def parameter(db, ep, location, name, source):
         bump(db, "map_revision")
 
 
+def parameter_endpoint(db, p, secret, row):
+    if is_static_path(urlsplit(row["path"]).path):
+        return None
+    host = row["host"]
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    org = origin(f"{row['scheme']}://{host}:{int(row['port'])}")
+    if org not in p.origins:
+        return None
+    endpoint = db.execute(
+        """SELECT e.id FROM endpoints e JOIN flows f ON f.ep=e.id
+        WHERE e.origin=? AND e.method=? AND e.path=? AND f.gen=? AND f.missing=0
+        AND f.fid IN (?,?) LIMIT 1""",
+        (
+            org, row["method"], p.path(row["path"], secret), p.generation,
+            row["first_flow_id"], row.get("last_flow_id", row["first_flow_id"]),
+        ),
+    ).fetchone()
+    return endpoint[0] if endpoint else None
+
+
 def route_observation(p, r):
     try:
         u = urlsplit(r["url"])
@@ -425,29 +446,8 @@ class Sync:
         p = self.p
         params, refs, sitemap, export = self.gori.supplements()
         for r in params:
-            if is_static_path(urlsplit(r["path"]).path):
-                continue
-            host = r["host"]
-            if ":" in host and not host.startswith("["):
-                host = "[" + host + "]"
-            org = origin(f"{r['scheme']}://{host}:{int(r['port'])}")
-            if org not in p.origins:
-                continue
-            ep = db.execute(
-                """SELECT e.id FROM endpoints e JOIN flows f ON f.ep=e.id
-                WHERE e.origin=? AND e.method=? AND e.path=? AND f.gen=? AND f.missing=0
-                AND f.fid IN (?,?) LIMIT 1""",
-                (
-                    org,
-                    r["method"],
-                    p.path(r["path"], secret),
-                    p.generation,
-                    r["first_flow_id"],
-                    r.get("last_flow_id", r["first_flow_id"]),
-                ),
-            ).fetchone()
-            if ep:
-                parameter(db, ep[0], r["location"], p.key(r["name"]), "GORI_PARAMS")
+            if ep := parameter_endpoint(db, p, secret, r):
+                parameter(db, ep, r["location"], p.key(r["name"]), "GORI_PARAMS")
         for row in db.execute(
             """SELECT f.fid,e.origin,e.path FROM flows f JOIN endpoints e ON e.id=f.ep
             WHERE f.gen=? AND f.pending=0 AND f.missing=0 AND f.media IN ('application/javascript','text/javascript')

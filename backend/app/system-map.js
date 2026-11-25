@@ -243,7 +243,7 @@ function drawHttp(panel, data){
     return;
   }
   table(panel,["Flow","실제 요청 경로","응답","시각"],data.recent_evidence.map(flow=>[
-    "#"+flow.fid,flow.path+(flow.raw_path_missing?" · 원본 경로 미확보":""),(flow.pending?"대기":flow.status??"미확인")+
+    "#"+flow.fid,flow.path,(flow.pending?"대기":flow.status??"미확인")+
       (flow.missing||flow.gen!==data.generation?" · 원본 과거·부재":""),
     new Date(flow.stamp).toLocaleTimeString(),
   ]));
@@ -257,12 +257,8 @@ function drawParameters(panel, data){
       parameterLocations[item.location]||item.location,item.name,
       item.sources.map(source=>parameterSources[source]||source).join(" · "),
     ]));
-  }else if(!data.parameter_filters.length){
+  }else{
     add(panel,"p","수집된 파라미터 이름이 없습니다.").className="muted";
-  }
-  if(data.parameter_filters.length){
-    const locations=[...new Set(data.parameter_filters.map(item=>parameterLocations[item.location]||item.location))];
-    add(panel,"p",locations.join(", ")+"에 safe_names에서 제외된 이름이 있습니다.").className="muted";
   }
   if(data.openapi_sample){
     const schema=section(panel,"schema","OpenAPI 관찰 기반 스키마",schemaOpen);
@@ -302,8 +298,8 @@ function inspectEndpoint(node, side, links){
     if(root!==base()||!heading.isConnected) return;
     if(sitemap.endpoints.get(id)?.label) heading.textContent="API · "+sitemap.endpoints.get(id).label;
     identity.replaceChildren();
-    add(identity,"code",data.method+" "+data.origin+data.canonical);
-    if(data.raw_path_missing) add(identity,"small"," · Gori 원본 경로 미확보").className="muted";
+    const path=data.canonical.startsWith("/") ? data.origin+data.canonical : data.canonical;
+    add(identity,"code",data.method+" "+path);
     summary.replaceChildren();
     facts(summary,{observations:data.observations,responses:data.statuses.map(item=>(item.status??"미확인")+" × "+item.observations)});
     const nextHttp=JSON.stringify(data.recent_evidence);

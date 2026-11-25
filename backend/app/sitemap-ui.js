@@ -58,7 +58,10 @@ class SitemapView {
       parents.forEach((_, index) => {
         const prefix = "/" + parents.slice(0, index + 1).join("/");
         if (prefix !== "/") {
-          directory = ensureGroup(endpoint.origin, prefix, "/" + visible.slice(0, index + 1).join("/"), directory);
+          const label = endpoint.path.startsWith("/")
+            ? "/" + visible.slice(0, index + 1).join("/")
+            : endpoint.path;
+          directory = ensureGroup(endpoint.origin, prefix, label, directory);
         }
       });
       this.endpoints.set(endpoint.id, {...endpoint, parent: directory, exactKey: groupKey(endpoint.origin, endpoint.canonical)});

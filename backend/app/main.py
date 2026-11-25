@@ -16,7 +16,7 @@ from .javascript import router as javascript_router
 from .launcher_config import instance_key, options, update_options
 from .maintenance import maintenance_tick
 from .map_inventory import endpoint_detail
-from .path_display import PathDisplay, search_aliases, shown
+from .path_display import PathDisplay, search_aliases, shown, shown_location
 from .settings import browser_token, config_location, load, server_settings
 from .store import connect
 from .sync import Sync, digest, route_observation
@@ -343,13 +343,23 @@ def create_app(config=None, *, automatic=True):
 
     @app.get(prefix + "/endpoints/{eid}")
     def detail(pid: str, eid: int, target=Depends(parse_target)):
-        return endpoint_detail(project(pid), eid, display(pid), target)
+        p = project(pid)
+        reader = displays.get(pid)
+        if reader is None:
+            raise HTTPException(404)
+        return endpoint_detail(p, eid, reader.read(), target, reader.read_parameters())
 
     @app.get(prefix + "/changes")
     def changes(pid: str, offset: int = Query(0, ge=0)):
-        return rows(
+        changes = rows(
             pid, "SELECT * FROM changes ORDER BY id DESC LIMIT 100 OFFSET ?", (offset,)
         )
+        if changes:
+            paths = display(pid)
+            for item in changes:
+                for field in ("subject", "detail"):
+                    item[field] = shown_location(paths, item[field])
+        return changes
 
     @app.get(prefix + "/sync/status")
     def status(pid: str):

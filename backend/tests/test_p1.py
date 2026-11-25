@@ -41,7 +41,7 @@ def config(tmp_path):
     file.write_text(
         example.replace("/absolute/path/to/gori-project.sqlite", "source.sqlite")
         .replace('["proxy"]', '["import"]')
-        .replace('"preview"', '"preview","old","v1","2026"')
+        + '\nsafe_names = ["api","items","page","category","app.js","preview","old","v1","2026"]'
         + "\nunmasked_paths = []\nshow_raw_paths = false\n"
     )
     (tmp_path / "source.sqlite").touch()
@@ -577,6 +577,60 @@ def test_project_raw_path_display_switch_keeps_masked_storage(config, monkeypatc
     with connect(p) as db:
         dump = "\n".join(db.iterdump())
         assert path not in dump and "SECRET_VALUE" not in dump
+
+
+def test_default_display_uses_gori_paths_and_parameter_names(config, monkeypatch):
+    config.write_text("\n".join(
+        line for line in config.read_text().splitlines()
+        if not line.startswith(("safe_names", "show_raw_paths", "unmasked_paths"))
+    ))
+    p = load(config)["demo"]
+    fixture = Fixture()
+    sample = fixture.rows[-1]
+    origin = "https://p0.invalid"
+    path = "/api/items/42"
+    asset = "/detail-chunk.js"
+    fixture.rows = [
+        dict(sample, id=3, url=origin + "/older.js", content_type="application/javascript"),
+        dict(sample, id=2, url=origin + asset, content_type="application/javascript"),
+        dict(sample, id=1, url=origin + path + "?page=PRIVATE_QUERY_VALUE"),
+    ]
+    fixture.supplements = lambda: ([], [], [], None)
+    common = dict(
+        scheme="https", host="p0.invalid", port=443, path=path, method=sample["method"],
+        location="query", first_flow_id=1, last_flow_id=1, samples=["PRIVATE_SAMPLE_VALUE"],
+    )
+    fixture.parameter_metadata = lambda: [
+        dict(common, name="page"),
+        dict(common, location="headers", name="Content-Type"),
+        dict(common, location="cookies", name="session_id"),
+        dict(common, name="outside", host="outside.invalid"),
+        dict(common, name="unobserved", first_flow_id=999, last_flow_id=999),
+    ]
+    monkeypatch.setattr("app.sync.Gori", lambda _: fixture)
+    Sync(p, fixture).run()
+    fixture.rows.pop(0)  # 옛 JS 관찰은 지도에 남아 있지만 Gori 원문은 없다.
+    root = "/api/v1/projects/demo"
+    with TestClient(
+        create_app(config, automatic=False), base_url="http://localhost", client=("127.0.0.1", 50000)
+    ) as client:
+        row, = client.get(root + "/endpoints", params={"q": path}).raise_for_status().json()
+        detail = client.get(root + "/endpoints/" + str(row["id"])).raise_for_status()
+        assert detail.json()["path"] == path
+        assert {(r["location"], r["name"]) for r in detail.json()["parameters"]} == {
+            ("query", "page"), ("headers", "Content-Type"), ("cookies", "session_id")
+        }
+        assert "PRIVATE_" not in detail.text and "{masked" not in detail.text
+        changes = client.get(root + "/changes").raise_for_status()
+        subjects = {r["subject"] for r in changes.json() if r["kind"] == "JS_ASSET_NEW_VERSION"}
+        assert subjects == {"https://p0.invalid:443" + asset, "경로 미확인"}
+        assert "{masked" not in changes.text
+
+    with connect(p) as db:
+        dump = "\n".join(db.iterdump())
+        assert "PRIVATE_" not in dump
+        assert "Content-Type" not in dump and "session_id" not in dump and path not in dump
+        assert "{masked-" in dump
 
 
 def test_recent_requests_and_sync_exclusion_counts(config, monkeypatch):

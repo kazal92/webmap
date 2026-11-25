@@ -7,7 +7,9 @@ function inventoryCardGroups(endpoints, observedOnly) {
   for (const endpoint of endpoints.values()) {
     if (observedOnly && !endpoint.observations) continue;
     const canonical = endpoint.canonical.split("/").slice(1, 3).join("/");
-    const path = "/" + endpoint.path.split("/").slice(1, 3).join("/");
+    const path = endpoint.path.startsWith("/")
+      ? "/" + endpoint.path.split("/").slice(1, 3).join("/")
+      : endpoint.path;
     const id = JSON.stringify([endpoint.origin, canonical]);
     if (!groups.has(id)) groups.set(id, {
       id, label:path, path:null, origin:endpoint.origin,

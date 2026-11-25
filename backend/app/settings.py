@@ -163,7 +163,7 @@ def load(path, *, allow_empty=False):
             source,
             dest,
             frozenset(map(origin, p["origins"])),
-            frozenset(p["safe_names"]),
+            frozenset(p.get("safe_names", [])),
             frozenset(p.get("sources", ["proxy"])),
             int(p.get("interval", 60)),
             int(p.get("reconcile", 300)),

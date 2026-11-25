@@ -12,9 +12,9 @@ const base=()=>'/api/v1/projects/'+encodeURIComponent(el('project').value);
 async function refresh(){const token=++revision, b=base();const [rows,status,changes]=await Promise.all([
 get(b+'/endpoints?offset='+offset+'&q='+encodeURIComponent(el('search').value)),get(b+'/sync/status'),get(b+'/changes')]);
 if(token!==revision||b!==base())return;
-el('status').textContent=[status.show_raw_paths?'Gori 원본 경로 표시':'',status.error,status.last_success?'최근 성공 '+status.last_success:'수집 대기',status.inventory_note].filter(Boolean).join(' · ');
+el('status').textContent=[status.error,status.last_success?'최근 성공 '+status.last_success:'수집 대기',status.inventory_note].filter(Boolean).join(' · ');
 el('items').replaceChildren();el('changes').replaceChildren();
-for(const r of rows){const tr=el('items').insertRow();for(const v of [r.source,r.method,r.origin+r.path,r.first_seen,r.last_seen])tr.insertCell().textContent=v||'—';
+for(const r of rows){const tr=el('items').insertRow();for(const v of [r.source,r.method,r.origin+(r.path.startsWith('/')?'':' · ')+r.path,r.first_seen,r.last_seen])tr.insertCell().textContent=v||'—';
 if(r.id){tr.dataset.id=r.id;tr.onclick=()=>show(async()=>{selected=r.id;const d=await get(b+'/endpoints/'+r.id);if(b===base()&&selected===r.id)el('detail').textContent=JSON.stringify(d,null,2)})}}
 for(const c of changes){const li=document.createElement('li');li.textContent=[c.at,c.kind,c.subject,c.detail].join(' · ');el('changes').append(li)}
 el('prev').disabled=!offset;el('next').disabled=rows.length<50}

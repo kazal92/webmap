@@ -78,6 +78,11 @@ class Gori:
     def javascript_references(self):
         return self.read("sitemap js", "--in-scope", "--all")
 
+    def parameter_metadata(self):
+        scope = self.read("project scope")
+        scoped = ("--in-scope",) if scope["enabled"] else ()
+        return self.read("sitemap params", *scoped, "--samples=1")
+
     def javascript_capture(self, fid, limit):
         return self.read("show", str(fid), "--response-only", f"--max-body={limit}")
 

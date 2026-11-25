@@ -65,6 +65,7 @@ def observed(folder):
         template.replace(
             "/absolute/path/to/gori-project.sqlite", "source.sqlite"
         ).replace('["proxy"]', '["import"]')
+        + '\nsafe_names = ["api","items","page","category","app.js","preview"]\n'
     )
     (folder / "source.sqlite").touch()
     project = load(cfg)["demo"]

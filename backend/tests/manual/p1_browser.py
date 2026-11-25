@@ -29,7 +29,6 @@ with tempfile.TemporaryDirectory(prefix="webmap-ui-") as tmp, socket.socket() as
         .replace("/absolute/path/to/gori-project.sqlite", str(source))
         .replace('["proxy"]', '["import"]')
         .replace("interval = 60", "interval = 1")
-        .replace('"category"', '"category","first","second"')
     )
     env = dict(
         os.environ,
