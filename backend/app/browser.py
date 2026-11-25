@@ -20,6 +20,7 @@ from pydantic import (
     ValidationError,
 )
 
+from .path_display import shown
 from .store import connect
 
 Origin = Annotated[str, StringConstraints(max_length=300)]
@@ -101,7 +102,7 @@ class Batch(BaseModel):
     events: list[Event] = Field(min_length=1, max_length=50)
 
 
-def router(project, projects):
+def router(project, projects, display):
     api = APIRouter()
 
     def extension(request: Request):
@@ -157,24 +158,38 @@ def router(project, projects):
 
     @api.get("/api/v1/projects/{pid}/browser/sessions/{sid}/events")
     def timeline(pid: str, sid: UUID, offset: int = Query(0, ge=0)):
-        with connect(project(pid)) as db:
+        p = project(pid)
+        paths = display(pid)
+        with connect(p) as db:
             if not db.execute(
                 "SELECT 1 FROM browser_sessions WHERE id=?", (str(sid),)
             ).fetchone():
                 raise HTTPException(404)
-            return [
-                dict(json.loads(r[0]), received=r[1], response_missing=bool(r[2]))
-                for r in db.execute(
-                    """SELECT e.payload,e.received,e.kind='NETWORK_REQUEST' AND NOT EXISTS (
+            events = []
+            for r in db.execute(
+                """SELECT e.payload,e.received,e.kind='NETWORK_REQUEST' AND NOT EXISTS (
                     SELECT 1 FROM browser_events r
                     WHERE r.session=e.session AND r.kind='NETWORK_RESPONSE'
                     AND r.sequence>e.sequence
                     AND json_extract(r.payload,'$.request_id')=json_extract(e.payload,'$.request_id')
                     AND json_extract(r.payload,'$.redirect_step')=json_extract(e.payload,'$.redirect_step')
-                    ) FROM browser_events e WHERE e.session=? ORDER BY e.at,e.sequence LIMIT 200 OFFSET ?""",
-                    (str(sid), offset),
+                    ), ep.path
+                    FROM browser_events e LEFT JOIN correlations c ON c.request=e.id
+                    LEFT JOIN flows f ON f.fid=json_extract(c.payload,'$.selected.fid')
+                      AND f.source=json_extract(c.payload,'$.selected.source')
+                      AND f.gen=json_extract(c.payload,'$.selected.gen') AND f.gen=? AND f.missing=0
+                    LEFT JOIN endpoints ep ON ep.id=f.ep
+                    WHERE e.session=? ORDER BY e.at,e.sequence LIMIT 200 OFFSET ?""",
+                (p.generation, str(sid), offset),
+            ):
+                item = dict(
+                    json.loads(r[0]), received=r[1], response_missing=bool(r[2])
                 )
-            ]
+                alias = shown(paths, item["origin"], r[3]) if r[3] else None
+                if alias and alias != r[3]:
+                    item["path"] = alias
+                events.append(item)
+            return events
 
     @api.get("/browser")
     def browser_page():

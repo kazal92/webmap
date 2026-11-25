@@ -285,7 +285,7 @@ def save_review(p, request_id, review):
     return recompute(p, row["session"])
 
 
-def router(project):
+def router(project, display):
     api = APIRouter()
 
     @api.get("/correlations")
@@ -319,16 +319,27 @@ def router(project):
         | None = None,
         offset: int = Query(0, ge=0),
     ):
-        with connect(project(pid)) as db:
-            return [
-                json.loads(r[0])
-                for r in db.execute(
-                    """SELECT c.payload FROM correlations c
-              JOIN browser_events e ON e.id=c.request WHERE c.session=?
-              AND (? IS NULL OR json_extract(c.payload,'$.state')=?) ORDER BY e.at,e.sequence LIMIT 50 OFFSET ?""",
-                    (str(session), state, state, offset),
-                )
-            ]
+        p = project(pid)
+        paths = display(pid)
+        with connect(p) as db:
+            result = []
+            for row in db.execute(
+                """SELECT c.payload,ep.path FROM correlations c
+                JOIN browser_events e ON e.id=c.request
+                LEFT JOIN flows f ON f.fid=json_extract(c.payload,'$.selected.fid')
+                  AND f.source=json_extract(c.payload,'$.selected.source')
+                  AND f.gen=json_extract(c.payload,'$.selected.gen') AND f.gen=? AND f.missing=0
+                LEFT JOIN endpoints ep ON ep.id=f.ep
+                WHERE c.session=? AND (? IS NULL OR json_extract(c.payload,'$.state')=?)
+                ORDER BY e.at,e.sequence LIMIT 50 OFFSET ?""",
+                (p.generation, str(session), state, state, offset),
+            ):
+                item = json.loads(row[0])
+                alias = paths.get((item["origin"], row[1]))
+                if alias:
+                    item["path"] = alias
+                result.append(item)
+            return result
 
     @api.patch(base + "/correlations/{cid}")
     def review(pid: str, cid: UUID, body: Review):

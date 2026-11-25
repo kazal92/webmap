@@ -524,3 +524,55 @@ def test_native_since_page_failure_rolls_back(config, monkeypatch):
     sync.run()
     with connect(p) as db:
         assert db.execute("SELECT count(*) FROM flows").fetchone()[0] == 1006
+
+
+def test_project_raw_path_display_switch_keeps_masked_storage(config, monkeypatch):
+    path = "/api/orders/12345"
+    source = "https://p0.invalid"
+    fixture = Fixture()
+    fixture.rows = [
+        dict(fixture.rows[-1], id=1, url=source + path + "?page=SECRET_VALUE")
+    ]
+    fixture.javascript_references = lambda: [
+        {"url": source + "/api/draft/next?key=SECRET_VALUE"}
+    ]
+    monkeypatch.setattr("app.sync.Gori", lambda p: fixture)
+    p = load(config)["demo"]
+    Sync(p, fixture).run()
+    url = "/api/v1/projects/demo"
+    options = {"base_url": "http://localhost", "client": ("127.0.0.1", 50000)}
+
+    with TestClient(create_app(config, automatic=False), **options) as client:
+        masked = client.get(url + "/endpoints").raise_for_status().json()[0]
+        assert masked["path"] != path
+    base_config = config.read_text()
+    config.write_text(
+        base_config.replace("show_raw_paths = false", "show_raw_paths = true")
+    )
+    with TestClient(create_app(config, automatic=False), **options) as client:
+        response = client.get(url + "/endpoints", params={"q": "orders"})
+        row = response.raise_for_status().json()[0]
+        assert row["path"] == path and row["id"] == masked["id"]
+        assert (
+            "SECRET_VALUE" not in response.text
+            and response.headers["cache-control"] == "no-store"
+        )
+        assert (
+            client.get(url + "/endpoints/1").raise_for_status().json()["path"] == path
+        )
+        graph = (
+            client.get(url + "/map/graph", params={"q": "orders"})
+            .raise_for_status()
+            .json()
+        )
+        assert any(
+            n["kind"] == "ENDPOINT" and n["label"].endswith(path)
+            for n in graph["nodes"]
+        )
+        assert path not in client.get(url + "/map/inventory.csv").text
+    config.write_text(base_config)
+    with TestClient(create_app(config, automatic=False), **options) as client:
+        assert client.get(url + "/endpoints").raise_for_status().json()[0] == masked
+    with connect(p) as db:
+        dump = "\n".join(db.iterdump())
+        assert path not in dump and "SECRET_VALUE" not in dump

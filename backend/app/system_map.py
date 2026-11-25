@@ -14,6 +14,13 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from .map_references import catalog, reference_key
+from .path_display import (
+    search_aliases,
+    show_asset_path,
+    show_reference_paths,
+    shown,
+    shown_label,
+)
 from .store import connect
 
 Filter = Literal[
@@ -166,7 +173,7 @@ def earlier_page(db, sid, event):
     ).fetchone()
 
 
-def session_graph(db, p, g, root, sid, category, q, offset):
+def session_graph(db, p, g, root, sid, category, q, offset, paths):
     session = db.execute("SELECT * FROM browser_sessions WHERE id=?", (sid,)).fetchone()
     if not session:
         raise HTTPException(404)
@@ -192,11 +199,15 @@ def session_graph(db, p, g, root, sid, category, q, offset):
           json_extract(c.payload,'$.selected.gen') AS gen,
           json_extract(c.payload,'$.selected.source') AS source
         FROM browser_events e LEFT JOIN correlations c ON c.request=e.id
-        WHERE e.kind='NETWORK_REQUEST' AND e.session=? AND instr(json_extract(e.payload,'$.path'),?)>0)
+        WHERE e.kind='NETWORK_REQUEST' AND e.session=?)
         SELECT data.*, CASE WHEN data.fid IS NOT NULL AND
         (f.fid IS NULL OR f.missing=1 OR data.gen<>?) THEN 1 ELSE 0 END AS stale
         FROM data LEFT JOIN flows f ON f.fid=data.fid AND f.gen=data.gen AND f.source=data.source
-        WHERE (?='all' OR (?='observed' AND data.fid IS NOT NULL AND f.missing=0 AND data.gen=?)
+        LEFT JOIN endpoints ep ON ep.id=f.ep
+        WHERE (instr(json_extract(data.payload,'$.path'),?)>0
+        OR EXISTS (SELECT 1 FROM json_each(?) a WHERE json_extract(a.value,'$[0]')=ep.origin
+            AND json_extract(a.value,'$[1]')=ep.path AND f.gen=data.gen AND f.missing=0))
+        AND (?='all' OR (?='observed' AND data.fid IS NOT NULL AND f.missing=0 AND data.gen=?)
         OR (?='unmatched' AND data.state IN ('AMBIGUOUS','UNMATCHED','REJECTED','UNPROCESSED','STALE_REVIEW'))
         OR (?='unknown-method' AND json_extract(data.payload,'$.method') IS NULL)
         OR (?='stale' AND (data.state='STALE_REVIEW' OR
@@ -204,8 +215,9 @@ def session_graph(db, p, g, root, sid, category, q, offset):
         ORDER BY data.at,data.sequence LIMIT ? OFFSET ?""",
         (
             sid,
-            q,
             p.generation,
+            q,
+            search_aliases(paths, q),
             category,
             category,
             p.generation,
@@ -376,16 +388,26 @@ def session_graph(db, p, g, root, sid, category, q, offset):
     return len(rows) > PAGE_SIZE, tree
 
 
-def inventory_graph(db, p, g, root, category, query, offset):
+def inventory_graph(db, p, g, root, category, query, offset, paths):
     if category in {"unmatched", "ai-suggested"}:
         return False
     rows = db.execute(
-        """SELECT e.* FROM inventory_http e WHERE instr(e.path,?)>0
+        """SELECT e.* FROM inventory_http e WHERE (instr(e.path,?)>0 OR EXISTS(
+      SELECT 1 FROM json_each(?) a WHERE json_extract(a.value,'$[0]')=e.origin
+      AND json_extract(a.value,'$[1]')=e.path))
       AND (? IN ('all','observed','stale'))
       AND (?<>'stale' OR NOT EXISTS(SELECT 1 FROM current_routes r JOIN flows f ON f.ep=r.id
           WHERE r.origin=e.origin AND r.method=e.method AND r.canonical=e.path AND f.gen=? AND f.missing=0))
       ORDER BY e.origin,e.path,e.method LIMIT ? OFFSET ?""",
-        (query, category, category, p.generation, PAGE_SIZE + 1, offset),
+        (
+            query,
+            search_aliases(paths, query),
+            category,
+            category,
+            p.generation,
+            PAGE_SIZE + 1,
+            offset,
+        ),
     ).fetchall()
     for e in rows[:PAGE_SIZE]:
         origin = g.node("ORIGIN", e["origin"], e["origin"])
@@ -491,6 +513,7 @@ def attach_javascript(db, p, g, root):
             evidence = {
                 "type": "javascript_position",
                 "file": a["path"],
+                "asset_origin": a["origin"],
                 "sha256": a["digest"],
                 "flow": capture,
                 "line": call["line"],
@@ -554,7 +577,8 @@ def attach_javascript(db, p, g, root):
     return False
 
 
-def graph_data(p, session=None, category="all", query="", offset=0):
+def graph_data(p, session=None, category="all", query="", offset=0, paths=None):
+    paths = paths or {}
     g = Graph()
     root = g.node("PROJECT", p.id, p.id)
     with connect(p) as db:
@@ -566,7 +590,7 @@ def graph_data(p, session=None, category="all", query="", offset=0):
             scoped = [
                 r
                 for r in refs.values()
-                if query in r["path"]
+                if (query in shown(paths, r["origin"], r["path"]) or query in r["path"])
                 and (
                     r["js_only"]
                     if category == "js-only"
@@ -589,6 +613,7 @@ def graph_data(p, session=None, category="all", query="", offset=0):
                         "JS_ASSET",
                         (ref.get("asset_origin", ""), ref["file"]),
                         ref["file"],
+                        origin=ref.get("asset_origin"),
                     )
                     g.edge(
                         root, origin, "PROJECT_HAS_ORIGIN", "설정", ref, ref["at"], "P5"
@@ -616,11 +641,29 @@ def graph_data(p, session=None, category="all", query="", offset=0):
         else:
             if session and category != "ai-suggested":
                 more, tree = session_graph(
-                    db, p, g, root, session, category, query, offset
+                    db, p, g, root, session, category, query, offset, paths
                 )
             else:
-                more = inventory_graph(db, p, g, root, category, query, offset)
+                more = inventory_graph(db, p, g, root, category, query, offset, paths)
             js_more = attach_javascript(db, p, g, root)
+        if paths:
+            restored = set()
+            for node in g.nodes.values():
+                org = node["facts"].get("origin")
+                if node["kind"] in {"ENDPOINT", "PATH_CANDIDATE"}:
+                    label = shown_label(paths, org, node["label"])
+                    if label != node["label"]:
+                        restored.add(node["id"])
+                        node["label"] = label
+                if node["kind"] == "JS_ASSET":
+                    node["label"] = shown(paths, org, node["label"])
+            for row in tree:
+                if row["endpoint_node"] in restored:
+                    ep = g.nodes[row["endpoint_node"]]
+                    row["request"] = ep["label"]
+                    g.nodes[row["request_node"]]["label"] = ep["label"]
+            for edge in g.edges.values():
+                show_asset_path(paths, edge["evidence_ref"])
         return g.result(
             more,
             js_more=js_more,
@@ -630,12 +673,17 @@ def graph_data(p, session=None, category="all", query="", offset=0):
         )
 
 
-def overview(p, query="", session=None):
+def overview(p, query="", session=None, paths=None):
+    paths = paths or {}
     with connect(p) as db:
         db.execute("BEGIN")
         total = db.execute("SELECT count(*) FROM inventory_http").fetchone()[0]
         refs, scope = catalog(db, p, session)
-        js_only = sum(r["js_only"] for r in refs.values() if query in r["path"])
+        js_only = sum(
+            r["js_only"]
+            for r in refs.values()
+            if query in r["path"] or query in shown(paths, r["origin"], r["path"])
+        )
         scope["gap_count"] = len(scope["gaps"])
         scope["gaps"] = scope["gaps"][:50]
         return {
@@ -667,7 +715,7 @@ class ApiReview(BaseModel):
     state: Literal["UNREVIEWED", "IN_REVIEW", "REVIEWED"]
 
 
-def action_detail(db, p, sid, event_id):
+def action_detail(db, p, sid, event_id, paths):
     refs, _ = catalog(db, p, sid)
     action = db.execute(
         "SELECT payload FROM browser_events WHERE session=? AND id=? AND kind='CLICK'",
@@ -694,16 +742,20 @@ def action_detail(db, p, sid, event_id):
                     "status": saved["status"],
                     "stale": bool(saved["missing"] or saved["gen"] != p.generation),
                 }
-        key = reference_key(request["origin"], request["path"], request["method"])
+        path = saved["path"] if capture else request["path"]
+        key = reference_key(request["origin"], path, request["method"])
+        ref = refs.get(key)
         items.append(
             {
                 "id": request["event_id"],
                 "method": request["method"],
-                "path": request["path"],
+                "path": shown(paths, request["origin"], path)
+                if paths
+                else request["path"],
                 "at": request["at"],
                 "flow": capture,
                 "state": match["state"],
-                "ref": refs.get(key),
+                "ref": show_reference_paths(paths, ref) if paths and ref else ref,
             }
         )
     return {"action": json.loads(action["payload"]).get("label"), "requests": items}
@@ -719,7 +771,7 @@ def csv_value(value):
     )
 
 
-def router(project):
+def router(project, display):
     api = APIRouter()
     base = "/api/v1/projects/{pid}/map"
 
@@ -755,30 +807,36 @@ def router(project):
         offset: int = Query(0, ge=0),
     ):
         p = project(pid)
-        return graph_data(p, str(session) if session else None, category, q, offset)
+        return graph_data(
+            p, str(session) if session else None, category, q, offset, display(pid)
+        )
 
     @api.get(base + "/overview")
     def stats(
         pid: str, q: str = Query("", max_length=200), session: UUID | None = None
     ):
-        return overview(project(pid), q, str(session) if session else None)
+        return overview(
+            project(pid), q, str(session) if session else None, display(pid)
+        )
 
     @api.get(base + "/actions/{session}/{event_id}")
     def action(pid: str, session: UUID, event_id: UUID):
         p = project(pid)
+        paths = display(pid)
         with connect(p) as db:
             db.execute("BEGIN")
-            return action_detail(db, p, str(session), str(event_id))
+            return action_detail(db, p, str(session), str(event_id), paths)
 
     @api.get(base + "/references/{key}")
     def reference(pid: str, key: str, session: UUID | None = None):
         p = project(pid)
+        paths = display(pid)
         with connect(p) as db:
             db.execute("BEGIN")
             refs, _ = catalog(db, p, str(session) if session else None)
             if key not in refs:
                 raise HTTPException(404)
-            return refs[key]
+            return show_reference_paths(paths, refs[key])
 
     @api.patch(base + "/references/{key}")
     def review(pid: str, key: str, body: ApiReview):
@@ -813,6 +871,7 @@ def router(project):
             "origins": sorted(p.origins),
             "browser_labels": p.browser_labels,
             "unmasked_paths": sorted(p.unmasked_paths),
+            "show_raw_paths": p.show_raw_paths,
             "groups": p.groups,
             "generation": p.generation,
             "sync_interval_seconds": p.interval,

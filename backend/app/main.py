@@ -10,6 +10,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .browser import router as browser_router
 from .correlation import router as correlation_router
 from .javascript import router as javascript_router
+from .path_display import PathDisplay, search_aliases, shown
 from .settings import load
 from .store import connect
 from .sync import Sync
@@ -19,6 +20,9 @@ from .system_map import router as system_map_router
 def create_app(config=None, *, automatic=True):
     projects = load(config or os.environ["WEBMAP_CONFIG"])
     engines = {key: Sync(p) for key, p in projects.items()}
+    displays = {
+        key: PathDisplay(engine.p, engine.gori) for key, engine in engines.items()
+    }
 
     @asynccontextmanager
     async def lifespan(app):
@@ -74,6 +78,13 @@ def create_app(config=None, *, automatic=True):
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
     )
 
+    @app.middleware("http")
+    async def local_api_cache(request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     def project(pid):
         if pid not in projects:
             raise HTTPException(404)
@@ -82,6 +93,10 @@ def create_app(config=None, *, automatic=True):
     def rows(pid, sql, args=()):
         with connect(project(pid)) as db:
             return [dict(r) for r in db.execute(sql, args)]
+
+    def display(pid):
+        project(pid)
+        return displays[pid].read()
 
     prefix = "/api/v1/projects/{pid}"
 
@@ -115,7 +130,8 @@ def create_app(config=None, *, automatic=True):
         limit: int = Query(50, ge=1, le=200),
         q: str = "",
     ):
-        return rows(
+        paths = display(pid)
+        data = rows(
             pid,
             """SELECT * FROM (
           SELECT e.*,CASE WHEN EXISTS(SELECT 1 FROM current_routes m JOIN refs r
@@ -124,9 +140,16 @@ def create_app(config=None, *, automatic=True):
           SELECT NULL,r.origin,'UNKNOWN',r.path,min(f.stamp),max(f.stamp),'JS 참조' FROM refs r
           LEFT JOIN flows f ON f.gen=r.gen AND f.fid=r.fid WHERE NOT EXISTS
           (SELECT 1 FROM endpoints e WHERE e.origin=r.origin AND e.path=r.path) GROUP BY r.origin,r.path)
-          WHERE instr(path,?)>0 ORDER BY origin,path,method LIMIT ? OFFSET ?""",
-            (q, limit, offset),
+          AS inventory
+          WHERE instr(path,?)>0 OR EXISTS (
+            SELECT 1 FROM json_each(?) a WHERE json_extract(a.value,'$[0]')=inventory.origin
+            AND json_extract(a.value,'$[1]')=inventory.path
+          ) ORDER BY origin,path,method LIMIT ? OFFSET ?""",
+            (q, search_aliases(paths, q), limit, offset),
         )
+        for row in data:
+            row["path"] = shown(paths, row["origin"], row["path"])
+        return data
 
     @app.get(prefix + "/endpoints/{eid}")
     def detail(pid: str, eid: int):
@@ -137,7 +160,7 @@ def create_app(config=None, *, automatic=True):
         members = (
             "SELECT id FROM current_routes WHERE origin=? AND method=? AND canonical=?"
         )
-        return {
+        result = {
             **ep[0],
             "generation": project(pid).generation,
             "members": rows(
@@ -172,6 +195,11 @@ def create_app(config=None, *, automatic=True):
                 None,
             ),
         }
+        paths = display(pid)
+        for item in [result, *result["members"]]:
+            item["path"] = shown(paths, key[0], item["path"])
+        result["canonical"] = shown(paths, key[0], result["canonical"])
+        return result
 
     @app.get(prefix + "/changes")
     def changes(pid: str, offset: int = Query(0, ge=0)):
@@ -181,12 +209,14 @@ def create_app(config=None, *, automatic=True):
 
     @app.get(prefix + "/sync/status")
     def status(pid: str):
-        with connect(project(pid)) as db:
-            return dict(
+        p = project(pid)
+        with connect(p) as db:
+            result = dict(
                 db.execute(
                     "SELECT k,v FROM meta WHERE k IN ('anchor','generation','error','last_success','inventory_note','history_mode')"
                 )
             )
+        return result | {"show_raw_paths": p.show_raw_paths}
 
     @app.post(prefix + "/sync")
     def sync(pid: str):
@@ -195,10 +225,11 @@ def create_app(config=None, *, automatic=True):
             engines[pid].run(True)
         except RuntimeError as exc:
             raise HTTPException(503, str(exc)) from None
+        displays[pid].invalidate()
         return status(pid)
 
-    app.include_router(browser_router(project, projects))
-    app.include_router(correlation_router(project))
-    app.include_router(javascript_router(project))
-    app.include_router(system_map_router(project))
+    app.include_router(browser_router(project, projects, display))
+    app.include_router(correlation_router(project, display))
+    app.include_router(javascript_router(project, display))
+    app.include_router(system_map_router(project, display))
     return app

@@ -53,6 +53,9 @@ class Gori:
     def history(self, limit):
         return self.read("history", f"--limit={limit}", lines=True)
 
+    def javascript_references(self):
+        return self.read("sitemap js", "--in-scope", "--all")
+
     def javascript_capture(self, fid, limit):
         return self.read("show", str(fid), "--response-only", f"--max-body={limit}")
 
@@ -72,7 +75,11 @@ class Gori:
     def supplements(self):
         params = self.read("sitemap params", "--in-scope", "--samples=1")
         options = ["--scan"] if self.config.scan else []
-        refs = self.read("sitemap js", "--in-scope", "--all", *options)
+        refs = (
+            self.read("sitemap js", "--in-scope", "--all", *options)
+            if options
+            else self.javascript_references()
+        )
         sitemap = self.read("sitemap", "--in-scope")
         try:
             export = self.read("sitemap export", "--in-scope")

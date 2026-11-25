@@ -10,6 +10,8 @@ origins = ["https://p0.invalid:443"]
 safe_names = ["api", "items", "page", "category", "app.js", "preview"]
 # 예: unmasked_paths = ["/api/catalog/products"]
 unmasked_paths = []
+# true이면 로컬 대시보드에서 Gori에 남아 있는 원래 URL 경로를 표시한다.
+show_raw_paths = false
 browser_labels = ["상품 조회", "목록 열기", "상세 보기"]
 sources = ["proxy"]
 generation = 1

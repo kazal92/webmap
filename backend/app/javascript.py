@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from .gori import Gori
+from .path_display import shown
 from .resources import is_static_path
 from .settings import origin
 from .store import connect
@@ -318,7 +319,7 @@ def analyze(p, source, fid, gori=None):
     return {"status": state, "cached": cached}
 
 
-def router(project):
+def router(project, display):
     api = APIRouter()
     prefix = "/api/v1/projects/{pid}/javascript"
 
@@ -335,9 +336,10 @@ def router(project):
     @api.get(prefix)
     def assets(pid: str, offset: int = Query(0, ge=0)):
         p = project(pid)
+        paths = display(pid)
         with connect(p) as db:
             return [
-                dict(r)
+                dict(r, path=shown(paths, r["origin"], r["path"]))
                 for r in db.execute(
                     asset_query() + " ORDER BY f.fid DESC LIMIT 100 OFFSET ?",
                     (p.generation, offset),
@@ -351,6 +353,7 @@ def router(project):
     @api.get(prefix + "/{source}/{fid}")
     def details(pid: str, source: str, fid: int):
         p = project(pid)
+        paths = display(pid)
         with connect(p) as db:
             asset = db.execute(
                 asset_query() + " AND f.source=? AND f.fid=?",
@@ -358,7 +361,7 @@ def router(project):
             ).fetchone()
             if not asset:
                 raise HTTPException(404)
-            data = dict(asset)
+            data = dict(asset, path=shown(paths, asset["origin"], asset["path"]))
             payload = db.execute(
                 "SELECT payload FROM js_analysis_cache WHERE key=?",
                 (asset["cache_key"],),
@@ -380,6 +383,7 @@ def router(project):
                     ).fetchone()
                     if endpoint:
                         row["observed_endpoint"] = endpoint[0]
+                row["path"] = shown(paths, row["origin"], row["path"])
             return data
 
     return api
