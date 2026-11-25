@@ -85,7 +85,8 @@ const referenceKinds={STATIC_REFERENCE:"코드상 API 호출",COMMENT_ONLY:"주�
   TRUNCATED:"크기 제한",SOURCE_CHANGED:"Gori 원본 변경",ANALYZER_ERROR:"분석기 오류",UNAVAILABLE:"본문 미확보"};
 const reviewStates={UNREVIEWED:"미검토",IN_REVIEW:"검토 중",REVIEWED:"검토 완료"};
 function referenceLocation(item){
-  const location=item.file+(item.line?":"+item.line+":"+item.column:"");
+  const file=item.raw_file_unavailable?"Gori 경로 미확보 · Flow #"+item.flow:item.file;
+  const location=file+(item.line?":"+item.line+":"+item.column:"");
   return [referenceKinds[item.kind]||item.kind,location,item.function?item.function+"()":"",
     item.library,item.path,item.original?value(item.original):""].filter(Boolean).join(" · ");
 }

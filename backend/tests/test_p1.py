@@ -659,3 +659,34 @@ def test_observed_openapi_keeps_structure_only(config):
         }
         assert "EXAMPLE_PRIVATE" not in "\n".join(db.iterdump())
         assert "SENSITIVE_PROPERTY_NAME" not in "\n".join(db.iterdump())
+
+
+def test_analysis_gaps_use_available_original_file_path(config, monkeypatch):
+    config.write_text(
+        config.read_text().replace("show_raw_paths = false", "show_raw_paths = true")
+    )
+    fixture = Fixture()
+    source = "https://p0.invalid"
+    visible = "/assets/build/product-detail.chunk.js"
+    unavailable = "/assets/build/older.chunk.js"
+    template = fixture.rows[-1] | {"content_type": "application/javascript"}
+    fixture.rows = [
+        dict(template, id=2, url=source + visible + "?key=SYNTHETIC_PRIVATE"),
+        dict(template, id=1, url=source + unavailable),
+    ]
+    monkeypatch.setattr("app.sync.Gori", lambda _: fixture)
+    app = create_app(config, automatic=False)
+    project = load(config)["demo"]
+    Sync(project, fixture).run()
+    fixture.rows.pop()
+    with TestClient(
+        app, base_url="http://localhost", client=("127.0.0.1", 50000)
+    ) as client:
+        response = client.get("/api/v1/projects/demo/map/overview").raise_for_status()
+        gaps = {gap["flow"]: gap for gap in response.json()["scope"]["gaps"]}
+        assert gaps[2]["kind"] == "UNANALYZED"
+        assert gaps[2]["file"] == visible
+        assert gaps[1]["raw_file_unavailable"]
+        assert "SYNTHETIC_PRIVATE" not in response.text
+    with connect(project) as db:
+        assert visible not in "\n".join(db.iterdump())

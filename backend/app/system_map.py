@@ -706,6 +706,10 @@ def overview(p, query="", session=None, paths=None):
         )
         scope["gap_count"] = len(scope["gaps"])
         scope["gaps"] = scope["gaps"][:50]
+        for gap in scope["gaps"]:
+            show_asset_path(paths, gap)
+            if p.show_raw_paths and "{masked-" in gap["file"]:
+                gap["raw_file_unavailable"] = True
         return {
             "http_endpoints": total,
             "scope": scope,
