@@ -32,20 +32,20 @@ py -3 -m venv .venv-win
 
 $configDir = Join-Path $env:LOCALAPPDATA 'PentestMap'
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
-$env:WEBMAP_CONFIG = Join-Path $configDir 'config.toml'
-if (-not (Test-Path $env:WEBMAP_CONFIG)) {
-    Copy-Item .\config.windows.example.toml $env:WEBMAP_CONFIG
+$configFile = Join-Path $configDir 'config.toml'
+if (-not (Test-Path $configFile)) {
+    Copy-Item .\config.windows.example.toml $configFile
 }
-notepad.exe $env:WEBMAP_CONFIG
+notepad.exe $configFile
 ```
 
-`gori_db`에 Windows Gori가 실제로 사용하는 프로젝트 DB의 전체 경로를, `origins`에 탐색할 사이트의 Origin을 적고 저장한다. Windows 경로는 `C:/Users/.../demo.sqlite` 형식도 가능하다. 앱 DB는 `%LOCALAPPDATA%\PentestMap\projects` 아래에 생긴다. 설정 파일은 UTF-8로 저장한다.
+`gori_db`에 Windows Gori가 실제로 사용하는 프로젝트 DB의 전체 경로를, `origins`에 탐색할 사이트의 Origin을 적고 저장한다. 대시보드 포트를 바꾸려면 같은 파일 맨 위의 `[server]`에서 `port = 8877`을 수정한다. 기존 설정 파일에 `[server]`가 없으면 맨 위에 추가할 수 있다. 앱 DB는 `%LOCALAPPDATA%\PentestMap\projects` 아래에 생긴다. 설정 파일은 UTF-8로 저장한다.
 
 ```powershell
-.\.venv-win\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8877 --no-proxy-headers --no-access-log
+.\.venv-win\Scripts\python.exe -m app
 ```
 
-같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. 원하는 대시보드 포트는 `--port`에서 선택한다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 서버 실행 전 `$env:WEBMAP_BROWSER_TOKEN`에 32자 이상의 키를 지정하고 확장에 같은 키와 대시보드 주소를 입력한다.
+같은 PC에서 [API 인벤토리](http://127.0.0.1:8877/) 또는 [시스템 지도](http://127.0.0.1:8877/map)를 연다. Gori 프록시 포트는 Gori에서 관리한다. JS 분석·관계 그래프를 쓰려면 Windows에 Node.js를 설치하고 저장소 루트에서 `npm.cmd --prefix backend ci`를 실행한다. Chrome 확장을 연결할 때는 서버 실행 전 `$env:WEBMAP_BROWSER_TOKEN`에 32자 이상의 키를 지정하고 확장에 같은 키와 대시보드 주소를 입력한다.
 
 ## 동기화와 복구
 

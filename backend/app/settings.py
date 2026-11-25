@@ -77,9 +77,23 @@ class Project:
         return key if key in self.words else None
 
 
+def read_config(path):
+    return tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def server_port(path, default=8765):
+    server = read_config(path).get("server", {})
+    if not isinstance(server, dict):
+        raise TypeError("설정의 [server]는 TOML 테이블이어야 합니다.")
+    port = server.get("port", default)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("설정의 [server] port는 1~65535 사이의 정수여야 합니다.")
+    return port
+
+
 def load(path):
     file = Path(path).resolve()
-    items = tomllib.loads(file.read_text(encoding="utf-8-sig"))["projects"]
+    items = read_config(file)["projects"]
     projects = {}
     for p in items:
         pid = p["id"]

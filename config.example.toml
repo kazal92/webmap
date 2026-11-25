@@ -1,3 +1,6 @@
+[server]
+port = 8765
+
 [[projects]]
 id = "demo"
 # 실제 프로젝트에서 Gori가 사용하는 DB 경로. 읽기는 Gori CLI만 수행한다.
