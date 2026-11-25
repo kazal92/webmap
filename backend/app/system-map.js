@@ -22,6 +22,7 @@ const fieldLabels={browser_event_id:"브라우저 이벤트 ID",browser_event:"�
 const layer={PROJECT:0,ORIGIN:1,FEATURE:2,PAGE:3,UI_ACTION:4,BROWSER_REQUEST:5,FLOW_OBSERVATION:6,
   FLOW_CANDIDATE:6,ENDPOINT:7,PARAMETER:8,JS_ASSET:2,JS_FUNCTION:3,PATH_CANDIDATE:5};
 let graph,dataset={nodes:[],edges:[],tree:[]},display=dataset,offset=0,revision=0;
+let activitySignature, activityRows, activityBusy=false, selectedRequest, refreshSelected, focusedEndpoint;
 const base=()=>"/api/v1/projects/"+encodeURIComponent(el("project").value);
 function add(parent,tag,text){
   const node=document.createElement(tag);
@@ -57,8 +58,10 @@ function facts(parent, fields){
 }
 function evidence(edge){
   const target=el("evidence");
+  refreshSelected=null;
   target.replaceChildren();
   add(target,"strong",edgeLabels[edge.kind]||edge.kind);
+  if(edge.observations>1) add(target,"p","표시 범위에서 "+edge.observations+"건 관찰");
   add(target,"p",(stateLabels[edge.verification_state]||edge.verification_state)+" · "+edge.provenance);
   facts(target, edge.evidence_ref);
   if(edge.first_seen) add(target,"p","관찰 "+value(edge.first_seen)+" · 버전 "+edge.source_version);
@@ -136,6 +139,7 @@ function inspectAction(node, side){
 }
 function inspect(node){
   const side=el("evidence");
+  refreshSelected=null;
   side.replaceChildren();
   add(side,"strong",kindLabels[node.kind]+" · "+node.label);
   facts(side,node.facts);
@@ -152,13 +156,15 @@ function inspect(node){
   const links=dataset.edges.filter(e=>e.source===node.id||e.target===node.id);
   const summary=add(side,"div");
   if(node.facts.endpoint_id) {
-    show(async()=>{
+    refreshSelected=async()=>{
       const root=base(),data=await request(root+"/endpoints/"+node.facts.endpoint_id);
       if(root!==base()||!summary.isConnected) return;
       const flows=data.recent_evidence.filter(x=>!x.missing && x.gen===data.generation);
+      summary.replaceChildren();
       facts(summary,{observations:data.observations,parameters:data.parameters.map(x=>x.location+"."+x.name),
         responses:[...new Set(flows.map(x=>x.status).filter(x=>x!==null))],gori_flows:flows.slice(0,10).map(x=>"#"+x.fid)});
-    });
+    };
+    show(refreshSelected);
   }
   for(const edge of links){
     const ref=edge.evidence_ref;
@@ -200,7 +206,8 @@ function featureGraph(rows){
     if(!source||!target) return;
     const id=JSON.stringify([source,target,kind]);
     if(!edges.has(id)) edges.set(id,{id,source,target,kind,verification_state:state,
-      provenance:"선택한 세션",evidence_ref:ref,endpoint});
+      provenance:"선택한 세션",evidence_ref:ref,endpoint,observations:0});
+    if(endpoint) edges.get(id).observations++;
   }
   for(const row of rows){
     const feature=keep(row.feature_node);
@@ -220,7 +227,9 @@ function featureGraph(rows){
   }
   return {nodes:[...nodes.values()],edges:[...edges.values()]};
 }
-function drawGraph(){
+function drawGraph(preserve=false){
+  const viewport=preserve&&graph?{pan:{...graph.pan()},zoom:graph.zoom(),
+    selected:graph.$(":selected").map(x=>x.id()),positions:new Map(graph.nodes().map(n=>[n.id(),{...n.position()}]))}:null;
   graph?.destroy();graph=null;
   el("graph").replaceChildren();
   if(typeof cytoscape!=="function"){
@@ -235,18 +244,25 @@ function drawGraph(){
   }
   const compactLayers={FEATURE:0,PAGE:1,UI_ACTION:2,ENDPOINT:3,BROWSER_REQUEST:3};
   const offsets=new Map();
+  const occupied=new Set(display.nodes.map(n=>viewport?.positions.get(n.id)).filter(Boolean)
+    .map(pos=>pos.x+":"+pos.y));
   graph=cytoscape({
     container:el("graph"),minZoom:.15,maxZoom:2,
     elements:[
       ...display.nodes.map(n=>{
         const row=(compact?compactLayers:layer)[n.kind]??0;
-        const column=offsets.get(row)||0;
-        offsets.set(row,column+1);
-        return {group:"nodes",data:{id:n.id,label:n.label,kind:n.kind},position:{x:column*235,y:row*100}};
+        let position=viewport?.positions.get(n.id);
+        if(!position){
+          let column=offsets.get(row)||0;
+          while(occupied.has(column*235+":"+row*100)) column++;
+          offsets.set(row,column+1);
+          position={x:column*235,y:row*100};
+        }
+        return {group:"nodes",data:{id:n.id,label:n.label,kind:n.kind},position};
       }),
       ...display.edges.map(e=>({group:"edges",data:{...e,label:edgeLabels[e.kind]||""}}))
     ],
-    layout:{name:"preset",fit:true,padding:28},
+    layout:{name:"preset",fit:!viewport,padding:28},
     style:[
       {selector:"node",style:{"label":"data(label)","text-valign":"center","text-halign":"center","text-wrap":"ellipsis","text-max-width":174,
         "background-color":"#e4eff3","border-width":1,"border-color":"#658899","width":190,"height":38,"shape":"round-rectangle","font-size":13,"color":"#173044"}},
@@ -260,6 +276,10 @@ function drawGraph(){
       {selector:"edge:selected",style:{"width":4,"line-color":"#005d7c","label":"data(label)","font-size":12,"text-background-color":"white","text-background-opacity":1,"text-background-padding":"4px"}}
     ]
   });
+  if(viewport){
+    graph.viewport({zoom:viewport.zoom,pan:viewport.pan});
+    for(const id of viewport.selected) graph.getElementById(id).select();
+  }
   graph.on("tap","node",e=>inspect(dataset.nodes.find(n=>n.id===e.target.id())));
   graph.on("tap","edge",e=>evidence(display.edges.find(x=>x.id===e.target.id())));
 }
@@ -299,20 +319,23 @@ function drawTree(){
   }
   if(!entries.size) add(tree,"p","현재 범위에 표시할 기능 흐름이 없습니다.");
 }
-async function refresh(){
+async function refresh(preserve=false){
   const token=++revision, root=base();
   const query=new URLSearchParams({category:el("category").value,q:el("search").value.trim(),offset});
   if(el("session").value) query.set("session",el("session").value);
+  const graphQuery=new URLSearchParams(query);
+  if(focusedEndpoint) graphQuery.set("focus",focusedEndpoint);
   const [data,overview,settings,changes]=await Promise.all([
-    request(root+"/map/graph?"+query),request(root+"/map/overview?"+query),request(root+"/map/settings"),request(root+"/changes")
+    request(root+"/map/graph?"+graphQuery),request(root+"/map/overview?"+query),request(root+"/map/settings"),request(root+"/changes")
   ]);
   if(token!==revision) return;
   dataset=data;
-  drawTree();drawGraph();
-  el("evidence").textContent="노드나 연결을 선택하세요.";
-  el("prev").disabled=offset===0;
-  el("next").disabled=!data.more;
-  el("page").textContent=String(Math.floor(offset/data.page_size)+1)+" 페이지";
+  drawTree();drawGraph(preserve);
+  if(!preserve) clearEvidence();
+  el("clear-focus").hidden=!focusedEndpoint;
+  el("prev").disabled=Boolean(focusedEndpoint)||offset===0;
+  el("next").disabled=Boolean(focusedEndpoint)||!data.more;
+  el("page").textContent=focusedEndpoint?"선택한 API":String(Math.floor(offset/data.page_size)+1)+" 페이지";
   el("status").textContent=[overview.sync.error,overview.sync.last_success?"최근 동기화 "+new Date(overview.sync.last_success).toLocaleString():"",
     data.js_more?"현재 범위의 JS 참조 일부를 표시합니다.":"",overview.sync.inventory_note].filter(Boolean).join(" · ");
   const coverage=el("coverage"),scope=overview.scope;
@@ -336,19 +359,110 @@ async function refresh(){
   for(const change of changes) add(el("changes"),"li",[change.at,change.kind,change.subject,change.detail].join(" · "));
   el("csv").href=root+"/map/inventory.csv";
 }
+function clearEvidence(){
+  refreshSelected=null;
+  selectedRequest=null;
+  el("evidence").textContent="노드나 연결을 선택하세요.";
+}
+function drawActivity(requests){
+  const list=el("activity-list");
+  const scroll=list.scrollTop;
+  list.replaceChildren();
+  if(!requests.length) add(list,"p","이 프로젝트에 들어온 HTTP 요청이 없습니다.");
+  for(const row of requests){
+    const button=add(list,"button");
+    button.dataset.flow=String(row.fid);
+    const key=row.source+":"+row.fid;
+    button.setAttribute("aria-current",String(selectedRequest===key));
+    add(button,"strong",row.method+" "+row.path);
+    add(button,"small",[new Date(row.stamp).toLocaleTimeString(),row.first?"신규 API":"재호출",
+      row.observations+"건",row.pending?"응답 대기":"HTTP "+(row.status??"없음")].join(" · "));
+    button.title=row.origin+row.path;
+    button.onclick=()=>show(async()=>{
+      selectedRequest=key;
+      for(const item of list.querySelectorAll("button")) item.setAttribute("aria-current",String(item===button));
+      const root=base();
+      const id="ENDPOINT:"+row.endpoint_id;
+      if(!dataset.nodes.some(node=>node.id===id)){
+        focusedEndpoint=row.endpoint_id;
+        await refresh(true);
+        if(root!==base()||selectedRequest!==key) return;
+        graph?.fit(undefined,28);
+      }
+      focus(id);
+      const badge=document.createElement("p");
+      badge.textContent="선택한 요청 · Gori Flow #"+row.fid+" · "+(row.pending?"응답 대기":"HTTP "+(row.status??"없음"));
+      el("evidence").prepend(badge);
+    });
+  }
+  list.scrollTop=scroll;
+}
+function drawSyncStatus(sync, hasRequests){
+  const cycle=sync.last_cycle;
+  const read=Object.values(cycle).reduce((sum,count)=>sum+count,0);
+  const observed=read?cycle:sync.last_nonempty_cycle||{};
+  const total=Object.values(observed).reduce((sum,count)=>sum+count,0);
+  const excluded=[["범위 밖",observed.out_of_scope],["다른 출처",observed.other_source],["정적 파일",observed.static],
+    ["주소 오류",observed.invalid_url],["미지원 Method",observed.other_method]].filter(([,n])=>n).map(([label,n])=>label+" "+n+"건");
+  const labels=[sync.error||(!sync.last_success?"첫 동기화 대기":hasRequests?"수집 정상":"이 프로젝트에 수집된 요청 없음"),
+    sync.last_success?"최근 성공 "+new Date(sync.last_success).toLocaleTimeString():"",
+    sync.anchor?"마지막으로 읽은 Flow #"+sync.anchor:"",
+    "수집 주기 "+sync.interval_seconds+"초"];
+  if(total) labels.push("최근 처리 "+total+"건 · 신규 API "+(observed.new||0)+"건 · 재호출 "+(observed.repeat||0)
+    +"건 · 기존 기록 확인 "+(observed.existing||0)+"건",...excluded);
+  el("activity-summary").textContent=labels.filter(Boolean).join(" · ");
+}
+async function liveTick(){
+  if(activityBusy||document.hidden||!el("project").value) return;
+  activityBusy=true;
+  const root=base();
+  try{
+    const data=await request(root+"/activity");
+    if(root!==base()) return;
+    const rows=JSON.stringify(data.requests);
+    const signature=rows+":"+data.browser_revision;
+    drawSyncStatus(data.sync, data.requests.length>0);
+    if(rows!==activityRows){
+      activityRows=rows;
+      drawActivity(data.requests);
+    }
+    if(activitySignature!==signature){
+      const update=activitySignature!==undefined;
+      activitySignature=signature;
+      if(update){
+        await loadSessions(root);
+        if(root!==base()) return;
+        await refresh(true);
+        if(refreshSelected) await refreshSelected();
+      }
+    }
+  }catch(error){
+    if(root===base()) el("activity-summary").textContent=error.message;
+  }finally{activityBusy=false;}
+}
+async function loadSessions(root, initial=false){
+  const current=el("session").value;
+  const sessions=await request(root+"/browser/sessions");
+  if(root!==base()) return;
+  el("session").replaceChildren(new Option("프로젝트 전체",""),...sessions.map(s=>new Option(
+    (s.feature||"탐색")+" · "+new Date(s.started).toLocaleString(),s.id)));
+  el("session").value=initial?sessions[0]?.id||"":current;
+}
 async function projectChanged(){
   const root=base();
   offset=0;
-  const sessions=await request(root+"/browser/sessions");
+  activitySignature=activityRows=focusedEndpoint=undefined;
+  clearEvidence();
+  el("activity-list").replaceChildren();
+  await loadSessions(root,true);
   if(root!==base()) return;
-  el("session").replaceChildren(new Option("API 인벤토리",""),...sessions.map(s=>new Option(
-    (s.feature||"탐색")+" · "+new Date(s.started).toLocaleString(),s.id)));
-  el("session").value=sessions[0]?.id||"";
   await refresh();
+  await liveTick();
 }
 el("project").onchange=()=>show(projectChanged);
 el("graph-mode").onchange=()=>{drawTree();drawGraph();el("evidence").textContent="노드나 연결을 선택하세요.";};
-for(const field of ["session","category","search"]) el(field).onchange=()=>{offset=0;show(refresh)};
+for(const field of ["session","category","search"]) el(field).onchange=()=>{focusedEndpoint=null;offset=0;show(refresh)};
+el("clear-focus").onclick=()=>{focusedEndpoint=null;show(refresh);};
 el("refresh").onclick=()=>show(refresh);
 el("prev").onclick=()=>{offset=Math.max(0,offset-dataset.page_size);show(refresh)};
 el("next").onclick=()=>{offset+=dataset.page_size;show(refresh)};
@@ -357,10 +471,11 @@ el("sync").onclick=()=>show(async()=>{
   const root=base(), button=el("sync");
   button.disabled=true;
   try{await request(root+"/sync",{method:"POST",headers:{"X-Webmap-Action":"sync"}});}
-  finally{button.disabled=false;if(root===base())await refresh();}
+  finally{button.disabled=false;if(root===base()){await refresh(true);await liveTick();}}
 });
 show(async()=>{
   const projects=await request("/api/v1/projects");
   el("project").replaceChildren(...projects.map(id=>new Option(id,id)));
   await projectChanged();
+  setInterval(liveTick,2000);
 });

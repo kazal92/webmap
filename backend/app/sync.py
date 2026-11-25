@@ -3,6 +3,7 @@ import json
 import secrets
 import sqlite3
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from threading import Lock
 from urllib.parse import parse_qsl, urlsplit
@@ -46,10 +47,13 @@ def observe(db, p, gen, r, secret):
         u = urlsplit(r["url"])
         org = origin(r["url"])
     except ValueError:
-        # Origin을 확정할 수 없는 Flow는 저장 범위에서 제외한다.
-        return
-    if org not in p.origins or r["source"] not in p.sources or is_static_path(u.path):
-        return
+        return "invalid_url"
+    if org not in p.origins:
+        return "out_of_scope"
+    if r["source"] not in p.sources:
+        return "other_source"
+    if is_static_path(u.path):
+        return "static"
     method = r["method"]
     if method not in {
         "GET",
@@ -62,8 +66,12 @@ def observe(db, p, gen, r, secret):
         "TRACE",
         "CONNECT",
     }:
-        return
+        return "other_method"
     path = p.path(u.path, secret)
+    known = db.execute(
+        "SELECT 1 FROM endpoints WHERE origin=? AND method=? AND path=?",
+        (org, method, path),
+    ).fetchone()
     stamp = utc(r["created_at_iso"])
     status = r["status"]
     if status is not None and (type(status) is not int or not 100 <= status <= 599):
@@ -144,6 +152,9 @@ def observe(db, p, gen, r, secret):
     )
     for key in keys:
         parameter(db, ep, "query", key)
+    if old:
+        return "existing"
+    return "repeat" if known else "new"
 
 
 class Sync:
@@ -205,8 +216,16 @@ class Sync:
 
     def collect(self, manual):
         p = self.p
-        stat = p.source.stat()
+        try:
+            stat = p.source.stat()
+        except FileNotFoundError:
+            raise RuntimeError("설정한 Gori 프로젝트 DB를 찾을 수 없습니다.") from None
+        except PermissionError:
+            raise RuntimeError(
+                "설정한 Gori 프로젝트 DB를 읽을 권한이 없습니다."
+            ) from None
         fingerprint = f"{stat.st_dev}:{stat.st_ino}"
+        counts = Counter()
         with connect(p) as db:
             db.execute("BEGIN IMMEDIATE")
             meta = dict(db.execute("SELECT k,v FROM meta"))
@@ -239,19 +258,19 @@ class Sync:
                 if current is not None:
                     if identity(current) != meta["anchor_hash"]:
                         raise RuntimeError("기준 Flow 변경: generation 확인 필요")
-                    self.tail(db, meta, int(anchor))
-                    self.finish(db, p.generation, fingerprint)
+                    self.tail(db, meta, int(anchor), counts)
+                    self.finish(db, p.generation, fingerprint, counts)
                     return
             if cursor_mode and not anchor and not pending:
                 if newgen:
                     db.execute(
                         "DELETE FROM meta WHERE k IN ('anchor','anchor_hash','secondary_hash')"
                     )
-                self.tail(db, meta, 0)
+                self.tail(db, meta, 0, counts)
                 if reconcile:
                     self.reconcile(db, meta["path_key"])
                     put(db, "reconciled", time.time())
-                self.finish(db, p.generation, fingerprint)
+                self.finish(db, p.generation, fingerprint, counts)
                 return
             limit = 1000
             while True:
@@ -289,7 +308,7 @@ class Sync:
                     raise RuntimeError("Flow ID 리셋 또는 삭제: generation 확인 필요")
             batch = rows if full else rows[: found + 1]
             for r in reversed(batch):
-                observe(db, p, p.generation, r, meta["path_key"])
+                counts[observe(db, p, p.generation, r, meta["path_key"])] += 1
             if full:
                 present = {(r["source"], r["id"]) for r in rows}
                 for r in db.execute(
@@ -318,9 +337,9 @@ class Sync:
             elif newgen:
                 db.execute("DELETE FROM meta WHERE k IN ('anchor','anchor_hash')")
             put(db, "history_mode", "since" if cursor_mode else "window")
-            self.finish(db, p.generation, fingerprint)
+            self.finish(db, p.generation, fingerprint, counts)
 
-    def tail(self, db, meta, cursor):
+    def tail(self, db, meta, cursor, counts):
         limit = 1000
         accepted = 0
         previous_hash = meta.get("anchor_hash", "") if cursor else ""
@@ -339,7 +358,9 @@ class Sync:
             if accepted > self.p.cap:
                 raise RuntimeError("조회 한도 도달: max_rows 확인 필요")
             for row in page:
-                observe(db, self.p, self.p.generation, row, meta["path_key"])
+                counts[
+                    observe(db, self.p, self.p.generation, row, meta["path_key"])
+                ] += 1
                 secondary_hash, previous_hash = previous_hash, identity(row)
             cursor = ids[-1]
             put(db, "anchor", cursor)
@@ -352,10 +373,13 @@ class Sync:
         put(db, "history_mode", "since")
 
     @staticmethod
-    def finish(db, generation, fingerprint):
+    def finish(db, generation, fingerprint, counts):
         put(db, "generation", generation)
         put(db, "file", fingerprint)
         put(db, "last_success", datetime.now(UTC).isoformat())
+        put(db, "last_cycle", json.dumps(counts))
+        if counts:
+            put(db, "last_nonempty_cycle", json.dumps(counts))
         put(db, "error", "")
 
     def reconcile(self, db, secret):

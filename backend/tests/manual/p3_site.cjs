@@ -161,10 +161,25 @@ async function json(url) {
       await until(()=>evalIn(view,"[...document.querySelectorAll('#tree button')].some(b=>b.textContent==='POST /api/items/detail')"),"전체 JS 참조 목록 전환");
       await evalIn(view,"[...document.querySelectorAll('#tree button')].find(b=>b.textContent==='GET /api/items/export').click()");
       await until(()=>evalIn(view,"['프로젝트 HTTP 관찰','선택 세션 요청 미관찰','exportItems()'].every(t=>document.querySelector('#evidence').textContent.includes(t)) && document.querySelector('#evidence select')?.value==='IN_REVIEW'"),"관찰 후 JS와 검토 상태");
+      await evalIn(view,"document.querySelector('#session').value=''; document.querySelector('#category').value='all'; document.querySelector('#session').dispatchEvent(new Event('change'))");
+      await until(()=>evalIn(view,"!!graph?.nodes().filter(n=>n.data('kind')==='ENDPOINT' && n.data('label')==='GET /api/items').length"));
+      await evalIn(view,"focus(graph.nodes().filter(n=>n.data('kind')==='ENDPOINT' && n.data('label')==='GET /api/items').first().id())");
+      await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('HTTP 관찰 건수')"));
+      await evalIn(view,"window.heldEvidence=document.querySelector('#evidence strong'); void graph.viewport({zoom:0.9,pan:{x:44,y:66}})");
+      await evalIn(page,"(async()=>{for(let i=0;i<15;i++) await fetch('/api/items',{cache:'no-store'});return (await fetch('/api/items/latest',{cache:'no-store'})).ok})()");
+      const recent=await until(async()=>{const r=await json(prefix+"/activity");return r.requests[0]?.path==="/api/items/latest"&&r;}, "최신 Flow 자동 동기화");
+      assert.equal(recent.requests.find(r=>r.path==="/api/items").observations,16);
+      await until(()=>evalIn(view,"document.querySelector('#activity-list button strong')?.textContent==='GET /api/items/latest' && [...document.querySelectorAll('#evidence dt')].some(n=>n.textContent==='HTTP 관찰 건수'&&n.nextElementSibling.textContent==='16')"),"실시간 목록 및 관찰 건수");
+      assert(await evalIn(view,"window.heldEvidence===document.querySelector('#evidence strong') && graph.zoom()===0.9 && graph.pan().x===44 && graph.pan().y===66 && graph.$(':selected').first().data('label')==='GET /api/items' && graph.nodes().some(n=>n.data('label')==='GET /api/items/latest')"));
+      await evalIn(view,"document.querySelector('#session').value="+JSON.stringify(sid)+"; document.querySelector('#session').dispatchEvent(new Event('change'))");
+      await until(()=>evalIn(view,"graph.nodes().some(n=>n.data('kind')==='UI_ACTION')"),"탐색 세션 그래프 복귀");
+      await evalIn(view,"document.querySelector('#activity-list button').click()");
+      await until(()=>evalIn(view,"!document.querySelector('#clear-focus').hidden && graph.$(':selected').first().data('label')==='GET /api/items/latest' && document.querySelector('#evidence').textContent.includes('선택한 요청')"),"세션 범위 밖 최신 요청의 API 그래프");
       console.log(JSON.stringify({browser:Browser,session:sid,action:matched.temporal.label,endpoint:matched.method+" "+matched.path,
         flow:firstId,jsFile:edge.evidence_ref.file,line:edge.evidence_ref.line,column:edge.evidence_ref.column,
         nodes:data.nodes.length,edges:data.edges.length,graphRendered:true,actionPanel:true,
-        jsOnlyInitial:initial.length,jsOnlyAfterPost:1,jsOnlyAfterGet:0,reviewState:final.review}));
+        jsOnlyInitial:initial.length,jsOnlyAfterPost:1,jsOnlyAfterGet:0,reviewState:final.review,
+        liveRows:recent.requests.length,liveObservations:16,viewportPreserved:true}));
       return;
     }
     // 같은 브라우저 페이지에서 5개 요청을 동시에 발생시킨다.

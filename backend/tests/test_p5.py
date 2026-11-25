@@ -71,7 +71,7 @@ safe_names=["api","items"]
     ) as client:
         url = "/api/v1/projects/shop/map/graph"
         data = client.get(url, params={"session": session}).raise_for_status().json()
-        row = data["tree"][0]
+        row = next(r for r in data["tree"] if r["action_node"])
         assert row["feature_node"] and row["page_node"] and row["action_node"]
         assert (
             next(n for n in data["nodes"] if n["id"] == row["request_node"])["facts"][
@@ -146,6 +146,14 @@ def test_inventory_map_1000_endpoints_paging(tmp_path):
         assert len(ids) <= PAGE_SIZE and not (visited & ids)
         visited |= ids
     assert len(visited) == 1000 and not data["more"]
+    focused = graph_data(project, focus=1000)
+    assert [
+        {n["id"] for n in focused["nodes"] if n["kind"] == "ENDPOINT"},
+        focused["more"],
+    ] == [
+        {"ENDPOINT:1000"},
+        False,
+    ]
 
 
 def test_js_only_catalog_review_and_scope_survive_changes(tmp_path):

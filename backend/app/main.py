@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -213,10 +214,41 @@ def create_app(config=None, *, automatic=True):
         with connect(p) as db:
             result = dict(
                 db.execute(
-                    "SELECT k,v FROM meta WHERE k IN ('anchor','generation','error','last_success','inventory_note','history_mode')"
+                    "SELECT k,v FROM meta WHERE k IN ('anchor','generation','error','last_success','inventory_note','history_mode','last_cycle','last_nonempty_cycle')"
                 )
             )
-        return result | {"show_raw_paths": p.show_raw_paths}
+        return result | {
+            "show_raw_paths": p.show_raw_paths,
+            "interval_seconds": p.interval,
+            "last_cycle": json.loads(result.get("last_cycle", "{}")),
+            "last_nonempty_cycle": json.loads(result.get("last_nonempty_cycle", "{}")),
+        }
+
+    @app.get(prefix + "/activity")
+    def activity(pid: str, limit: int = Query(30, ge=1, le=100)):
+        p = project(pid)
+        paths = display(pid)
+        data = rows(
+            pid,
+            """SELECT f.source,f.fid,f.stamp,f.status,f.pending,e.id AS endpoint_id,
+                e.origin,e.method,e.path,
+                (SELECT count(*) FROM flows all_f WHERE all_f.ep=e.id AND all_f.gen=f.gen AND all_f.missing=0) observations,
+                NOT EXISTS (SELECT 1 FROM flows earlier WHERE earlier.ep=e.id AND earlier.gen=f.gen
+                  AND earlier.missing=0 AND (earlier.stamp,earlier.fid,earlier.source)<(f.stamp,f.fid,f.source)) first
+            FROM flows f JOIN endpoints e ON e.id=f.ep
+            WHERE f.gen=? AND f.missing=0 ORDER BY f.stamp DESC,f.fid DESC,f.source DESC LIMIT ?""",
+            (p.generation, limit),
+        )
+        for item in data:
+            item["path"] = shown(paths, item["origin"], item["path"])
+        browser_revision = rows(
+            pid, "SELECT coalesce(max(rowid),0) AS revision FROM browser_events"
+        )[0]["revision"]
+        return {
+            "requests": data,
+            "sync": status(pid),
+            "browser_revision": browser_revision,
+        }
 
     @app.post(prefix + "/sync")
     def sync(pid: str):

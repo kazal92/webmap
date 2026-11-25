@@ -31,6 +31,7 @@ TITLES = {
     "map_joins_evidence_and_keeps_uncertainty": "P5 근거 연결·불확실성·프로젝트 격리",
     "inventory_map_1000_endpoints_paging": "P5 API 1,000개 페이지 분할",
     "js_only_catalog_review_and_scope_survive_changes": "P5 미관찰 집계·근거 변경·검토 상태 유지",
+    "recent_requests_and_sync_exclusion_counts": "실시간 요청 순서·재호출·수집 제외 집계",
     "history_matches_har": "HAR와 History의 요청·응답 대조",
     "sitemap_and_export": "Sitemap과 OpenAPI의 Method·상태 대조",
     "params_samples_are_present": "Params 출력의 이름·위치·샘플 값 확인",
@@ -330,6 +331,17 @@ def p5_results():
                     r["jsOnlyAfterGet"] == 0 and r["reviewState"] == "IN_REVIEW",
                 ),
             ]
+        )
+    if "liveRows" in r:
+        rows.append(
+            (
+                "실시간 요청 및 선택 보존",
+                "새 요청 15건 이상 후 선택·확대·근거 유지",
+                f"표시 {r['liveRows']}건 · 동일 API 관찰 {r['liveObservations']}건 · 선택과 확대 유지",
+                r["liveRows"] >= 15
+                and r["liveObservations"] == 16
+                and r["viewportPreserved"],
+            )
         )
     return (
         "<h2>P5 상품 흐름 통합 지도 실측</h2><p>"

@@ -576,3 +576,36 @@ def test_project_raw_path_display_switch_keeps_masked_storage(config, monkeypatc
     with connect(p) as db:
         dump = "\n".join(db.iterdump())
         assert path not in dump and "SECRET_VALUE" not in dump
+
+
+def test_recent_requests_and_sync_exclusion_counts(config, monkeypatch):
+    fx = Fixture()
+    sample = fx.rows[-1]
+    fx.rows = [
+        dict(sample, id=4, url="https://outside.invalid/api/items"),
+        dict(sample, id=3, url="https://p0.invalid/assets/base.css"),
+        dict(sample, id=2, url="https://p0.invalid/api/items"),
+        dict(sample, id=1, url="https://p0.invalid/api/items"),
+    ]
+    monkeypatch.setattr("app.sync.Gori", lambda _: fx)
+    base = "/api/v1/projects/demo"
+    with TestClient(
+        create_app(config, automatic=False),
+        base_url="http://localhost",
+        client=("127.0.0.1", 50000),
+    ) as client:
+        client.post(
+            base + "/sync", headers={"X-Webmap-Action": "sync"}
+        ).raise_for_status()
+        activity = client.get(base + "/activity").raise_for_status().json()
+        assert activity["sync"]["anchor"] == "4"
+        assert activity["sync"]["last_cycle"] == {
+            "new": 1,
+            "repeat": 1,
+            "static": 1,
+            "out_of_scope": 1,
+        }
+        requests = activity["requests"]
+        assert [r["fid"] for r in requests] == [2, 1]
+        assert [r["first"] for r in requests] == [0, 1]
+        assert all(r["observations"] == 2 for r in requests)

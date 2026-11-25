@@ -19,6 +19,9 @@ button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:hover:ena
 .grid{display:grid;grid-template-columns:minmax(205px,1fr) minmax(380px,2.6fr) minmax(238px,1.14fr);gap:.65rem;margin:1rem 0;align-items:start}
 #graph{height:590px;background:#f8fbfc;border:1px solid var(--line);border-radius:.5rem}
 #tree{max-height:590px;overflow:auto}#tree ol{margin:.35rem 0;padding-left:1.05rem}#tree button,#evidence button.edge{width:100%;text-align:left;overflow-wrap:anywhere;margin-bottom:.25rem}
+#activity-list{max-height:310px;overflow:auto;margin-bottom:.6rem}#activity-list button{display:block;width:100%;margin-bottom:.25rem;text-align:left;overflow-wrap:anywhere}
+#activity-list button[aria-current=true]{background:#e0eff3;border-color:var(--accent)}#activity-list small{display:block;color:var(--muted)}
+#activity-summary{min-height:1.45em}#activity-list strong{display:block}
 #evidence{overflow-wrap:anywhere}#evidence dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem .65rem}dt{color:var(--muted)}dd{margin:0}
 .legend,.paging{display:flex;gap:.7rem;flex-wrap:wrap;align-items:center;margin-top:.6rem}
 .rule{display:inline-block;width:1.4rem;border-top:2px solid #517387;margin-right:.3rem;vertical-align:middle}
@@ -47,12 +50,14 @@ details.panel{margin-top:.6rem}summary{cursor:pointer;font-weight:600}pre{white-
 <a id="csv" href="#">CSV 내보내기</a>
 </div>
 <p id="status" class="muted" role="status"></p>
+<p id="activity-summary" role="status"></p>
 <details class="panel"><summary>탐색·JS 분석 범위</summary><div id="coverage"></div></details>
 <div class="grid">
-<section class="panel"><h2>기능 트리</h2><div id="tree"></div></section>
+<section class="panel"><h2>최근 요청 <small class="muted">프로젝트 전체</small></h2><div id="activity-list"></div>
+<details open><summary>기능 트리</summary><div id="tree"></div></details></section>
 <section class="panel"><h2>관계 그래프</h2><label>그래프 보기<select id="graph-mode"><option value="feature">기능 흐름</option><option value="evidence">상세 근거 그래프</option></select></label><div id="graph" aria-label="프로젝트 관계 그래프"></div>
 <div class="legend muted"><span><i class="rule"></i>관찰·사용자 확인</span><span><i class="rule dash"></i>시간 연관·검토 후보</span><span><i class="rule dot"></i>코드상 참조</span></div>
-<div class="paging"><button id="prev">이전</button><span id="page"></span><button id="next">다음</button><button id="fit">그래프 맞춤</button></div></section>
+<div class="paging"><button id="prev">이전</button><span id="page"></span><button id="next">다음</button><button id="fit">그래프 맞춤</button><button id="clear-focus" hidden>세션·검색 범위로 돌아가기</button></div></section>
 <section class="panel evidence"><h2>근거</h2><div id="evidence">노드나 연결을 선택하세요.</div></section>
 </div>
 <details class="panel"><summary>변경 이력</summary><ol id="changes"></ol></details>

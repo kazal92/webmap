@@ -149,7 +149,7 @@ def run(tmp, chrome, keep, map_demo=False):
 id="shop"
 gori_db="{source}"
 origins=["{origin}"]
-safe_names=["api","items","detail","page","id","shop","detail-chunk.js","frame","redirect","export"]
+safe_names=["api","items","detail","page","id","shop","detail-chunk.js","frame","redirect","export","latest"]
 browser_labels=["상품 조회","목록 열기","상세 보기","상품 상세","닫기","탭 이동"]
 interval=1
 ''')

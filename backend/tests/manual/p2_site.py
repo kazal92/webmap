@@ -113,6 +113,10 @@ def product_site(map_demo=False):
         def export_items():
             return {"items": ["Demo item"]}
 
+        @site.get("/api/items/latest")
+        def latest_items():
+            return {"items": ["Recent item"]}
+
     @site.get("/detail-chunk.js")
     def chunk():
         return PlainTextResponse(

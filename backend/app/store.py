@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS js_analysis_flows (
  status TEXT NOT NULL, map_fid INTEGER, PRIMARY KEY(gen,source,fid),
  FOREIGN KEY(gen,source,fid) REFERENCES flows(gen,source,fid));
 CREATE INDEX IF NOT EXISTS flows_ep ON flows(ep);
+CREATE INDEX IF NOT EXISTS flows_recent ON flows(gen,stamp DESC,fid DESC,source);
 CREATE TABLE IF NOT EXISTS api_map_reviews (
  key TEXT PRIMARY KEY, state TEXT NOT NULL, evidence TEXT NOT NULL, reviewed_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS flow_match_keys(

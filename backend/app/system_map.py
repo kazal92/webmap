@@ -1,6 +1,7 @@
 """P5 읽기 전용 통합 지도. 기존 관찰과 검토의 상태를 유지한다."""
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -54,7 +55,7 @@ class Graph:
     def edge(self, a, b, kind, provenance, ref, at, version, state="OBSERVED"):
         identity = (a, b, kind, json.dumps(ref, sort_keys=True))
         self.edges[identity] = {
-            "id": f"edge:{len(self.edges)}",
+            "id": "edge:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
             "source": a,
             "target": b,
             "kind": kind,
@@ -212,7 +213,7 @@ def session_graph(db, p, g, root, sid, category, q, offset, paths):
         OR (?='unknown-method' AND json_extract(data.payload,'$.method') IS NULL)
         OR (?='stale' AND (data.state='STALE_REVIEW' OR
         (data.fid IS NOT NULL AND (f.fid IS NULL OR f.missing=1 OR data.gen<>?)))))
-        ORDER BY data.at,data.sequence LIMIT ? OFFSET ?""",
+        ORDER BY data.at DESC,data.sequence DESC LIMIT ? OFFSET ?""",
         (
             sid,
             p.generation,
@@ -388,27 +389,34 @@ def session_graph(db, p, g, root, sid, category, q, offset, paths):
     return len(rows) > PAGE_SIZE, tree
 
 
-def inventory_graph(db, p, g, root, category, query, offset, paths):
+def inventory_graph(db, p, g, root, category, query, offset, paths, focus=None):
     if category in {"unmatched", "ai-suggested"}:
         return False
-    rows = db.execute(
-        """SELECT e.* FROM inventory_http e WHERE (instr(e.path,?)>0 OR EXISTS(
+    if focus is not None:
+        rows = db.execute(
+            "SELECT * FROM current_routes WHERE id=?", (focus,)
+        ).fetchall()
+        if not rows:
+            raise HTTPException(404)
+    else:
+        rows = db.execute(
+            """SELECT e.* FROM inventory_http e WHERE (instr(e.path,?)>0 OR EXISTS(
       SELECT 1 FROM json_each(?) a WHERE json_extract(a.value,'$[0]')=e.origin
       AND json_extract(a.value,'$[1]')=e.path))
       AND (? IN ('all','observed','stale'))
       AND (?<>'stale' OR NOT EXISTS(SELECT 1 FROM current_routes r JOIN flows f ON f.ep=r.id
           WHERE r.origin=e.origin AND r.method=e.method AND r.canonical=e.path AND f.gen=? AND f.missing=0))
       ORDER BY e.origin,e.path,e.method LIMIT ? OFFSET ?""",
-        (
-            query,
-            search_aliases(paths, query),
-            category,
-            category,
-            p.generation,
-            PAGE_SIZE + 1,
-            offset,
-        ),
-    ).fetchall()
+            (
+                query,
+                search_aliases(paths, query),
+                category,
+                category,
+                p.generation,
+                PAGE_SIZE + 1,
+                offset,
+            ),
+        ).fetchall()
     for e in rows[:PAGE_SIZE]:
         origin = g.node("ORIGIN", e["origin"], e["origin"])
         ep = endpoint(g, db, e, e["id"])
@@ -419,7 +427,12 @@ def inventory_graph(db, p, g, root, category, query, offset, paths):
             """SELECT f.*,r.origin,r.method,r.path,r.first_seen FROM current_routes r
                          JOIN flows f ON f.ep=r.id WHERE r.origin=? AND r.method=? AND r.canonical=?
                          ORDER BY (f.gen=? AND f.missing=0) DESC,f.stamp DESC,f.fid DESC LIMIT 1""",
-            (e["origin"], e["method"], e["path"], p.generation),
+            (
+                e["origin"],
+                e["method"],
+                e["canonical"] if focus is not None else e["path"],
+                p.generation,
+            ),
         ).fetchone()
         if f:
             attach_flow(
@@ -577,7 +590,9 @@ def attach_javascript(db, p, g, root):
     return False
 
 
-def graph_data(p, session=None, category="all", query="", offset=0, paths=None):
+def graph_data(
+    p, session=None, category="all", query="", offset=0, paths=None, focus=None
+):
     paths = paths or {}
     g = Graph()
     root = g.node("PROJECT", p.id, p.id)
@@ -585,7 +600,10 @@ def graph_data(p, session=None, category="all", query="", offset=0, paths=None):
         db.execute("BEGIN")
         tree = []
         js_more = False
-        if category in {"js-only", "js-references", "unknown-method"}:
+        if focus is not None:
+            more = inventory_graph(db, p, g, root, "all", "", 0, paths, focus)
+            js_more = attach_javascript(db, p, g, root)
+        elif category in {"js-only", "js-references", "unknown-method"}:
             refs, _ = catalog(db, p, session)
             scoped = [
                 r
@@ -805,10 +823,17 @@ def router(project, display):
         category: Filter = "all",
         q: str = Query("", max_length=200),
         offset: int = Query(0, ge=0),
+        focus: int | None = Query(None, ge=1),
     ):
         p = project(pid)
         return graph_data(
-            p, str(session) if session else None, category, q, offset, display(pid)
+            p,
+            str(session) if session else None,
+            category,
+            q,
+            offset,
+            display(pid),
+            focus,
         )
 
     @api.get(base + "/overview")
