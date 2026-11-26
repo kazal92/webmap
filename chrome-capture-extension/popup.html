@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<title>Pentest Map Chrome 캡처</title>
+<style>
+body{font:14px system-ui;width:320px;margin:0;padding:16px;color:#182129}
+h1{font-size:17px;margin:0 0 12px}
+label{display:block;margin:10px 0}
+input{display:block;width:100%;box-sizing:border-box;padding:6px;margin-top:4px}
+output{font-weight:600;overflow-wrap:anywhere}
+button{padding:6px 9px;margin:3px 3px 3px 0}
+#status{margin-bottom:0}
+</style>
+<h1>Chrome 요청 캡처</h1>
+<label>로컬 서버 <input id="server" value="http://127.0.0.1:8765"></label>
+<label>등록 키 <input id="key" type="password" placeholder="서버에 키가 없으면 빈칸"></label>
+<p>수집 출처 <output id="scope">확인 중</output></p>
+<button id="start" disabled>이 탭 캡처 시작</button>
+<button id="stop" disabled>종료</button>
+<button id="open">지도 열기</button>
+<p id="status" role="status"></p>
+<script src="popup.js"></script>
+</html>

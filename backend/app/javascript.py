@@ -105,11 +105,11 @@ def captured_map(gori, p, url, text, source_kind):
         return None, None, "MAP_INVALID"
 
 
-def parser(text, source_map):
+def parser(text, source_map, *, strings=False):
     try:
         result = subprocess.run(
             ["node", "--max-old-space-size=192", str(FILE)],
-            input=json.dumps({"text": text, "map": source_map}),
+            input=json.dumps({"text": text, "map": source_map, "strings": strings}),
             encoding="utf-8",
             capture_output=True,
             timeout=12,

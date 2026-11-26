@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chrome 지도 · Pentest Map</title>
+  <link rel="stylesheet" href="/chrome-map.css">
+</head>
+<body>
+<header class="top">
+  <a href="/" class="brand">Pentest Map</a>
+  <a href="/map">Gori 지도</a>
+</header>
+<main>
+  <div class="heading">
+    <h1>Chrome 지도</h1>
+    <label for="sessions">지도 선택 <select id="sessions"></select></label>
+  </div>
+  <p id="status" role="status"></p>
+  <div id="empty">점검할 웹 탭에서 <strong>Pentest Map Chrome 캡처</strong> 확장을 열고 이 탭 캡처를 시작하세요. 시작한 뒤 페이지를 새로고침하면 이미 로드했던 청크도 다시 관찰할 수 있습니다.</div>
+  <section id="workspace" hidden>
+    <nav aria-label="Chrome 지도 보기" class="views" id="views">
+      <button type="button" data-view="routes" aria-pressed="true">경로 지도</button>
+      <button type="button" data-view="strings" aria-pressed="false">JS 문자열</button>
+      <button type="button" data-view="analysis" aria-pressed="false">분석 범위</button>
+    </nav>
+    <div id="routes" class="view split">
+      <aside class="card">
+        <div class="panel-heading"><h2>경로</h2><span id="route-count"></span></div>
+        <input id="route-query" type="search" placeholder="경로 또는 Method 검색" aria-label="경로 또는 Method 검색">
+        <div id="route-tree" class="scroll"></div>
+      </aside>
+      <article class="card detail">
+        <h2 id="route-title">경로를 선택하세요</h2>
+        <div id="route-detail" hidden>
+          <div class="detail-controls" id="live-controls">
+            <label>HTTP 기록 <select id="requests"></select></label>
+            <button type="button" id="find-js">JS에서 찾기</button>
+          </div>
+          <div id="route-fields"></div>
+          <section id="saved-evidence" hidden>
+            <h3>저장된 HTTP 상태와 JS 위치</h3>
+            <p id="saved-statuses"></p>
+            <ul id="saved-positions"></ul>
+          </section>
+          <div id="exchange" class="exchange">
+            <section><h3>요청</h3><pre id="request-raw"></pre></section>
+            <section><h3>응답</h3><pre id="response-raw"></pre></section>
+          </div>
+          <section id="evidence" hidden>
+            <h3>JS 근거</h3>
+            <div id="evidence-list"></div>
+          </section>
+          <form id="route-review">
+            <h3>검토 메모</h3>
+            <p id="review-path"></p>
+            <label>검토 상태 <select id="review-state">
+              <option value="UNREVIEWED">미검토</option>
+              <option value="NEEDS_REVIEW">확인 필요</option>
+              <option value="REVIEWED">검토 완료</option>
+            </select></label>
+            <label for="review-note">메모</label>
+            <textarea id="review-note" maxlength="2000" rows="3"></textarea>
+            <button id="review-save" type="submit">메모 저장</button>
+            <p id="review-result" role="status"></p>
+          </form>
+        </div>
+      </article>
+    </div>
+    <div id="strings" class="view card" hidden>
+      <div class="panel-heading"><h2>JS 문자열</h2><span id="string-count"></span></div>
+      <div class="filters">
+        <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">
+        <select id="string-kind" aria-label="문자열 유형">
+          <option value="">모든 유형</option><option value="URL">URL·경로</option><option value="TEXT">일반 문자열</option>
+        </select>
+        <select id="string-asset" aria-label="JavaScript 파일"><option value="">모든 파일</option></select>
+      </div>
+      <div class="table-wrap scroll">
+        <table>
+          <thead><tr><th scope="col">문자열</th><th scope="col">유형</th><th scope="col">발견 위치</th></tr></thead>
+          <tbody id="string-list"></tbody>
+        </table>
+      </div>
+      <div class="pagination">
+        <button type="button" id="strings-prev">이전</button>
+        <button type="button" id="strings-next">다음</button>
+      </div>
+      <section id="occurrences" hidden>
+        <h3>등장 위치</h3>
+        <div id="occurrence-list"></div>
+        <button type="button" id="occurrences-more" hidden>다음 위치 보기</button>
+      </section>
+    </div>
+    <div id="analysis" class="view card" hidden>
+      <h2>JS 청크</h2><div id="asset-list"></div>
+      <h2>동적 주소 미해결</h2><div id="unresolved-list"></div>
+      <h2>민감정보 노출 후보</h2><div id="sensitive-list"></div>
+    </div>
+    <section class="card" id="source-preview" hidden>
+      <div class="panel-heading"><h2 id="source-title">코드 위치</h2><button type="button" id="source-close">닫기</button></div>
+      <pre id="source-code"></pre>
+    </section>
+  </section>
+</main>
+<script src="/chrome-map.js"></script>
+</body>
+</html>

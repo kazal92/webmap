@@ -12,4 +12,4 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.setuptools.package-data]
-app = ["index.html", "start.html", "test-results.html", "browser.html", "browser-ui.js", "correlations.html", "correlations.js", "javascript.html", "javascript.js", "js-analysis.cjs", "system-map.html", "system-map.js", "sitemap-ui.js", "map-cards.js", "map-cards.css"]
+app = ["index.html", "start.html", "test-results.html", "browser.html", "browser-ui.js", "correlations.html", "correlations.js", "javascript.html", "javascript.js", "js-analysis.cjs", "system-map.html", "system-map.js", "sitemap-ui.js", "map-cards.js", "map-cards.css", "chrome-map.html", "chrome-map.js", "chrome-map.css"]

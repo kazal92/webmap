@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .browser import router as browser_router
+from .chrome_capture import CAPTURE_PREFIX, router as chrome_router
 from .correlation import router as correlation_router
 from .discovery import Discovery
 from .javascript import router as javascript_router
@@ -106,6 +107,8 @@ def create_app(config=None, *, automatic=True):
             raise HTTPException(403)
         if request.url.path == "/api/v1/ingest/browser/events":
             return  # 전용 토큰과 Origin은 수신 라우터에서 검사한다.
+        if request.method == "POST" and request.url.path.startswith(CAPTURE_PREFIX):
+            return  # Chrome 전용 수집 라우터에서 확장 Origin과 등록 키를 검사한다.
         if request.method in {"POST", "PATCH"} and request.headers.get(
             "origin"
         ) not in (
@@ -493,6 +496,7 @@ def create_app(config=None, *, automatic=True):
         return {"matches": matches[:10], "more": len(matches) > 10}
 
     app.include_router(browser_router(project, projects, display, token))
+    app.include_router(chrome_router(token, config))
     app.include_router(correlation_router(project, display))
     app.include_router(javascript_router(project, display))
     app.include_router(system_map_router(project, display))

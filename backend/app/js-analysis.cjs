@@ -63,7 +63,8 @@ function staticBase(config) {
   return prop ? literal(prop).value || "{dynamic}" : null;
 }
 
-const calls=[], edges=[], hints=[], seenFunctions=new Map();
+const calls=[], edges=[], hints=[], strings=[], seenFunctions=new Map();
+let stringsLimited=false;
 const methods=new Set(["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]);
 const lineMap = new Map();
 let map = null;
@@ -96,10 +97,16 @@ function functionRef(fn) {
   if (!seenFunctions.has(key)) seenFunctions.set(key,{id:key,name:name(fn),...location(fn.node)});
   return key;
 }
-function add(path, library, method, address, base=null) {
+function objectKeys(node) {
+  if (node?.type !== "ObjectExpression") return [];
+  return node.properties.flatMap(entry => entry.type === "ObjectProperty" && !entry.computed &&
+    ["Identifier", "StringLiteral"].includes(entry.key.type) ? [entry.key.name ?? entry.key.value] : []).slice(0, 100);
+}
+function add(path, library, method, address, base=null, fields=[]) {
   if (calls.length >= 5000) return;
   calls.push({library,method:methods.has(method) ? method : null,
-    target:address.value,dynamic:address.dynamic,base,function:functionRef(path.getFunctionParent()),...location(path.node)});
+    target:address.value,dynamic:address.dynamic,base,function:functionRef(path.getFunctionParent()),...location(path.node),
+    ...(input.strings && fields.length ? {fields} : {})});
 }
 function selectMethod(config, key, fallback) {
   if (!config) return fallback;
@@ -107,7 +114,23 @@ function selectMethod(config, key, fallback) {
   const value=property(config,key);
   return value ? literal(value).value?.toUpperCase() : fallback;
 }
+function addString(path, value, dynamic=false) {
+  if (!input.strings || value == null) return;
+  if (value.length>2048 || strings.length>=8000) {
+    stringsLimited=true;
+    return;
+  }
+  strings.push({value,dynamic,function:functionRef(path.getFunctionParent()),...location(path.node)});
+}
 traverse(ast,{
+  StringLiteral(path) { addString(path,path.node.value); },
+  DirectiveLiteral(path) { addString(path,path.node.value); },
+  TemplateLiteral(path) {
+    if (!input.strings) return;
+    const address=literal(path.node);
+    if (address.value==null) stringsLimited=true;
+    addString(path,address.value,address.dynamic);
+  },
   ImportDeclaration(path) {
     if (hints.length<500) hints.push({kind:"IMPORT",...location(path.node)});
   },
@@ -130,7 +153,10 @@ traverse(ast,{
     }
     if (c.type==="Import" && hints.length<500) hints.push({kind:"DYNAMIC_IMPORT",...location(n)});
     if (d==="fetch" && !path.scope.getBinding("fetch") || d==="window.fetch" || d==="globalThis.fetch") {
-      return add(path,"fetch",selectMethod(b,"method","GET"),boundLiteral(path,a));
+      const body=input.strings ? property(b,"body") : null;
+      const fields=body?.type === "CallExpression" && dotted(body.callee) === "JSON.stringify" &&
+        !path.scope.getBinding("JSON") ? objectKeys(body.arguments[0]) : [];
+      return add(path,"fetch",selectMethod(b,"method","GET"),boundLiteral(path,a),null,fields);
     }
     if (axiosBinding(path,c)) {
       const config = a?.type==="ObjectExpression" ? a : b;
@@ -171,4 +197,9 @@ const comments = (ast.comments || []).flatMap(c => {
   const match=c.value.match(/(?:^|\s)(\/api\/[A-Za-z0-9_./-]+)/);
   return match ? [{library:"comment",method:null,target:match[1],dynamic:false,base:null,function:null,...location(c)}] : [];
 }).slice(0,200);
-process.stdout.write(JSON.stringify({status:"OK", functions:[...seenFunctions.values()], edges, hints, calls:[...calls,...comments]}));
+const output = {status:"OK", functions:[...seenFunctions.values()], edges, hints, calls:[...calls,...comments],
+  ...(input.strings ? {strings,stringsLimited,callsLimited:calls.length>=5000} : {})};
+// 유효한 문자 쌍은 유지하고 JS 문자열의 짝 없는 UTF-16 코드 단위는 문자 그대로 표시한다.
+const stringEncoding = (_key, value) => typeof value === "string" ? value.replace(/[\uD800-\uDFFF]/gu,
+  char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0")) : value;
+process.stdout.write(JSON.stringify(output, input.strings ? stringEncoding : null));

@@ -1,0 +1,370 @@
+const API = "/api/v1/chrome/capture/";
+const BODY_LIMIT = 512 * 1024;
+const UPLOAD_BATCH = 32;
+const WIRE_WAIT = 400;
+const WIRE_LANES = {
+  request:{name:"wire_request_headers", event:"Network.requestWillBeSentExtraInfo"},
+  response:{name:"wire_response_headers", event:"Network.responseReceivedExtraInfo"},
+};
+const SKIP_TYPES = new Set(["Image", "Stylesheet", "Font", "Media", "Manifest"]);
+const SKIP_PATH = /\.(?:css|png|jpg|jpeg|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp[34]|webm)$/i;
+const TEXT_MEDIA = /^(?:text\/|application\/(?:[\w.-]+\+)?(?:json|xml|javascript|ecmascript|x-www-form-urlencoded))/i;
+const missing = state => ({state, text: null});
+let active = null;
+let starting = false;
+let previous = null;
+
+function webOrigin(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function body(text, limit = BODY_LIMIT) {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= limit) return {state:"available", text};
+  return {state:"truncated", text:new TextDecoder().decode(bytes.subarray(0, limit))};
+}
+
+function headers(entries = {}) {
+  return Object.fromEntries(Object.entries(entries).slice(0, 200).map(([key, value]) =>
+    [key, String(value).slice(0, 8192)]));
+}
+
+function frames(initiator, scope) {
+  const found = [];
+  for (let stack = initiator?.stack; stack && found.length < 16; stack = stack.parent) {
+    for (const frame of stack.callFrames || []) {
+      if (webOrigin(frame.url) === scope && frame.url.length <= 4096) {
+        found.push({
+          url:frame.url, function:frame.functionName.slice(0, 256),
+          line:frame.lineNumber + 1, column:frame.columnNumber + 1,
+        });
+        if (found.length === 16) break;
+      }
+    }
+  }
+  return found;
+}
+
+async function send(session, path, data, retry = false) {
+  const serialized = JSON.stringify(data);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(session.server + API + path, {
+        method:"POST", headers:{"Content-Type":"application/json", "X-Webmap-Browser-Key":session.key},
+        body:serialized, redirect:"error", signal:AbortSignal.timeout(5000),
+      });
+      if (response.ok) return await response.json();
+      const detail = (await response.json().catch(() => ({}))).detail;
+      const error = new Error(typeof detail === "string" ? detail : "서버 응답 " + response.status);
+      error.permanent = response.status < 500;
+      throw error;
+    } catch (error) {
+      if (!retry || error.permanent || attempt === 1) throw error;
+      await new Promise(done => setTimeout(done, 300));
+    }
+  }
+}
+
+function command(session, method, params = {}) {
+  return chrome.debugger.sendCommand({tabId:session.tab}, method, params);
+}
+
+function applyResponse(row, result) {
+  if (!result) return;
+  row.status = result.status >= 100 ? result.status : null;
+  row.media = (result.mimeType || "").slice(0, 256);
+  row.response_headers = headers(result.headers);
+  row.cached ||= Boolean(result.fromDiskCache || result.fromPrefetchCache || result.fromServiceWorker);
+}
+
+function wireTrace(session, id) {
+  const existing = session.wire.get(id);
+  if (existing || session.wire.size >= 600) return existing;
+  const trace = {hops:[], request:{index:0,queue:[]}, response:{index:0,queue:[]}};
+  session.wire.set(id,trace);
+  return trace;
+}
+
+function reconcileWire(trace) {
+  if (!trace || trace.discard) return;
+  // 같은 requestId를 공유하는 리다이렉트 단계 중 Chrome이 예고한 단계에만 연결한다.
+  for (const [side, {name}] of Object.entries(WIRE_LANES)) {
+    const lane = trace[side];
+    while (lane.index < trace.hops.length) {
+      const hop = trace.hops[lane.index];
+      if (hop.expected === undefined || (hop.expected && !lane.queue.length)) break;
+      lane.index++;
+      if (!hop.expected) continue;
+      const extra = lane.queue.shift();
+      if (!hop.item) continue; // 범위 밖 단계의 전송 데이터는 전달하지 않는다.
+      hop.item.row[name] = extra.headers;
+      if (side === "response") hop.item.row.wire_status = extra.status;
+      if (hasWirePair(hop.item)) hop.item.wireReady?.();
+    }
+  }
+}
+
+function expectWire(trace, expected) {
+  const hop = trace?.hops.at(-1);
+  if (!hop || hop.expected !== undefined) return;
+  hop.expected = expected;
+  if (hop.item) hop.item.expectWire = expected;
+  reconcileWire(trace);
+}
+
+function hasWirePair(item) {
+  return item.row.wire_request_headers != null && item.row.wire_response_headers != null;
+}
+
+function waitForWire(item) {
+  if (!item.expectWire || hasWirePair(item)) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      delete item.wireReady;
+      resolve();
+    };
+    const timer = setTimeout(done,WIRE_WAIT);
+    item.wireReady = done;
+  });
+}
+
+function noteWire(session, side, params) {
+  const id = params.requestId;
+  const trace = wireTrace(session,id);
+  if (!trace || trace.discard || trace[side].queue.length >= 24) return;
+  if (!trace.hops.length && !trace.awaitingStart) {
+    trace.awaitingStart = true;
+    setTimeout(() => {
+      if (!trace.hops.length && session.wire.get(id) === trace) session.wire.delete(id);
+    },WIRE_WAIT);
+  }
+  trace[side].queue.push({headers:headers(params.headers), status:params.statusCode});
+  reconcileWire(trace);
+}
+
+function closeWire(session, id) {
+  const trace = session.wire.get(id);
+  if (trace) setTimeout(() => {
+    if (session.wire.get(id) === trace) session.wire.delete(id);
+  },WIRE_WAIT);
+}
+
+function hasNoResponseBody(row) {
+  return row.method === "HEAD" || [204, 205, 304].includes(row.status);
+}
+
+async function responseBody(session, id, row) {
+  if (hasNoResponseBody(row)) return missing("none");
+  if (row.failed || !row.status) return missing("unavailable");
+  try {
+    const result = await command(session, "Network.getResponseBody", {requestId:id});
+    if (!result.base64Encoded) return body(result.body);
+    if (!TEXT_MEDIA.test(row.media) && row.resource !== "Script"
+        && !/\.(?:m?js|cjs|map)$/i.test(new URL(row.url).pathname)) return missing("binary");
+    const limited = result.body.length > (BODY_LIMIT + 2) * 4 / 3;
+    const base64 = limited ? result.body.slice(0, Math.ceil(BODY_LIMIT / 3) * 4) : result.body;
+    const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+    const text = new TextDecoder().decode(bytes.subarray(0, BODY_LIMIT));
+    return limited || bytes.length > BODY_LIMIT ? {state:"truncated", text} : body(text);
+  } catch {
+    return missing("unavailable");
+  }
+}
+
+function finish(session, id, item, allowBody) {
+  if (session.pending.size >= UPLOAD_BATCH) {
+    session.dropped++;
+    return;
+  }
+  const task = (async () => {
+    try {
+      const completion = hasNoResponseBody(item.row) ? "none" :
+        item.row.interrupted ? "interrupted" : "unavailable";
+      const response = allowBody ? responseBody(session,id,item.row) : missing(completion);
+      const [responseData,requestData] = await Promise.all([response,item.requestBody,waitForWire(item)]);
+      item.row.response_body = responseData;
+      item.row.request_body = requestData;
+      await send(session, session.id + "/record", item.row, true);
+    } catch (error) {
+      session.dropped++;
+      session.error = error.message;
+    }
+  })();
+  session.pending.add(task);
+  void task.finally(() => session.pending.delete(task));
+}
+
+async function stop(reason, detach = true) {
+  const session = active;
+  if (!session || session.stopping) return;
+  session.stopping = true;
+  const unfinished = Array.from(session.requests.values());
+  session.requests.clear();
+  try {
+    await Promise.allSettled(session.pending);
+    for (let offset = 0; offset < unfinished.length; offset += UPLOAD_BATCH) {
+      for (const item of unfinished.slice(offset,offset + UPLOAD_BATCH)) {
+        item.row.interrupted = true;
+        finish(session,null,item,false);
+      }
+      await Promise.allSettled(session.pending);
+    }
+    await send(session, session.id + "/stop", {reason, dropped:session.dropped}, true);
+  } catch (error) {
+    session.error = error.message;
+  } finally {
+    session.wire.clear();
+    if (detach) await chrome.debugger.detach({tabId:session.tab}).catch(() => {});
+    previous = {server:session.server, origin:session.scope, reason, error:session.error};
+    if (active === session) active = null;
+  }
+}
+
+async function start(message) {
+  if (active || starting) throw new Error("진행 중인 캡처를 먼저 종료하세요.");
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(message.server) ||
+      typeof message.key !== "string" || !Number.isInteger(message.tab)) {
+    throw new Error("127.0.0.1의 대시보드 주소와 Chrome 탭을 확인하세요.");
+  }
+  const target = (await chrome.debugger.getTargets()).find(item => item.tabId === message.tab && item.type === "page");
+  const scope = webOrigin(target?.url);
+  if (!scope || scope !== message.origin || scope === message.server || active || starting) {
+    throw new Error("표시된 수집 출처와 일치하는 웹 탭을 선택하세요.");
+  }
+  starting = true;
+  const session = {
+    server:message.server, key:message.key, tab:message.tab, scope,
+    requests:new Map(), wire:new Map(), pending:new Set(), dropped:0,
+  };
+  try {
+    const created = await send(session, "start", {origin:scope});
+    session.id = created.id;
+    active = session;
+    await chrome.debugger.attach({tabId:session.tab}, "1.3");
+    const result = await command(session, "Page.getFrameTree");
+    session.main = result.frameTree.frame.id;
+    if (webOrigin(result.frameTree.frame.url) !== scope) throw new Error("탭이 수집 범위를 벗어났습니다.");
+    await command(session, "Page.enable");
+    await command(session, "Network.enable", {maxPostDataSize:128 * 1024, maxTotalBufferSize:16 * 1024 * 1024,
+      maxResourceBufferSize:2 * 1024 * 1024});
+    await chrome.storage.local.set({server:message.server});
+    return {id:session.id, origin:scope};
+  } catch (error) {
+    if (active === session) await stop("error");
+    throw error;
+  } finally {
+    starting = false;
+  }
+}
+
+function requestStarted(session, data) {
+  const id = data.requestId;
+  const prior = session.requests.get(id);
+  const trace = wireTrace(session,id);
+  if (data.redirectResponse) {
+    if (trace && !trace.hops.length) {
+      trace.discard = true;
+      trace.request.queue.length = trace.response.queue.length = 0;
+    }
+    expectWire(trace,Boolean(data.redirectHasExtraInfo));
+  }
+  if (prior && data.redirectResponse) {
+    applyResponse(prior.row, data.redirectResponse);
+    finish(session, id, prior, false);
+  }
+  session.requests.delete(id);
+  const {request} = data;
+  const mainDocument = data.type === "Document" && data.frameId === session.main;
+  const key = webOrigin(request.url);
+  if (mainDocument && key !== session.scope) {
+    void stop("outside_scope");
+    return;
+  }
+  const document = mainDocument ? request.url : data.documentURL;
+  const hop = {};
+  if (trace && !trace.discard) trace.hops.push(hop);
+  if (key !== session.scope || webOrigin(document) !== session.scope ||
+      request.url.length > 4096 || document.length > 4096) return;
+  const path = new URL(request.url).pathname;
+  if (SKIP_TYPES.has(data.type) || SKIP_PATH.test(path)) return;
+  if (session.requests.size >= 300) {
+    session.dropped++;
+    return;
+  }
+  const row = {
+    id:crypto.randomUUID(), url:request.url, document, method:request.method,
+    at:data.wallTime * 1000, resource:data.type || "Other",
+    request_headers:headers(request.headers), initiator:frames(data.initiator, session.scope),
+    response_headers:{}, media:"", status:null, cached:false, failed:false,
+  };
+  let requestBody = Promise.resolve(missing("none"));
+  if (typeof request.postData === "string") {
+    requestBody = Promise.resolve(body(request.postData, 128 * 1024));
+  } else if (request.hasPostData) {
+    requestBody = command(session, "Network.getRequestPostData", {requestId:id})
+      .then(result => body(result.postData, 128 * 1024)).catch(() => missing("unavailable"));
+  }
+  hop.item = {row, requestBody};
+  session.requests.set(id,hop.item);
+}
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const session = active;
+  if (!session || session.stopping || source.tabId !== session.tab) return;
+  if (method === "Page.frameNavigated" && !params.frame.parentId) {
+    session.main = params.frame.id;
+    if (webOrigin(params.frame.url) !== session.scope) void stop("outside_scope");
+  }
+  if (method === "Network.requestWillBeSent") return requestStarted(session, params);
+  for (const [side,{event}] of Object.entries(WIRE_LANES)) {
+    if (method === event) return noteWire(session,side,params);
+  }
+  const loadingFailed = method === "Network.loadingFailed";
+  const finished = loadingFailed || method === "Network.loadingFinished";
+  const trace = session.wire.get(params.requestId);
+  if (method === "Network.responseReceived") expectWire(trace,Boolean(params.hasExtraInfo));
+  if (loadingFailed) expectWire(trace,true);
+  const item = session.requests.get(params.requestId);
+  if (item && method === "Network.responseReceived") {
+    applyResponse(item.row, params.response);
+    item.row.resource = params.type || item.row.resource;
+  } else if (item && method === "Network.requestServedFromCache") {
+    item.row.cached = true;
+  }
+  if (finished) {
+    if (item) {
+      session.requests.delete(params.requestId);
+      item.row.failed = loadingFailed;
+      finish(session,params.requestId,item,!loadingFailed);
+    }
+    closeWire(session,params.requestId);
+  }
+});
+
+chrome.debugger.onDetach.addListener(source => {
+  if (active && source.tabId === active.tab) void stop("detached", false);
+});
+
+async function dispatch(message, sender) {
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")) return;
+  if (message.type === "start") return start(message);
+  if (message.type === "stop") return stop("user");
+  if (message.type === "status") {
+    const targets = await chrome.debugger.getTargets();
+    return {
+      origin:webOrigin(targets.find(t => t.tabId === message.tab && t.type === "page")?.url),
+      active:active ? {id:active.id, origin:active.scope, server:active.server, error:active.error} : null,
+      previous,
+    };
+  }
+}
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  dispatch(message, sender).then(value => reply({value}), error => reply({error:error.message}));
+  return true;
+});
