@@ -250,6 +250,9 @@ def test_lazy_sitemap_has_global_branches_and_pins_deep_search(tmp_path):
         assert initial["total"] == 1001
         assert {"/api", "/warehouse", "/api/items", "/warehouse/history"} <= groups.keys()
         assert len(initial["endpoints"]) < 50
+        complete = tree(all_paths=True)
+        assert len(complete["endpoints"]) == 1001
+        assert all(g["remaining"] == 0 for g in complete["groups"])
         branch = groups["/api/items"]["key"]
         opened = tree(branches={branch: 16})
         assert len(opened["endpoints"]) == 16
@@ -263,7 +266,7 @@ def test_lazy_sitemap_has_global_branches_and_pins_deep_search(tmp_path):
         refreshed = {g["path"]: g for g in tree()["groups"]}
         assert refreshed["/warehouse"]["latest"] > groups["/warehouse"]["latest"]
         assert refreshed["/api"]["latest"] == groups["/api"]["latest"]
-        restricted = client.post(base, headers=headers, json={}, params={
+        restricted = client.post(base, headers=headers, json={"all_paths": True}, params={
             "target": params["target"] + "/warehouse",
         }).raise_for_status().json()
         assert restricted["total"] == 2

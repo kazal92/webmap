@@ -119,9 +119,9 @@ def browser_token(path):
     token = server_settings(path).get("browser_token")
     if token is None:
         return ""
-    if not isinstance(token, str) or len(token) < 32 or token != token.strip():
+    if not isinstance(token, str) or token != token.strip():
         raise ValueError(
-            "설정의 [server] browser_token은 앞뒤 공백 없는 32자 이상의 문자열이어야 합니다."
+            "설정의 [server] browser_token은 앞뒤 공백 없는 문자열이어야 합니다."
         )
     return token
 

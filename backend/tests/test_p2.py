@@ -1,6 +1,10 @@
+import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from app.main import create_app
 from fastapi.testclient import TestClient
 
@@ -137,3 +141,86 @@ def test_server_config_browser_token_and_environment_override(tmp_path, monkeypa
             ).status_code
             == 200
         )
+
+
+@pytest.mark.parametrize("key", ["", "7"])
+def test_optional_browser_key_and_waiting_project(tmp_path, monkeypatch, key):
+    monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
+    monkeypatch.setenv("WEBMAP_SELECT_SCOPE", "1")
+    monkeypatch.setattr("app.discovery.Discovery.sites", lambda self, pid: {"origins": [ORIGIN]})
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[server]\nbrowser_token="{key}"\n[[projects]]\nid="demo"\ngori_db="fixture.db"\n'
+        'origins=["https://p0.invalid"]\n'
+    )
+    headers = {"X-Webmap-Browser-Key": key, "Origin": "chrome-extension://" + "a" * 32}
+    event = {"event_id": str(uuid4()), "sequence": 1, "kind": "SESSION_START",
+             "at": datetime.now(UTC).isoformat(), "origin": ORIGIN}
+    body = {"project": "demo", "session": str(uuid4()), "events": [event]}
+    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1",
+                    client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/v1/browser/config", headers=headers).json() == []
+        assert client.post(INGEST, json=body).status_code == 403
+        assert client.post(INGEST, headers=headers | {"Origin": "https://p0.invalid"}, json=body).status_code == 403
+        assert client.post(INGEST, headers=headers | {"X-Webmap-Browser-Key": key + "x"}, json=body).status_code == 403
+        missing = client.post(INGEST, headers=headers, json=body)
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == {"code": "browser_project_not_open", "project": "demo"}
+        assert client.post("/api/v1/gori/projects/demo/open", headers={"X-Webmap-Action": "sync"},
+                           json={"origins": [ORIGIN]}).status_code == 200
+        for _ in range(2):
+            assert client.post(INGEST, headers=headers, json=body).raise_for_status().json()["ack"] == [event["event_id"]]
+        stored = client.get(f"/api/v1/projects/demo/browser/sessions/{body['session']}/events").raise_for_status().json()
+        assert len(stored) == 1
+
+
+def test_worker_keeps_closed_project_pending_and_sends_open_project():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js 필요")
+    worker = Path(__file__).resolve().parents[2] / "browser-extension" / "worker.js"
+    checks = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const server = "http://127.0.0.1:8877";
+const state = {
+  capture: {queue: ["old", "current"].map(project => ({
+    project, server, session: project, event: {event_id: project + "-event"},
+  })), active:null, error:""},
+  connection:{server,key:""},
+};
+const seen = [];
+let oldOpen = false;
+const storage = {
+  get: async keys => Object.fromEntries([keys].flat().map(key => [key,state[key]])),
+  set: async update => Object.assign(state,update),
+};
+const context = vm.createContext({
+  chrome:{storage:{local:storage}}, AbortSignal,
+  fetch: async (url,options) => {
+    assert.equal(url,server+"/api/v1/ingest/browser/events");
+    assert.equal(options.headers["X-Webmap-Browser-Key"],"");
+    const batch=JSON.parse(options.body);
+    seen.push(batch.project);
+    if(batch.project==="old"&&!oldOpen) return {ok:false,status:404,json:async()=>({
+      detail:{code:"browser_project_not_open",project:"old"},
+    })};
+    return {ok:true,status:200,json:async()=>({ack:batch.events.map(event=>event.event_id)})};
+  },
+});
+const source = fs.readFileSync(process.argv[1],"utf8").split("function record(")[0];
+(async()=>{
+  await vm.runInContext(source+"\nflush()",context);
+  assert.deepEqual(seen,["old","current"]);
+  assert.equal(state.capture.queue.length,1);
+  assert.equal(state.capture.queue[0].project,"old");
+  assert.match(state.capture.error,/old 다시 열기/);
+  oldOpen=true;
+  await vm.runInContext("flush()",context);
+  assert.deepEqual(seen,["old","current","old"]);
+  assert.equal(state.capture.queue.length,0);
+  assert.equal(state.capture.error,"");
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+    subprocess.run([node, "-e", checks, str(worker)], check=True, timeout=10)

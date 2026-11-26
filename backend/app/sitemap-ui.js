@@ -1,8 +1,13 @@
 "use strict";
 
-const SITEMAP_DRAW_LIMIT = 16;
-const SITEMAP_INITIAL_NODES = 120;
 const SITEMAP_LIST_LIMIT = 50;
+const sitemapOrder = new Intl.Collator(undefined, {numeric:true, sensitivity:"base"});
+
+function compareSitemapItems(a, b) {
+  return sitemapOrder.compare(a.path,b.path) || a.path.localeCompare(b.path) ||
+    (a.method ?? "").localeCompare(b.method ?? "") ||
+    (a.key ?? a.canonical).localeCompare(b.key ?? b.canonical);
+}
 
 function sitemapGraphId(item) {
   return item.key ? "PATH_GROUP:" + item.key : "ENDPOINT:" + item.id;
@@ -18,11 +23,10 @@ function sitemapEndpointNode(item, level) {
 }
 
 class SitemapView {
-  constructor(panel, selectGroup, selectEndpoint, loadBranch) {
+  constructor(panel, selectGroup, selectEndpoint) {
     this.panel = panel;
     this.onGroup = selectGroup;
     this.onEndpoint = selectEndpoint;
-    this.onMore = loadBranch;
     this.reset();
   }
 
@@ -34,14 +38,12 @@ class SitemapView {
     this.additions = new Map();
     this.newEndpoints = new Set();
     this.visibleLimits = new Map();
-    this.graphRevealed = new Set();
     this.activeGroup = null;
     this.activeEndpoint = null;
     this.query = "";
     this.loaded = false;
     this.latestAdditions = 0;
     this.remote = false;
-    this.branchLimits = new Map();
     this.branchBaselines = new Map();
     this.seenBranches = new Map();
     this.remoteResults = [];
@@ -99,7 +101,6 @@ class SitemapView {
         if (endpoint.label && direct.parent) direct.label = endpoint.label + " · " + direct.path;
       }
       endpoint.parent.endpoints.push(endpoint);
-      if (this.graphRevealed.has(sitemapGraphId(endpoint))) this.revealGraphSelection(endpoint);
       const before = previous.get(endpoint.id);
       const added = trackAdditions && this.loaded && endpoint.observations > 0 && (!before || before.observations === 0);
       if (added) {
@@ -115,8 +116,8 @@ class SitemapView {
     this.latestAdditions = addedCount;
 
     for (const group of this.groups.values()) {
-      group.groups.sort((a,b) => a.path.localeCompare(b.path));
-      group.endpoints.sort((a,b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method));
+      group.groups.sort(compareSitemapItems);
+      group.endpoints.sort(compareSitemapItems);
     }
 
     if (!this.groups.has(this.activeGroup)) {
@@ -161,13 +162,10 @@ class SitemapView {
       const item = {...row,parent};
       parent.endpoints.push(item);
       this.endpoints.set(item.id,item);
-      if (this.graphRevealed.has(sitemapGraphId(item))) this.revealGraphSelection(item);
     }
-    for (const key of this.branchLimits.keys()) {
-      const group = this.groups.get(key);
-      if (group) for (const item of [...group.groups,...group.endpoints]) {
-        this.graphRevealed.add(sitemapGraphId(item));
-      }
+    for (const group of this.groups.values()) {
+      group.groups.sort(compareSitemapItems);
+      group.endpoints.sort(compareSitemapItems);
     }
     if (!this.groups.has(this.activeGroup)) {
       this.activeGroup = snapshot.groups[0]?.key ?? null;
@@ -273,9 +271,6 @@ class SitemapView {
       if (opened) this.expanded.delete(group.key);
       else this.expanded.add(group.key);
       this.render(this.query);
-      if (!opened && this.remote && group.remaining && !group.groups.length && !group.endpoints.length) {
-        this.onMore(group.key);
-      }
     };
     const button = add(row, "button");
     button.dataset.item = "group:" + group.key;
@@ -294,9 +289,6 @@ class SitemapView {
       child.className = "sitemap-children";
       this.renderPage(child, group.key + ":groups", group.groups, (target, item) => this.drawGroup(target, item));
       this.renderPage(child, group.key + ":endpoints", group.endpoints, (target, item) => this.drawEndpoint(target, item));
-      if (this.remote && group.remaining) {
-        add(child, "button", "가지 더 보기").onclick = () => this.onMore(group.key);
-      }
     }
   }
 
@@ -315,32 +307,10 @@ class SitemapView {
     button.onclick = () => this.onEndpoint(endpoint.id);
   }
 
-  revealGraphSelection(item) {
-    for (; item; item = item.parent) this.graphRevealed.add(sitemapGraphId(item));
-  }
-
   graphData(observedOnly = false) {
     const eligible = item => !observedOnly || item.observations > 0;
-    const groups = [...this.groups.values()].filter(group => group.total && eligible(group));
-    const children = new Map([[null,groups.filter(group => !group.parent)]]);
-    for (const group of groups) {
-      children.set(group.key, [...group.groups,...group.endpoints].filter(eligible));
-    }
-
-    const visible = new Set(this.graphRevealed);
-    const pending = [null];
-    let remaining = SITEMAP_INITIAL_NODES;
-    for (const key of pending) {
-      for (const item of children.get(key).slice(0,SITEMAP_DRAW_LIMIT)) {
-        visible.add(sitemapGraphId(item));
-        if (item.key) pending.push(item.key);
-        if (!--remaining) break;
-      }
-      if (!remaining) break;
-    }
-
+    const roots = [...this.groups.values()].filter(group => !group.parent && group.total && eligible(group));
     const nodes = [], edges = [];
-    let shown = 0;
     function append(node, parent) {
       nodes.push(node);
       if (parent) edges.push({
@@ -348,41 +318,27 @@ class SitemapView {
         kind:"SITEMAP_CONTAINS", verification_state:"OBSERVED", structural:true,
       });
     }
-    const draw = (key, parent, level) => {
-      const hidden = [];
-      for (const item of children.get(key)) {
-        const id = sitemapGraphId(item);
-        if (!visible.has(id)) {
-          hidden.push(id);
-          continue;
-        }
-        shown++;
-        if (item.key) {
-          const node = {
-            id, kind:item.parent ? "PATH_GROUP" : "ORIGIN", label:item.label, level,
-            caption:this.isNew(item) ? item.label + "\n새 경로" : item.label,
-            facts:{group_key:item.key},
-          };
-          append(node, parent);
-          draw(item.key, node, level + 1);
-        } else append(sitemapEndpointNode(item, level), parent);
+    const draw = (item, parent, level) => {
+      if (!item.key) {
+        append(sitemapEndpointNode(item, level), parent);
+        return;
       }
-      if (hidden.length) append({
-        id:"SITEMAP_MORE:" + key, kind:"SITEMAP_MORE", label:"더 보기 " + hidden.length + "개",
-        level, facts:{reveal:hidden.slice(0,SITEMAP_DRAW_LIMIT)},
-      }, parent);
-      else if (this.remote && key && this.groups.get(key).remaining) append({
-        id:"SITEMAP_MORE:" + key, kind:"SITEMAP_MORE", label:"가지 더 보기",
-        level, facts:{branch:key},
-      }, parent);
+      const node = {
+        id:sitemapGraphId(item), kind:item.parent ? "PATH_GROUP" : "ORIGIN", label:item.label, level,
+        caption:this.isNew(item) ? item.label + "\n새 경로" : item.label,
+        facts:{group_key:item.key},
+      };
+      append(node, parent);
+      for (const child of [...item.groups,...item.endpoints].filter(eligible).sort(compareSitemapItems)) {
+        draw(child, node, level + 1);
+      }
     };
-    draw(null, null, 0);
-    const total = [...children.values()].reduce((sum,items) => sum + items.length,0);
-    return {nodes,edges,total,shown};
+    for (const root of roots.sort(compareSitemapItems)) draw(root, null, 0);
+    return {nodes,edges,total:nodes.length};
   }
 }
 
-function sitemapGraphPositions({nodes,edges}, previous) {
+function sitemapGraphPositions({nodes,edges}) {
   const children = new Map(nodes.map(node => [node.id,[]]));
   const parents = new Set();
   for (const {source,target} of edges) {
@@ -400,25 +356,5 @@ function sitemapGraphPositions({nodes,edges}, previous) {
   }
   for (const {id} of nodes) if (!parents.has(id)) place(id);
 
-  const positions = new Map();
-  const columns = new Map();
-  for (const {id,level} of nodes) {
-    const x = level * 240;
-    if (!columns.has(x)) columns.set(x,[]);
-    const saved = previous?.get(id);
-    if (saved?.x === x) {
-      positions.set(id,saved);
-      columns.get(x).push(saved.y);
-    }
-  }
-  for (const {id,level} of nodes) {
-    if (positions.has(id)) continue;
-    const x = level * 240;
-    const occupied = columns.get(x);
-    let y = rows.get(id);
-    while (occupied.some(other => Math.abs(y - other) < spacing)) y += spacing;
-    positions.set(id,{x,y});
-    occupied.push(y);
-  }
-  return positions;
+  return new Map(nodes.map(({id,level}) => [id,{x:level * 240,y:rows.get(id)}]));
 }

@@ -36,7 +36,8 @@ p{line-height:1.55}#status,#settings-status{color:#3f5663}
       <label>Gori 실행 파일 경로 <input id="gori-exe" placeholder="비워 두면 PATH에서 찾습니다"></label>
       <label>대시보드 포트 <input id="port" type="number" min="1" max="65535" required></label>
       <label>새 요청 확인 간격 (초) <input id="interval" type="number" min="1" max="86400" placeholder="프로젝트 기본값"></label>
-      <label>Chrome 확장 등록 키 <input id="browser-key" type="password" autocomplete="off" minlength="32"></label>
+      <label>Chrome 확장 등록 키 <input id="browser-key" type="password" autocomplete="off"></label>
+      <label><span><input id="clear-browser-key" type="checkbox"> 저장한 등록 키 비우기</span></label>
       <button>저장</button>
       <p id="settings-status" role="status">저장한 설정은 다음 실행부터 적용됩니다.</p>
     </form>
@@ -117,21 +118,25 @@ byId("options").ontoggle=async()=>{
     byId("gori-exe").value=data.gori_executable;
     byId("port").value=data.port;
     byId("interval").value=data.interval??"";
-    byId("browser-key").placeholder=data.browser_key_set?"기존 키 사용 중 · 변경할 때 입력":"확장을 연결할 때 입력";
+    byId("browser-key").placeholder=data.browser_key_set?"기존 키 사용 중 · 변경할 때 입력":"선택 사항";
   }catch(error){byId("settings-status").textContent=error.message;}
 };
 byId("settings").onsubmit=async event=>{
   event.preventDefault();
   try{
+    const key=byId("browser-key").value;
     await api("/api/v1/launcher/settings",{
       gori_executable:byId("gori-exe").value.trim(),port:Number(byId("port").value),
       interval:byId("interval").value?Number(byId("interval").value):null,
-      browser_token:byId("browser-key").value,
+      browser_token:byId("clear-browser-key").checked?"":key||undefined,
     });
     byId("browser-key").value="";
+    byId("clear-browser-key").checked=false;
+    byId("browser-key").disabled=false;
     byId("settings-status").textContent="설정을 저장했습니다. 다음 실행부터 적용됩니다.";
   }catch(error){byId("settings-status").textContent=error.message;}
 };
+byId("clear-browser-key").onchange=event=>{byId("browser-key").disabled=event.target.checked;};
 void readProjects(false,new URLSearchParams(location.search).get("project")||"");
 </script>
 </html>

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 
-def test_sitemap_graph_keeps_hierarchy_and_bounds_the_initial_view():
+def test_sitemap_graph_shows_every_path_in_natural_order():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js 필요")
@@ -49,23 +49,17 @@ assert(initial.edges.every(edge => positions.get(edge.source).x < positions.get(
 const many = Array.from({length:1001}, (_,i) =>
   endpoint(i+10, '/api/group-'+String(Math.floor(i/20)).padStart(3,'0')+'/child-'+i));
 tree.update({origins:[origin],endpoints:[...many,endpoint(3,'/login')]});
-const preview = tree.graphData();
-assert(preview.shown <= 120);
-assert(preview.total > 1000);
-const more = preview.nodes.find(item => item.kind === 'SITEMAP_MORE');
-assert(more.facts.reveal.length > 0);
-for (const id of more.facts.reveal) tree.graphRevealed.add(id);
-let expanded = tree.graphData();
-assert(expanded.shown > preview.shown);
-assert(preview.nodes.filter(item => item.kind !== 'SITEMAP_MORE').every(item =>
-  expanded.nodes.some(added => item.id === added.id)));
-const hidden = many.at(-1);
-assert(!expanded.nodes.some(item => item.id === 'ENDPOINT:'+hidden.id));
-tree.revealGraphSelection(tree.endpoints.get(hidden.id));
-expanded = tree.graphData();
-assert(expanded.edges.some(edge => edge.target === 'ENDPOINT:'+hidden.id));
-const fitted = sitemapGraphPositions(preview);
-const extended = sitemapGraphPositions(expanded,fitted);
-assert([...fitted].every(([id,position]) => !extended.has(id) || extended.get(id) === position));
+const full = tree.graphData();
+assert.equal(full.nodes.filter(item => item.kind === 'ENDPOINT').length,1002);
+assert(full.edges.some(edge => edge.target === 'ENDPOINT:'+many.at(-1).id));
+assert(!full.nodes.some(item => item.kind === 'SITEMAP_MORE'));
+const orders = [endpoint(3,'/orders/10'),endpoint(1,'/orders/2'),
+  {...endpoint(2,'/orders/2'),method:'POST'},endpoint(4,'/users/1')];
+tree.update({origins:[origin],endpoints:orders});
+const before = sitemapGraphPositions(tree.graphData());
+tree.update({origins:[origin],endpoints:[...orders,endpoint(5,'/orders/3')]});
+const after = sitemapGraphPositions(tree.graphData());
+assert.deepEqual([1,2,5,3,4].sort((a,b)=>after.get('ENDPOINT:'+a).y - after.get('ENDPOINT:'+b).y),[1,2,5,3,4]);
+assert(after.get('ENDPOINT:3').y > before.get('ENDPOINT:3').y);
 """
     subprocess.run([node, "-e", checks, str(script)], check=True, timeout=10)

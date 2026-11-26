@@ -142,10 +142,10 @@ def router(project, projects, display, token):
     api = APIRouter()
 
     def extension(request: Request):
-        supplied = request.headers.get("x-webmap-browser-key", "")
+        supplied = request.headers.get("x-webmap-browser-key")
         sender = request.headers.get("origin")
         if (
-            len(token) < 32
+            supplied is None
             or not hmac.compare_digest(token.encode(), supplied.encode())
             or (
                 sender is not None
@@ -178,7 +178,10 @@ def router(project, projects, display, token):
             batch = Batch.model_validate_json(buffer)
         except ValidationError:
             raise HTTPException(422, "브라우저 이벤트 형식 오류") from None
-        return await _persist(project(batch.project), batch)
+        item = projects.get(batch.project)
+        if item is None:
+            raise HTTPException(404, {"code": "browser_project_not_open", "project": batch.project})
+        return await _persist(item, batch)
 
     @api.get("/api/v1/projects/{pid}/browser/sessions")
     def sessions(pid: str, offset: int = Query(0, ge=0)):

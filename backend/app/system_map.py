@@ -760,6 +760,7 @@ def overview(p, query="", session=None, paths=None, target=None):
 
 class SitemapTreeQuery(BaseModel):
     branches: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
+    all_paths: bool = False
     selected: int | str | None = None
     group: str | None = None
     q: str = Field(default="", max_length=200)

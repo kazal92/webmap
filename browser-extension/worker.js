@@ -51,18 +51,38 @@ function append(state, active, kind, fields = {}) {
 async function flush() {
   if (sending) return;
   sending = true;
+  const blockedProjects = new Set();
   try {
     while (true) {
       const { capture, connection } = await storage.get(["capture", "connection"]);
-      const first = capture?.queue[0];
-      if (!first || !connection?.key) return;
-      const batch = capture.queue.filter(x => x.session === first.session).slice(0, 20);
+      if (!capture || typeof connection?.key !== "string") return;
+      const first = capture.queue.find(item => !blockedProjects.has(item.project));
+      if (!first) {
+        if (blockedProjects.size) await mutate(s => {
+          const waiting = s.queue.filter(item => blockedProjects.has(item.project));
+          const names = [...new Set(waiting.map(item => item.project))].join(", ");
+          s.error = `프로젝트 ${names} 다시 열기 · 기존 대기 기록 ${waiting.length}건 보관 중`;
+        });
+        return;
+      }
+      const batch = capture.queue.filter(x =>
+        x.server === first.server && x.project === first.project && x.session === first.session
+      ).slice(0, 20);
       const response = await fetch(first.server + "/api/v1/ingest/browser/events", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Webmap-Browser-Key": connection.key },
         body: JSON.stringify({ project: first.project, session: first.session, events: batch.map(x => x.event) }),
         signal: AbortSignal.timeout(3000)
       });
+      if (response.status === 404) {
+        const body = await response.json().catch(() => null);
+        if (body?.detail?.code === "browser_project_not_open" && body.detail.project === first.project) {
+          blockedProjects.add(first.project);
+          continue;
+        }
+        throw new Error("수신 경로를 찾지 못했습니다. 대시보드 주소와 서버 버전을 확인하세요.");
+      }
+      if (response.status === 403) throw new Error("서버와 확장의 등록 키를 확인하세요.");
       if (!response.ok) throw new Error("수신 서버 응답 " + response.status);
       const { ack } = await response.json();
       if (!Array.isArray(ack) || batch.some(x => !ack.includes(x.event.event_id))) {
@@ -138,13 +158,15 @@ chrome.webRequest.onErrorOccurred.addListener(d => response(d, "error"), filter)
 chrome.webRequest.onBeforeRedirect.addListener(d => response(d, "redirect"), filter);
 
 async function configuration(connection) {
-  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(connection.server) || connection.key.length < 32) {
-    throw new Error("로컬 주소와 등록 키를 확인하세요.");
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(connection.server) || typeof connection.key !== "string") {
+    throw new Error("대시보드의 로컬 주소를 확인하세요.");
   }
   const response = await fetch(connection.server + "/api/v1/browser/config", {
     headers: { "X-Webmap-Browser-Key": connection.key }, signal: AbortSignal.timeout(3000)
   });
-  if (!response.ok) throw new Error("서버 연결 또는 등록 키 오류");
+  if (response.status === 403) throw new Error("서버와 확장의 등록 키를 확인하세요.");
+  if (response.status === 404) throw new Error("확장 연결 경로를 찾지 못했습니다. 대시보드 주소와 서버 버전을 확인하세요.");
+  if (!response.ok) throw new Error("대시보드 연결 오류 " + response.status);
   return response.json();
 }
 
@@ -167,7 +189,7 @@ async function message(msg, sender) {
     const { capture } = await storage.get("capture");
     if (capture?.active || capture?.queue.length) {
       const { connection } = await storage.get("connection");
-      if (connection?.server !== msg.connection.server || connection?.key !== msg.connection.key) {
+      if (connection?.server !== msg.connection.server) {
         throw new Error("현재 탐색과 대기 기록을 먼저 전송하세요.");
       }
     }

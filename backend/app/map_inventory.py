@@ -177,8 +177,12 @@ def sitemap_tree(p, paths, target, request):
         for child in visible_groups:
             walk(child, depth + 1)
 
-    for root in roots:
-        walk(root, 0)
+    if request.all_paths:
+        output_groups = [dict(group, remaining=0) for group in groups.values()]
+        output_rows = rows
+    else:
+        for root in roots:
+            walk(root, 0)
 
     term = request.q.strip().casefold()
     found = [

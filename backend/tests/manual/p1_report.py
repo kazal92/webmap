@@ -422,18 +422,42 @@ def sitemap_results():
     )
 
 
+def browser_connection_results():
+    rows = []
+    for label, filename, key_length in (
+        ("빈 등록 키", "p2-no-key-result.json", 0),
+        ("한 자리 등록 키", "p2-short-key-result.json", 1),
+    ):
+        path = ROOT / ".p2-local" / filename
+        if not path.exists():
+            continue
+        result = json.loads(path.read_text(encoding="utf-8"))
+        passed = (result["keyLength"] == key_length and result["blockedProjectRetained"]
+                  and result["openProjectDelivered"])
+        rows.append((
+            label, "연결 후 닫힌 프로젝트 기록 보관 및 현재 프로젝트 전송",
+            "이전 기록 보관 · 현재 기록 전송" if passed else "확인 필요",
+            "통과" if passed else "실패",
+        ))
+    if not rows:
+        return ""
+    return "<h2>Chrome 확장 연결과 대기 기록</h2>" + table(["시험", "기대값", "실제값", "판정"], rows)
+
+
 def route_tree_results():
     path = ROOT / ".p2-local/tree-result.json"
     if not path.exists():
         return ""
     r = json.loads(path.read_text())
+    if not r.get("allPaths"):
+        return "<h2>실행 화면의 대형 경로 지도</h2><p>전체 경로 표시 시험 결과를 기다리는 중입니다.</p>"
     rows = [
-        ("실행 화면의 전체 지도", "1,000개 이상에서 상위 가지 표시",
+        ("실행 화면의 전체 지도", "1,000개 이상 경로를 처음부터 전체 표시",
          f"전체 {r['endpoints']}개 · 처음 표시한 API {r['initial']}개",
-         r["launchSelection"] and r["boundedTree"] and r["endpoints"] >= 1000),
-        ("가지 펼치기와 전체 검색", "하위 항목 추가 로드 및 깊은 API 선택",
-         "가지 더 보기 · /inventory/1000 선택", r["branchPaging"] and r["globalSearch"]),
-        ("접힌 가지의 신규 표시", "새 경로 표시 및 현재 상세·확대 유지",
+         r["launchSelection"] and r["allPaths"] and r["endpoints"] == r["initial"] >= 1000),
+        ("경로 정렬과 전체 검색", "2 → 3 → 10 정렬 및 깊은 API 선택",
+         "2 → 3 → 10 · /inventory/1000 선택", r["naturalOrder"] and r["globalSearch"]),
+        ("새 경로 표시", "새 경로 표시 및 현재 상세·확대 유지",
          "/warehouse/history에 새 경로 표시 · 기존 선택 유지", r["newBranch"] and r["viewportPreserved"]),
         ("기존 API 재호출", "그래프를 유지하며 HTTP 근거만 갱신",
          "같은 그래프에서 요청 근거 갱신", r["repeatPreserved"]),
@@ -534,6 +558,7 @@ def run():
 <h1>Pentest Map 테스트 결과</h1>"""
         doc += f"<p>실행 시각 {datetime.now().astimezone().isoformat(timespec='seconds')} · 자동 테스트 {passed}/{len(results)} 통과 · 전체 판정 <b>{'통과' if ok else '확인 필요'}</b></p>"
         doc += p2_results()
+        doc += browser_connection_results()
         doc += p3_results()
         doc += p4_results()
         doc += p5_results()

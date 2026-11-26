@@ -31,7 +31,7 @@ class LauncherOptions(BaseModel):
     port: int = Field(ge=1, le=65535)
     interval: int | None = Field(default=None, ge=1, le=86400)
     gori_executable: str = Field(default="", max_length=1024)
-    browser_token: str = Field(default="", max_length=1024)
+    browser_token: str | None = None
 
 
 def create_app(config=None, *, automatic=True):
@@ -210,11 +210,9 @@ def create_app(config=None, *, automatic=True):
         exe = Path(body.gori_executable) if body.gori_executable else None
         if exe and (not exe.is_absolute() or not exe.is_file()):
             raise HTTPException(422, "Gori 실행 파일의 절대 경로를 입력하세요.")
-        if body.browser_token and (
-            len(body.browser_token) < 32 or body.browser_token != body.browser_token.strip()
-        ):
-            raise HTTPException(422, "확장 등록 키는 앞뒤 공백 없이 32자 이상이어야 합니다.")
-        if not body.browser_token:
+        if body.browser_token is not None and body.browser_token != body.browser_token.strip():
+            raise HTTPException(422, "확장 등록 키의 앞뒤 공백을 지워 주세요.")
+        if body.browser_token is None:
             values.pop("browser_token")
         async with discovery_lock:
             try:

@@ -43,8 +43,7 @@ function add(parent,tag,text){
   parent.append(node);
   return node;
 }
-const sitemap=new SitemapView(el("sitemap-tree"), openSitemapGroup, id=>show(()=>openSitemapEndpoint(id)),
-  key=>show(()=>loadSitemapBranch(key)));
+const sitemap=new SitemapView(el("sitemap-tree"), openSitemapGroup, id=>show(()=>openSitemapEndpoint(id)));
 const cards=new CardMapView(el("card-viewport"), inspectCard, inspectCardConnection);
 const parameterLocations={path:"경로",query:"쿼리",json:"본문(JSON)",form:"본문(폼)",multipart:"본문(멀티파트)",
   headers:"헤더",cookies:"쿠키"};
@@ -532,14 +531,6 @@ function usingSitemap(){
 function usingRemoteSitemap(){
   return usingSitemap() && (selectionMode || el("sitemap-js").checked);
 }
-function loadSitemapBranch(key){
-  const group=sitemap.groups.get(key);
-  if(!group || !sitemap.remote) return;
-  const visible=group.groups.length+group.endpoints.length;
-  sitemap.branchLimits.set(key,Math.max(visible,sitemap.branchLimits.get(key)||0)+SITEMAP_DRAW_LIMIT);
-  sitemap.revealGraphSelection(group);
-  return refresh(true);
-}
 function inspectSitemapReference(item){
   clearEvidence();
   const panel=el("evidence");
@@ -585,7 +576,6 @@ function switchToSitemap(){
 function markSitemapItem(item, changed){
   const id=sitemapGraphId(item);
   const visible=el("category").value!=="observed" || item.observations>0;
-  if(visible) sitemap.revealGraphSelection(item);
   if(changed){
     drawTree();
     drawGraph();
@@ -681,7 +671,7 @@ function drawGraph(preserve=false){
   el("graph-legend").hidden=inventory;
   display=nextDisplay;
   el("graph-scope").textContent=inventory
-    ? display.total?"경로 노드 "+display.shown+" / "+display.total+"개 표시":""
+    ? display.total?"전체 경로 · "+display.total+"개 노드":""
     : compact?"선택한 세션의 화면·동작·요청":"상세 근거 표시";
   drawPageControls();
   if(typeof cytoscape!=="function"){
@@ -693,12 +683,12 @@ function drawGraph(preserve=false){
     return;
   }
   const compactLayers={FEATURE:0,PAGE:1,UI_ACTION:2,ENDPOINT:3,BROWSER_REQUEST:3};
-  const positions=inventory?sitemapGraphPositions(display,viewport?.positions):viewport?.positions;
+  const positions=inventory?sitemapGraphPositions(display):viewport?.positions;
   const offsets=new Map();
   const occupied=new Set(display.nodes.map(n=>positions?.get(n.id)).filter(Boolean)
     .map(pos=>pos.x+":"+pos.y));
   graph=cytoscape({
-    container:el("graph"),minZoom:.15,maxZoom:2,
+    container:el("graph"),minZoom:inventory?.00001:.15,maxZoom:2,autoungrabify:inventory,
     elements:[
       ...display.nodes.map(n=>{
         let position=positions?.get(n.id);
@@ -711,8 +701,7 @@ function drawGraph(preserve=false){
           offsets.set(row,column+1);
         }
         return {group:"nodes",data:{id:n.id,label:n.label,caption:n.caption||n.label,kind:n.kind,
-          multiline:(n.caption||"").includes("\n")},position,
-          selectable:n.kind!=="SITEMAP_MORE"};
+          multiline:(n.caption||"").includes("\n")},position};
       }),
       ...display.edges.map(e=>({group:"edges",data:{...e,label:edgeLabels[e.kind]||""}}))
     ],
@@ -722,7 +711,6 @@ function drawGraph(preserve=false){
         "background-color":"#e4eff3","border-width":1,"border-color":"#658899","width":190,"height":38,"shape":"round-rectangle","font-size":13,"color":"#173044"}},
       {selector:'node[kind="PATH_GROUP"],node[kind="ORIGIN"]',style:{"background-color":"#e3eaf7","border-color":"#6784ac"}},
       {selector:'node[kind="ENDPOINT"]',style:{"background-color":"#dbf0df","border-color":"#4e8761"}},
-      {selector:'node[kind="SITEMAP_MORE"]',style:{"background-color":"#f5f8fc","border-color":"#8196ad","border-style":"dashed"}},
       {selector:"node[?multiline]",style:{"text-wrap":"wrap","height":54}},
       {selector:'node[kind="JS_ASSET"],node[kind="JS_FUNCTION"],node[kind="PATH_CANDIDATE"]',style:{"background-color":"#eee9f9","border-color":"#7e68a8"}},
       {selector:'node[kind="FLOW_CANDIDATE"]',style:{"background-color":"#fff3db","border-color":"#ba8a37"}},
@@ -735,20 +723,23 @@ function drawGraph(preserve=false){
     ]
   });
   if(viewport){
-    graph.viewport({zoom:viewport.zoom,pan:viewport.pan});
+    const pan={...viewport.pan};
+    if(inventory){
+      const anchor=viewport.selected.find(id=>viewport.positions.has(id)&&positions.has(id))
+        ?? display.nodes.find(node=>node.kind==="ORIGIN"&&viewport.positions.has(node.id))?.id;
+      if(anchor){
+        const before=viewport.positions.get(anchor), after=positions.get(anchor);
+        pan.x+=(before.x-after.x)*viewport.zoom;
+        pan.y+=(before.y-after.y)*viewport.zoom;
+      }
+    }
+    graph.viewport({zoom:viewport.zoom,pan});
     for(const id of viewport.selected) graph.getElementById(id).select();
   }
   graph.on("tap","node",e=>{
     const node=display.nodes.find(n=>n.id===e.target.id());
     if(inventory){
-      if(node.kind==="SITEMAP_MORE"){
-        if(node.facts.branch){
-          void show(()=>loadSitemapBranch(node.facts.branch));
-          return;
-        }
-        for(const id of node.facts.reveal) sitemap.graphRevealed.add(id);
-        drawGraph(true);
-      }else if(node.facts.group_key) openSitemapGroup(node.facts.group_key);
+      if(node.facts.group_key) openSitemapGroup(node.facts.group_key);
       else void show(()=>openSitemapEndpoint(node.facts.endpoint_id));
     }else inspect(dataset.nodes.find(n=>n.id===node.id)||node);
   });
@@ -846,7 +837,7 @@ async function refresh(preserve=false, pin=sitemap.activeEndpoint){
     ? request(withTarget(root+"/map/sitemap/tree"),{
       method:"POST",headers:{"X-Webmap-Action":"sync","Content-Type":"application/json"},
       body:JSON.stringify({
-        branches:Object.fromEntries(sitemap.branchLimits),selected:pin,group:sitemap.activeGroup,
+        all_paths:true,selected:pin,
         q:query.get("q"),search_limit:pathSearchLimit,javascript:el("sitemap-js").checked,
         observed:el("category").value==="observed",
       }),

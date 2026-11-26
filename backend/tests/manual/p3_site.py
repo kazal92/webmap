@@ -180,7 +180,7 @@ reconcile=2
                     conn.close()
 
             with ThreadPoolExecutor(max_workers=12) as pool:
-                list(pool.map(seed, ["/warehouse/history/old"] + [
+                list(pool.map(seed, ["/warehouse/history/2", "/warehouse/history/10"] + [
                     f"/inventory/{i:04}" for i in range(1, 1001)
                 ]))
         uv(create_app(config), ui_port)

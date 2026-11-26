@@ -153,7 +153,9 @@ async function json(url) {
     await click("#spa");
     await until(async()=> {const rows=await events(); return rows.some(e=>e.kind==="SPA_NAVIGATION") && rows.some(e=>e.kind==="CLICK" && e.label==="탭 이동");},"SPA 이벤트");
     const beforeOutside=(await events()).length;
-    await shop("Page.navigate",{url:"http://localhost:8766/shop"});
+    const outsideUrl=new URL("/shop",base);
+    outsideUrl.hostname="localhost";
+    await shop("Page.navigate",{url:outsideUrl.href});
     await until(()=>evaluate(shop,"location.hostname==='localhost' && document.querySelector('#list')?.isConnected"));
     await click("#list");
     await until(()=>evaluate(shop,"!document.querySelector('#detail').disabled"),"목록 요청 응답");
@@ -171,12 +173,28 @@ async function json(url) {
     assert.equal((await events()).length,final.length);
     await cdp.call("Target.activateTarget",{targetId:dashboard.targetId});
     await until(()=>evaluate(board,"document.querySelector('#events')?.textContent.includes('목록 열기') && document.querySelector('#events').textContent.includes('상품 상세')"));
+    const pending={
+      project:"closed-fixture",server:base,session:crypto.randomUUID(),
+      event:{event_id:crypto.randomUUID(),sequence:1,kind:"SESSION_START",
+        at:new Date().toISOString(),origin:cfg[0].origins[0]}
+    };
+    await evaluate(popup,`chrome.storage.local.get("capture").then(({capture})=>
+      chrome.storage.local.set({capture:{...capture,queue:[${JSON.stringify(pending)}]}}))`);
+    await rpc({type:"start",tab,project:"shop",origin:cfg[0].origins[0],feature:"상품 조회",role:"member"});
+    const reopened=await evaluate(popup,"chrome.storage.local.get('capture').then(({capture})=>capture.active.session)");
+    await until(async()=>{
+      const response=await fetch(baseSession+"/"+reopened+"/events");
+      return response.ok && (await response.json()).length>=2;
+    },"닫힌 프로젝트 기록이 있어도 새 세션 전송");
+    await until(()=>evaluate(popup,"chrome.storage.local.get('capture').then(({capture})=>capture.queue.length===1 && capture.queue[0].project==='closed-fixture' && capture.error.includes('다시 열기'))"),"닫힌 프로젝트 기록 보관");
+    await rpc({type:"stop"});
     const result = {
       measuredAt:new Date().toISOString(), browser:Browser, platform:await evaluate(shop,"navigator.platform"), session:current,
       expected:"화면·클릭·요청·응답·모달·JS 로드, 재전송 중복 0, 범위 밖 및 종료 후 0",
       clicks:items.filter(e=>e.label).map(e=>e.label), events:final.length,
       retriesChecked:queue.length, duplicateEvents:0, missingEvents:0, outsideEvents:0, afterStopEvents:0,
-      sensitiveMarkers:0, iframe:true, redirect:true, pause:true, modal:"상품 상세", chunk:"/detail-chunk.js", dashboard:true
+      sensitiveMarkers:0, iframe:true, redirect:true, pause:true, modal:"상품 상세", chunk:"/detail-chunk.js", dashboard:true,
+      keyLength:key.length,blockedProjectRetained:true,openProjectDelivered:true
     };
     assert.match(result.platform,/Linux/);
     fs.writeFileSync(local+"/p2-result.json",JSON.stringify(result,null,2));

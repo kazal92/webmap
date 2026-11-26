@@ -239,4 +239,9 @@ def test_launcher_options_persist_without_exposing_browser_key(tmp_path, monkeyp
         assert c.post(path, headers=headers, json={"port": 8851, "interval": 60}).status_code == 200
         assert options(config, 8877)["browser_token"] == key
         assert options(config, 8877)["port"] == 8851
+        assert c.post(path, headers=headers, json={"port": 8851, "browser_token": "7"}).status_code == 200
+        assert options(config, 8877)["browser_token"] == "7"
+        assert c.post(path, headers=headers, json={"port": 8851, "browser_token": ""}).status_code == 200
+        assert options(config, 8877)["browser_token"] == ""
+        assert c.get(path).json()["browser_key_set"] is False
         assert config.read_text(encoding="utf-8") == original

@@ -6,6 +6,10 @@ const site = process.env.WEBMAP_DEMO_SITE || "http://127.0.0.1:8767";
 const debug = process.env.WEBMAP_DEMO_DEBUG || "http://127.0.0.1:9231";
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const pathPositionKept = `(()=>{
+  const current=graph.$(':selected').first().renderedPosition();
+  return Math.hypot(current.x-window.pathPosition.x,current.y-window.pathPosition.y)<0.01;
+})()`;
 
 async function until(fn, subject = "조건") {
   for (let i = 0; i < 100; i++) {
@@ -178,7 +182,7 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
   await board("[...document.querySelectorAll('#sitemap-tree .sitemap-leaf')].find(b=>b.textContent.includes('GET /api/items')).click()");
   await until(()=>board("document.querySelector('#evidence code')?.textContent.endsWith('/api/items')"),"첫 API 선택");
   const initialNew=await board("sitemap.additions.get([...sitemap.groups.values()].find(g=>g.path==='/api/catalog').key)||0");
-  const context=await board("window.keptPanel=document.querySelector('#evidence strong'); void graph.viewport({zoom:0.85,pan:{x:62,y:71}}); graph.$(':selected').first().id()");
+  const context=await board("window.keptPanel=document.querySelector('#evidence strong'); void graph.viewport({zoom:0.85,pan:{x:62,y:71}}); window.pathPosition=graph.$(':selected').first().renderedPosition(); graph.$(':selected').first().id()");
   assert(context);
   const run=await evalIn(page,`(async()=>{
     await fetch('/api/items',{cache:'no-store'});
@@ -198,7 +202,7 @@ async function exerciseSitemap({Browser, cdp, attach, evalIn, page}) {
       status:document.querySelector('#activity-summary').textContent,detail:document.querySelector('#evidence').textContent.slice(0,250)})`);
     throw Error(error.message+" · "+JSON.stringify(snapshot));
   }
-  assert(await board("window.keptPanel===document.querySelector('#evidence strong') && graph.zoom()===0.85 && graph.pan().x===62 && graph.pan().y===71 && graph.$(':selected').first().id()==="+JSON.stringify(context)));
+  assert(await board(`window.keptPanel===document.querySelector('#evidence strong') && graph.zoom()===0.85 && ${pathPositionKept} && graph.$(':selected').first().id()===${JSON.stringify(context)}`));
   assert(await board("!graph.nodes().some(n=>['FLOW_OBSERVATION','PARAMETER'].includes(n.data('kind')))"));
   assert(await board("[...document.querySelectorAll('#sitemap-tree button[data-path]')].find(b=>b.dataset.path==='/api/catalog').previousElementSibling.getAttribute('aria-expanded')==='false'"));
 
@@ -242,26 +246,31 @@ async function exerciseTree({Browser,cdp,attach,evalIn,page}) {
   await board("document.querySelector('#site-summary-list button').click()");
   await until(()=>board("sitemap.loaded && !document.querySelector('#map-workspace').hidden"),"사이트 지도 열기");
   await board("document.querySelector('#graph-mode').value='feature';document.querySelector('#graph-mode').dispatchEvent(new Event('change'))");
-  await until(()=>board("sitemap.remote && ['/inventory','/warehouse','/warehouse/history'].every(path=>[...sitemap.groups.values()].some(g=>g.path===path))"),"전체 가지 표시");
-  const initial=await board("sitemap.endpoints.size");
-  assert(initial<50 && await board("graph.nodes().length < 120"));
+  await until(()=>board("sitemap.remote && sitemap.endpoints.size>=1002 && ['/inventory','/warehouse','/warehouse/history'].every(path=>[...sitemap.groups.values()].some(g=>g.path===path))"),"처음부터 모든 하위 경로 표시");
   const endpoints=await board("[...sitemap.groups.values()].find(group=>!group.parent).total");
-  const firstBranch=await board("[...sitemap.endpoints.values()].filter(e=>e.path.startsWith('/inventory/')).length");
-  await board("const inventoryGroup=[...sitemap.groups.values()].find(g=>g.path==='/inventory');void graph.getElementById('SITEMAP_MORE:'+inventoryGroup.key).emit('tap')");
-  await until(()=>board("[...sitemap.endpoints.values()].filter(e=>e.path.startsWith('/inventory/')).length>"+firstBranch),"가지 더 보기");
+  const initial=await board("graph.nodes().filter(node=>node.data('kind')==='ENDPOINT').length");
+  assert.equal(initial,endpoints);
+  assert(await board(`graph.nodes().every(node=>{
+    const {x,y}=node.renderedPosition();
+    return node.data('kind')!=='SITEMAP_MORE' && x>=0 && x<=graph.width() && y>=0 && y<=graph.height();
+  })`));
+  const historyOrder=()=>board(`graph.nodes().filter(node=>node.data('label').startsWith('GET /warehouse/history/'))
+    .sort((a,b)=>a.position('y')-b.position('y')).map(node=>node.data('label').split('/').at(-1))`);
+  assert.deepEqual(await historyOrder(),["2","10"]);
 
   const search=path=>board(`document.querySelector('#search').value=${JSON.stringify(path)};document.querySelector('#search').dispatchEvent(new Event('input'))`);
   await search("/inventory/1000");
   await until(()=>board("document.querySelector('#path-search-results .sitemap-leaf')?.textContent.includes('/inventory/1000')"),"전체 경로 검색");
   await board("document.querySelector('#path-search-results .sitemap-leaf').click()");
   await until(()=>board("graph.$(':selected').first().data('label')==='GET /inventory/1000' && document.querySelector('#evidence code')?.textContent.endsWith('/inventory/1000')"),"검색 경로와 근거 선택");
-  await board("void graph.viewport({zoom:0.85,pan:{x:62,y:71}});window.heldEvidence=document.querySelector('#evidence strong');void (window.heldGraph=graph)");
+  await board("void graph.zoom(0.85);void graph.center(graph.$(':selected'));window.pathPosition=graph.$(':selected').first().renderedPosition();window.pathModelRow=graph.$(':selected').first().position('y');window.heldEvidence=document.querySelector('#evidence strong');void (window.heldGraph=graph)");
   assert(await evalIn(page,"fetch('/inventory/1000',{cache:'no-store'}).then(r=>r.ok)"));
   await until(()=>board("[...document.querySelectorAll('#evidence dt')].some(n=>n.textContent==='HTTP 관찰 건수' && n.nextElementSibling.textContent==='2')"),"기존 API 재호출 근거 갱신");
   assert(await board("window.heldGraph===graph"));
-  assert(await evalIn(page,"fetch('/warehouse/history/new').then(r=>r.ok)"));
-  await until(()=>board("graph.nodes().some(n=>n.data('label')==='/warehouse/history' && n.data('caption').includes('새 경로'))"),"접힌 가지의 새 경로 갱신");
-  assert(await board("!sitemap.expanded.has([...sitemap.groups.values()].find(g=>g.path==='/warehouse/history').key) && graph.zoom()===0.85 && graph.pan().x===62 && graph.pan().y===71 && graph.$(':selected').first().data('label')==='GET /inventory/1000' && window.heldEvidence===document.querySelector('#evidence strong')"));
+  assert(await evalIn(page,"Promise.all([fetch('/warehouse/history/3'),fetch('/inventory/0000')]).then(rs=>rs.every(r=>r.ok))"));
+  await until(()=>board("graph.nodes().some(n=>n.data('label')==='/warehouse/history' && n.data('caption').includes('새 경로')) && graph.nodes().some(n=>n.data('label')==='GET /inventory/0000')"),"새 경로 갱신");
+  assert.deepEqual(await historyOrder(),["2","3","10"]);
+  assert(await board(`graph.zoom()===0.85 && ${pathPositionKept} && graph.$(':selected').first().position('y')!==window.pathModelRow && graph.$(':selected').first().data('label')==='GET /inventory/1000' && window.heldEvidence===document.querySelector('#evidence strong')`));
 
   assert(await evalIn(page,"fetch('/detail-chunk.js').then(r=>r.ok)"));
   await board("document.querySelector('#sitemap-js').click()");
@@ -271,8 +280,8 @@ async function exerciseTree({Browser,cdp,attach,evalIn,page}) {
   await until(()=>board("graph.$(':selected').first().data('kind')==='PATH_CANDIDATE' && ['JS 호출식 확인','exportItems','detail-chunk.js','프로젝트 HTTP 미관찰'].every(text=>document.querySelector('#evidence').textContent.includes(text))"),"지도에서 JS 함수 근거 열기");
   await board("document.querySelector('#sitemap-js').click()");
   await until(()=>board("!graph.nodes().some(n=>n.data('kind')==='PATH_CANDIDATE')"),"JS 참조 표시 해제");
-  return {browser:Browser,endpoints,initial,launchSelection:true,boundedTree:true,
-    branchPaging:true, globalSearch:true, newBranch:true, viewportPreserved:true, repeatPreserved:true, javascriptEvidence:true};
+  return {browser:Browser,endpoints,initial,launchSelection:true,allPaths:true,
+    naturalOrder:true,globalSearch:true,newBranch:true,viewportPreserved:true,repeatPreserved:true,javascriptEvidence:true};
 }
 
 (async () => {
@@ -412,12 +421,12 @@ async function exerciseTree({Browser,cdp,attach,evalIn,page}) {
       await until(()=>evalIn(view,"!!graph?.nodes().filter(n=>n.data('kind')==='ENDPOINT' && n.data('label')==='GET /api/items').length"));
       await evalIn(view,"focus(graph.nodes().filter(n=>n.data('kind')==='ENDPOINT' && n.data('label')==='GET /api/items').first().id())");
       await until(()=>evalIn(view,"document.querySelector('#evidence').textContent.includes('HTTP 관찰 건수')"));
-      await evalIn(view,"window.heldEvidence=document.querySelector('#evidence strong'); void graph.viewport({zoom:0.9,pan:{x:44,y:66}})");
+      await evalIn(view,"window.heldEvidence=document.querySelector('#evidence strong'); void graph.viewport({zoom:0.9,pan:{x:44,y:66}});window.pathPosition=graph.$(':selected').first().renderedPosition()");
       await evalIn(page,"(async()=>{for(let i=0;i<15;i++) await fetch('/api/items',{cache:'no-store'});return (await fetch('/api/items/latest',{cache:'no-store'})).ok})()");
       const recent=await until(async()=>{const r=await json(prefix+"/activity");return r.requests[0]?.path==="/api/items/latest"&&r;}, "최신 Flow 자동 동기화");
       assert.equal(recent.requests.find(r=>r.path==="/api/items").observations,16);
       await until(()=>evalIn(view,"document.querySelector('#activity-list button strong')?.textContent==='GET /api/items/latest' && [...document.querySelectorAll('#evidence dt')].some(n=>n.textContent==='HTTP 관찰 건수'&&n.nextElementSibling.textContent==='16')"),"실시간 목록 및 관찰 건수");
-      assert(await evalIn(view,"window.heldEvidence===document.querySelector('#evidence strong') && graph.zoom()===0.9 && graph.pan().x===44 && graph.pan().y===66 && graph.$(':selected').first().data('label')==='GET /api/items' && graph.nodes().some(n=>n.data('label')==='GET /api/items/latest')"));
+      assert(await evalIn(view,`window.heldEvidence===document.querySelector('#evidence strong') && graph.zoom()===0.9 && ${pathPositionKept} && graph.$(':selected').first().data('label')==='GET /api/items' && graph.nodes().some(n=>n.data('label')==='GET /api/items/latest')`));
       await evalIn(view,"document.querySelector('#session').value="+JSON.stringify(sid)+"; document.querySelector('#session').dispatchEvent(new Event('change'))");
       await until(()=>evalIn(view,"graph.nodes().some(n=>n.data('kind')==='UI_ACTION')"),"탐색 세션 그래프 복귀");
       await evalIn(view,"document.querySelector('#activity-list button').click()");
