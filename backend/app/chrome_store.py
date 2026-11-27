@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from threading import Lock
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 from .chrome_analysis import DYNAMIC, observed_route_path
 from .javascript import sha
@@ -29,10 +30,14 @@ MEMO_SECRET_FIELD = re.compile(
     r"""(?i)\b(?:authorization|set-cookie|cookie|password|api[_-]?key|(?:access[_-]?)?token|client[_-]?secret)["']?\s*[:=]\s*\S"""
 )
 MEMO_QUERY = re.compile(r"[?&][\w%-]+=[^\s]+")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS chrome_sites (
-    id TEXT PRIMARY KEY, origin TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL DEFAULT 0
-);
+DEFAULT_PROJECT = "legacy"
+SITE_COLUMNS = """(
+    id TEXT PRIMARY KEY, origin TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+    project TEXT NOT NULL REFERENCES chrome_projects(id), UNIQUE(project,origin)
+)"""
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS chrome_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS chrome_sites {SITE_COLUMNS};
 CREATE TABLE IF NOT EXISTS chrome_routes (
     id TEXT PRIMARY KEY, site TEXT NOT NULL REFERENCES chrome_sites(id),
     path TEXT NOT NULL, method TEXT NOT NULL, last_seen TEXT,
@@ -82,17 +87,17 @@ def archived_path(path):
     return "/".join(segments) or "/"
 
 
-def archive_site_id(scope):
-    return sha(scope)
+def archive_site_id(scope, project=DEFAULT_PROJECT):
+    return sha(scope if project == DEFAULT_PROJECT else project + "\n" + scope)
 
 
 def archive_route_id(site, path, method):
     return sha(site + "\n" + (method or "") + "\n" + path)
 
 
-def archive_route(scope, path, method):
+def archive_route(scope, path, method, project=DEFAULT_PROJECT):
     saved = archived_path(path)
-    return {"saved_id": archive_route_id(archive_site_id(scope), saved, method), "saved_path": saved}
+    return {"saved_id": archive_route_id(archive_site_id(scope, project), saved, method), "saved_path": saved}
 
 
 def clean_note(note):
@@ -153,21 +158,49 @@ class ChromeStore:
                     pass
                 else:
                     os.close(fd)
-                with closing(sqlite3.connect(self.path)) as setup:
+                with closing(sqlite3.connect(self.path)) as setup, setup:
                     setup.executescript(SCHEMA)
+                    setup.execute("BEGIN IMMEDIATE")
+                    has_sites = setup.execute("SELECT 1 FROM chrome_sites LIMIT 1").fetchone()
+                    name = "기존 Chrome 지도" if has_sites else "기본 프로젝트"
+                    setup.execute("INSERT OR IGNORE INTO chrome_projects VALUES (?,?)", (DEFAULT_PROJECT, name))
+                    if not any(row[1] == "project" for row in setup.execute("PRAGMA table_info(chrome_sites)")):
+                        setup.execute("CREATE TABLE chrome_sites_new " + SITE_COLUMNS)
+                        setup.execute("INSERT INTO chrome_sites_new SELECT id,origin,revision,? FROM chrome_sites", (DEFAULT_PROJECT,))
+                        setup.execute("DROP TABLE chrome_sites")
+                        setup.execute("ALTER TABLE chrome_sites_new RENAME TO chrome_sites")
+                        if setup.execute("PRAGMA foreign_key_check").fetchone():
+                            raise sqlite3.IntegrityError("Chrome 사이트 마이그레이션 오류")
                 self._ready = True
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             yield db
 
-    def observe(self, scope, row):
+    def projects(self):
+        with self.database() as db:
+            if db is None:
+                return [{"id": DEFAULT_PROJECT, "name": "기본 프로젝트"}]
+            return [dict(row) for row in db.execute("SELECT id,name FROM chrome_projects ORDER BY name,id")]
+
+    def create_project(self, name):
+        name = clean_note(name)
+        if not name:
+            raise ValueError("프로젝트 이름을 입력하세요.")
+        pid = uuid4().hex
+        with self.database(write=True) as db:
+            changed = db.execute("INSERT OR IGNORE INTO chrome_projects VALUES (?,?)", (pid, name)).rowcount
+            if not changed:
+                raise ValueError("같은 이름의 프로젝트가 있습니다.")
+        return {"id": pid, "name": name}
+
+    def observe(self, scope, row, project=DEFAULT_PROJECT):
         path = observed_route_path(row)
         if path is None:
             return
-        site = archive_site_id(scope)
+        site = archive_site_id(scope, project)
         with self.database(write=True) as db:
-            db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin) VALUES (?,?)", (site, scope))
+            db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin,project) VALUES (?,?,?)", (site, scope, project))
             rid = add_route(db, site, path, row.method, "HTTP")
             now = datetime.now(UTC).isoformat(timespec="milliseconds")
             db.execute("UPDATE chrome_routes SET last_seen=? WHERE id=?", (now, rid))
@@ -180,7 +213,7 @@ class ChromeStore:
             ])
             db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
 
-    def save_analysis(self, scope, references, routes):
+    def save_analysis(self, scope, references, routes, project=DEFAULT_PROJECT):
         scoped = [
             row for row in references
             if row["origin"] == scope and row["path"] and row["kind"] in {"CALL", "NAVIGATION", "STRING", "DYNAMIC"}
@@ -188,10 +221,10 @@ class ChromeStore:
         if not scoped:
             return
         unknown_paths = {archived_path(row["path"]) for row in routes if row["method"] is None}
-        site = archive_site_id(scope)
+        site = archive_site_id(scope, project)
         with self.database(write=True) as db:
             before = db.total_changes
-            db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin) VALUES (?,?)", (site, scope))
+            db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin,project) VALUES (?,?,?)", (site, scope, project))
             targets = defaultdict(set)
             for route in db.execute("SELECT id,path FROM chrome_routes WHERE site=?", (site,)):
                 targets[route["path"]].add(route["id"])

@@ -106,3 +106,16 @@ test("skips a redirect hop with no extra information", async () => {
   assert.equal(second.wire_request_headers["X-Fixture-Hop"],"second");
   assert.equal(second.wire_response_headers["X-Fixture-Hop"],"second");
 });
+
+test("buffers 33 results completed in one event burst", async () => {
+  const h = harness();
+  for (let number = 0; number < 33; number++) {
+    const id = "burst-" + number;
+    h.request(id,site+"/"+id);
+    h.response(id,200,false);
+    h.end(id);
+  }
+  await h.stop();
+  assert.equal(h.records().length,33);
+  assert.equal(h.sent.at(-1).data.dropped,0);
+});

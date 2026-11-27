@@ -20,17 +20,17 @@ from .chrome_analysis import (
     analyze_asset, catalog, find_references, parse_asset, request_fields, resource_type,
     source_map_for,
 )
-from .chrome_store import ChromeStore, ReviewConflict, archive_route, archive_site_id
+from .chrome_store import DEFAULT_PROJECT, ChromeStore, ReviewConflict, archive_route, archive_site_id
 from .javascript import sha
 from .settings import origin
 
 CAPTURE_PREFIX = "/api/v1/chrome/capture/"
 VIEW_PREFIX = "/api/v1/chrome/sessions"
 SAVED_PREFIX = "/api/v1/chrome/sites"
+PROJECTS = "/api/v1/chrome/projects"
 MAX_RECORDS = 300
 MAX_SESSION_BYTES = 32 * 1024 * 1024
 MAX_UPLOAD = 4 * 1024 * 1024
-MAX_ASSETS = 32
 SESSION_TTL = 3600
 PAGE_SIZE = 80
 PROTECTED_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
@@ -38,6 +38,13 @@ PROTECTED_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 
 class Start(BaseModel):
     origin: str = Field(max_length=2048)
+    project: str = Field(default=DEFAULT_PROJECT, max_length=32)
+    resume: bool = False
+    resume_session: UUID | None = None
+
+
+class ProjectInput(BaseModel):
+    name: str = Field(max_length=80)
 
 
 class Body(BaseModel):
@@ -98,9 +105,11 @@ class Capture:
     id: UUID
     scope: str
     owner: str
+    project: str = DEFAULT_PROJECT
     touched: float = field(default_factory=monotonic)
     state: str = "active"
     revision: int = 0
+    generation: int = 1
     omitted: int = 0
     size: int = 0
     lock: Lock = field(default_factory=Lock)
@@ -112,21 +121,68 @@ class Capture:
     analysis: tuple = (-1, None)
     archive_revision: int = -1
     archive_error: bool = False
+    scheduled: bool = False
+    priority: set = field(default_factory=set)
+    analysis_version: int = 0
 
     def summary(self):
         return {
             "id": str(self.id), "origin": self.scope, "state": self.state,
             "revision": self.revision, "record_count": len(self.records), "omitted": self.omitted,
-            "site": archive_site_id(self.scope), "archive_error": self.archive_error,
+            "site": archive_site_id(self.scope, self.project), "project": self.project,
+            "archive_error": self.archive_error, "analysis_version": self.analysis_version,
+            "analyzing": self.scheduled,
+            "generation": self.generation,
         }
 
-    def snapshot(self):
+    def route_index(self, rows, references):
+        indexed = {}
+        for entry in catalog(rows, references, self.scope):
+            entry["id"] = sha((entry["method"] or "") + "\n" + entry["path"])
+            entry.update(archive_route(self.scope, entry["path"], entry["method"], self.project))
+            indexed[entry["id"]] = entry
+        return indexed
+
+    def prefer(self, row):
+        with self.lock:
+            self.priority.update(frame.url for frame in row.initiator)
+
+    def current(self):
+        with self.lock:
+            rows = list(self.records.values())
+            result = self.analysis[1]
+            revision = self.revision
+            version = self.analysis_version
+        if result is not None and result["revision"] == revision:
+            return result
+        latest = result or {"assets": [], "references": [], "sensitive": [], "strings": []}
+        assets = {asset["id"]: asset for asset in latest["assets"]}
+        seen = set()
+        current_assets = []
+        for row in rows:
+            if resource_type(row) != "script":
+                continue
+            body = row.response_body
+            key = (row.url, body.state, body.text)
+            if key in seen:
+                continue
+            seen.add(key)
+            current_assets.append(assets.get(str(row.id), {
+                "id": str(row.id), "url": row.url,
+                "status": "PENDING" if body.state == "available" else body.state,
+            }))
+        return latest | {"assets": current_assets, "routes": self.route_index(rows, latest["references"]),
+                         "revision": revision, "version": version}
+
+    def snapshot(self, *, budget=None):
         with self.analysis_lock:
             with self.lock:
                 revision = self.revision
-                if self.analysis[0] == revision:
+                if self.analysis[0] == revision and not self.analysis[1]["pending"]:
                     return self.analysis[1]
                 rows = list(self.records.values())
+                priority = frozenset(self.priority)
+                old_strings = self.analysis[1]["strings"] if self.analysis[1] else []
 
             maps = {}
             scripts = {}
@@ -143,18 +199,25 @@ class Capture:
             assets, references, sensitive, strings = [], [], [], {}
             current_cache = {}
             current_resolved = {}
-            for row, documents in scripts.values():
+            new, pending = 0, 0
+            ordered = sorted(scripts.values(), key=lambda item: item[0].url not in priority)
+            for row, documents in ordered:
                 body = row.response_body
                 asset = {"id": str(row.id), "url": row.url, "status": body.state}
                 if body.state == "available" and body.text is not None:
                     source_map, map_state = source_map_for(row, maps)
                     map_version = sha(str(source_map)) if source_map else None
                     key = (sha(body.text), map_version)
-                    if key not in current_cache and len(current_cache) >= MAX_ASSETS:
-                        asset["status"] = "ANALYSIS_LIMIT"
+                    if key not in current_cache and key not in self.parsed and budget is not None and new >= budget:
+                        asset["status"] = "PENDING"
+                        pending += 1
                     else:
                         if key not in current_cache:
-                            current_cache[key] = self.parsed[key] if key in self.parsed else parse_asset(body.text, source_map)
+                            if key in self.parsed:
+                                current_cache[key] = self.parsed[key]
+                            else:
+                                new += 1
+                                current_cache[key] = parse_asset(body.text, source_map)
                         context = (row.id, key, frozenset(documents))
                         if context not in self.resolved:
                             result = analyze_asset(row, documents, current_cache[key])
@@ -177,18 +240,16 @@ class Capture:
                 assets.append(asset)
             self.parsed = current_cache
             self.resolved = current_resolved
-            routes = catalog(rows, references, self.scope)
-            routes_by_id = {}
-            for entry in routes:
-                entry["id"] = sha((entry["method"] or "") + "\n" + entry["path"])
-                entry.update(archive_route(self.scope, entry["path"], entry["method"]))
-                routes_by_id[entry["id"]] = entry
+            existing_strings = [strings.pop(item["value"]) for item in old_strings if item["value"] in strings]
             snapshot = {
                 "assets": assets, "references": references, "sensitive": sensitive,
-                "strings": sorted(strings.values(), key=lambda item: item["value"].casefold()),
-                "routes": routes_by_id, "revision": revision,
+                "strings": existing_strings + sorted(strings.values(), key=lambda item: item["value"].casefold()),
+                "routes": self.route_index(rows, references), "revision": revision, "pending": pending,
             }
-            self.analysis = revision, snapshot
+            with self.lock:
+                self.analysis_version += 1
+                snapshot["version"] = self.analysis_version
+                self.analysis = revision, snapshot
             return snapshot
 
 
@@ -209,21 +270,43 @@ def router(token, config):
     store = ChromeStore(Path(config).resolve().with_name("chrome-map.sqlite3"))
     sessions = {}
     sessions_lock = Lock()
+    analysis_gate = Lock()
     assets_dir = Path(__file__).parent
 
-    def analyzed(session):
-        snapshot = session.snapshot()
+    def archive(session, snapshot):
         with session.archive_lock:
-            revision = snapshot["revision"]
+            revision = snapshot["version"]
             if revision > session.archive_revision:
                 try:
-                    store.save_analysis(session.scope, snapshot["references"], snapshot["routes"].values())
+                    store.save_analysis(session.scope, snapshot["references"], snapshot["routes"].values(), session.project)
                 except (OSError, sqlite3.Error):
                     session.archive_error = True
                 else:
                     session.archive_error = False
                     session.archive_revision = revision
-        return snapshot
+
+    def drain(session):
+        try:
+            while True:
+                with analysis_gate:
+                    snapshot = session.snapshot(budget=1)
+                    archive(session, snapshot)
+                with session.lock:
+                    if not snapshot["pending"] and session.revision == snapshot["revision"]:
+                        session.scheduled = False
+                        return
+        except Exception:
+            with session.lock:
+                session.scheduled = False
+                session.archive_error = True
+            raise
+
+    def schedule(session, background):
+        with session.lock:
+            if session.scheduled:
+                return
+            session.scheduled = True
+        background.add_task(drain, session)
 
     def store_call(action, *args):
         try:
@@ -231,8 +314,13 @@ def router(token, config):
         except (OSError, sqlite3.Error):
             raise HTTPException(503, "Chrome 지도 저장소를 열 수 없습니다.") from None
 
-    def accept(session, row, size):
+    def check_generation(session, generation):
+        if generation != str(session.generation):
+            raise HTTPException(409, "이전 Chrome 수집 연결의 기록입니다.")
+
+    def accept(session, row, size, generation):
         with session.lock:
+            check_generation(session, generation)
             if row.id in session.records:
                 return {"accepted": True}
             if session.state != "active":
@@ -241,15 +329,16 @@ def router(token, config):
                 session.omitted += 1
                 session.touched = monotonic()
                 return {"accepted": False}
-            store_call(store.observe, session.scope, row)
+            store_call(store.observe, session.scope, row, session.project)
             session.records[row.id] = row
             session.size += size
             session.revision += 1
             session.touched = monotonic()
         return {"accepted": True}
 
-    def close_capture(session, item):
+    def close_capture(session, item, generation):
         with session.lock:
+            check_generation(session, generation)
             if session.state == "active":
                 session.state = item.reason
                 session.omitted += item.dropped
@@ -299,6 +388,17 @@ def router(token, config):
     def styles():
         return FileResponse(assets_dir / "chrome-map.css", media_type="text/css")
 
+    @api.get(PROJECTS)
+    def projects():
+        return store_call(store.projects)
+
+    @api.post(PROJECTS, status_code=201)
+    def create_project(project: ProjectInput):
+        try:
+            return store_call(store.create_project, project.name)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+
     @api.post(CAPTURE_PREFIX + "start")
     async def start(request: Request, owner: str = Depends(extension)):
         item, _ = await payload(request, Start, 4096)
@@ -313,19 +413,36 @@ def router(token, config):
                 raise ValueError
         except ValueError:
             raise HTTPException(422, "수집할 HTTP 사이트의 출처를 확인하세요.") from None
-        session = Capture(uuid4(), scope, owner)
+        available = await run_in_threadpool(store_call, store.projects)
+        if item.project not in {project["id"] for project in available}:
+            raise HTTPException(404, "Chrome 지도에서 프로젝트를 확인하세요.")
+        return await run_in_threadpool(open_capture, item, scope, owner)
+
+    def open_capture(item, scope, owner):
         with sessions_lock:
             prune()
+            if item.resume:
+                for session in reversed(sessions.values()):
+                    if (session.project, session.scope, session.owner) != (item.project, scope, owner):
+                        continue
+                    with session.lock:
+                        if session.state == "detached" or (session.state == "active" and session.id == item.resume_session):
+                            session.state = "active"
+                            session.generation += 1
+                            session.touched = monotonic()
+                            return session.summary()
+                raise HTTPException(409, "이 프로젝트와 사이트에서 재개할 캡처가 없습니다. 새 캡처를 시작하세요.")
             if len(sessions) >= 4:
                 stopped = [s for s in sessions.values() if s.state != "active"]
                 if not stopped:
                     raise HTTPException(409, "진행 중인 Chrome 세션을 종료하세요.")
                 del sessions[min(stopped, key=lambda s: s.touched).id]
+            session = Capture(uuid4(), scope, owner, item.project)
             sessions[session.id] = session
         return session.summary()
 
     @api.post(CAPTURE_PREFIX + "{sid}/record")
-    async def receive(sid: UUID, request: Request, owner: str = Depends(extension)):
+    async def receive(sid: UUID, request: Request, background: BackgroundTasks, owner: str = Depends(extension)):
         session = existing(sid, owner)
         row, size = await payload(request, Record, MAX_UPLOAD)
         try:
@@ -343,14 +460,19 @@ def router(token, config):
             except ValueError:
                 continue
         row.initiator = frames
-        return await run_in_threadpool(accept, session, row, size)
+        generation = request.headers.get("x-webmap-capture-generation", "1")
+        accepted = await run_in_threadpool(accept, session, row, size, generation)
+        if accepted["accepted"] and resource_type(row) in {"map", "script"}:
+            schedule(session, background)
+        return accepted
 
     @api.post(CAPTURE_PREFIX + "{sid}/stop")
     async def stop(sid: UUID, request: Request, background: BackgroundTasks, owner: str = Depends(extension)):
         session = existing(sid, owner)
         item, _ = await payload(request, Stop, 4096)
-        summary = await run_in_threadpool(close_capture, session, item)
-        background.add_task(analyzed, session)
+        generation = request.headers.get("x-webmap-capture-generation", "1")
+        summary = await run_in_threadpool(close_capture, session, item, generation)
+        schedule(session, background)
         return summary
 
     @api.get(VIEW_PREFIX)
@@ -367,7 +489,7 @@ def router(token, config):
     @api.get(VIEW_PREFIX + "/{sid}/map")
     def map_view(sid: UUID):
         session = existing(sid)
-        analysis = analyzed(session)
+        analysis = session.current()
         return {
             "routes": list(analysis["routes"].values()), "assets": analysis["assets"],
             "sensitive": analysis["sensitive"],
@@ -383,12 +505,13 @@ def router(token, config):
     def request_refs(sid: UUID, rid: UUID):
         session = existing(sid)
         row = record_for(session, rid)
-        return find_references(row, analyzed(session)["references"])
+        session.prefer(row)
+        return find_references(row, session.current()["references"])
 
     @api.get(VIEW_PREFIX + "/{sid}/routes/{route_id}/references")
     def route_refs(sid: UUID, route_id: str):
         session = existing(sid)
-        analysis = analyzed(session)
+        analysis = session.current()
         route = analysis["routes"].get(route_id)
         if route is None:
             raise HTTPException(404)
@@ -398,7 +521,7 @@ def router(token, config):
 
     @api.post(VIEW_PREFIX + "/{sid}/strings")
     def string_list(sid: UUID, search: StringQuery):
-        groups = analyzed(existing(sid))["strings"]
+        groups = existing(sid).current()["strings"]
         found = []
         total = 0
         for group in groups:

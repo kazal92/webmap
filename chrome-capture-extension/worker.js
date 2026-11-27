@@ -1,6 +1,7 @@
 const API = "/api/v1/chrome/capture/";
 const BODY_LIMIT = 512 * 1024;
 const UPLOAD_BATCH = 32;
+const MAX_PENDING_RESULTS = 96;
 const WIRE_WAIT = 400;
 const WIRE_LANES = {
   request:{name:"wire_request_headers", event:"Network.requestWillBeSentExtraInfo"},
@@ -52,10 +53,12 @@ function frames(initiator, scope) {
 
 async function send(session, path, data, retry = false) {
   const serialized = JSON.stringify(data);
+  const headers = {"Content-Type":"application/json", "X-Webmap-Browser-Key":session.key};
+  if (session.generation) headers["X-Webmap-Capture-Generation"] = String(session.generation);
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await fetch(session.server + API + path, {
-        method:"POST", headers:{"Content-Type":"application/json", "X-Webmap-Browser-Key":session.key},
+        method:"POST", headers,
         body:serialized, redirect:"error", signal:AbortSignal.timeout(5000),
       });
       if (response.ok) return await response.json();
@@ -178,7 +181,7 @@ async function responseBody(session, id, row) {
 }
 
 function finish(session, id, item, allowBody) {
-  if (session.pending.size >= UPLOAD_BATCH) {
+  if (session.pending.size >= MAX_PENDING_RESULTS) {
     session.dropped++;
     return;
   }
@@ -221,7 +224,7 @@ async function stop(reason, detach = true) {
   } finally {
     session.wire.clear();
     if (detach) await chrome.debugger.detach({tabId:session.tab}).catch(() => {});
-    previous = {server:session.server, origin:session.scope, reason, error:session.error};
+    previous = {server:session.server, origin:session.scope, project:session.project, reason, error:session.error};
     if (active === session) active = null;
   }
 }
@@ -240,11 +243,16 @@ async function start(message) {
   starting = true;
   const session = {
     server:message.server, key:message.key, tab:message.tab, scope,
+    project:message.project,
     requests:new Map(), wire:new Map(), pending:new Set(), dropped:0,
   };
   try {
-    const created = await send(session, "start", {origin:scope});
+    const {resumeSession} = await chrome.storage.local.get("resumeSession");
+    const resumeId = resumeSession?.server === session.server ? resumeSession.id : null;
+    const created = await send(session, "start", {origin:scope, project:session.project,
+      resume:Boolean(message.resume), resume_session:message.resume ? resumeId : null});
     session.id = created.id;
+    session.generation = created.generation;
     active = session;
     await chrome.debugger.attach({tabId:session.tab}, "1.3");
     const result = await command(session, "Page.getFrameTree");
@@ -253,10 +261,11 @@ async function start(message) {
     await command(session, "Page.enable");
     await command(session, "Network.enable", {maxPostDataSize:128 * 1024, maxTotalBufferSize:16 * 1024 * 1024,
       maxResourceBufferSize:2 * 1024 * 1024});
-    await chrome.storage.local.set({server:message.server});
+    await chrome.storage.local.set({server:message.server, project:session.project,
+      resumeSession:{server:session.server,id:session.id}});
     return {id:session.id, origin:scope};
   } catch (error) {
-    if (active === session) await stop("error");
+    if (active === session) await stop(message.resume ? "detached" : "error");
     throw error;
   } finally {
     starting = false;
@@ -359,7 +368,8 @@ async function dispatch(message, sender) {
     const targets = await chrome.debugger.getTargets();
     return {
       origin:webOrigin(targets.find(t => t.tabId === message.tab && t.type === "page")?.url),
-      active:active ? {id:active.id, origin:active.scope, server:active.server, error:active.error} : null,
+      active:active ? {id:active.id, origin:active.scope, server:active.server,
+        project:active.project, error:active.error} : null,
       previous,
     };
   }

@@ -1,6 +1,7 @@
 import subprocess
 import sqlite3
 from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 from app import chrome_capture
 from app.chrome_analysis import find_references, path_template_matches
 from app.chrome_capture import Capture, Record
+from app.chrome_store import ChromeStore, archive_route, archive_site_id
 from app.main import create_app
 
 CAPTURE = "/api/v1/chrome/capture/"
@@ -257,3 +259,109 @@ const example = 'PRIVATE_JS_LITERAL_12345';
         dump = "\n".join(db.iterdump())
     assert "PRIVATE_" not in dump and "SHORT_PRIVATE" not in dump
     assert "/api/token/{id}" in dump
+
+
+def test_http_visible_during_analysis_and_33rd_chunk_can_run_next(monkeypatch):
+    session = Capture(uuid4(), SITE, EXTENSION["Origin"])
+    chunks = [
+        Record(id=uuid4(), url=f"{SITE}/chunk-{index}.js", document=SITE + "/",
+               method="GET", at=1, resource="Script", request_body={"state": "none"},
+               response_body={"state": "available", "text": str(index)})
+        for index in range(33)
+    ]
+    request = Record(
+        id=uuid4(), url=SITE + "/api/items", document=SITE + "/", method="GET", at=2,
+        resource="Fetch", status=200, request_body={"state": "none"}, response_body={"state": "none"},
+        initiator=[{"url": chunks[-1].url, "line": 1, "column": 1}],
+    )
+    session.records = {row.id: row for row in [*chunks, request]}
+    started, release = Event(), Event()
+    parsed = []
+
+    def parse(text, _):
+        parsed.append(text)
+        if text == "0":
+            started.set()
+            assert release.wait(timeout=5)
+        return {"status": "OK", "functions": [], "edges": [], "calls": [], "strings": [],
+                "sensitive": [], "stringsLimited": False, "callsLimited": False}
+
+    monkeypatch.setattr(chrome_capture, "parse_asset", parse)
+    thread = Thread(target=session.snapshot, kwargs={"budget": 1})
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        quick = session.current()
+        assert all(asset["status"] == "PENDING" for asset in quick["assets"])
+        assert any(route["path"] == "/api/items" for route in quick["routes"].values())
+        session.prefer(request)
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert session.snapshot(budget=1)["pending"] == 31
+    assert parsed == ["0", "32"]
+    for _ in range(31):
+        result = session.snapshot(budget=1)
+    assert result["pending"] == 0 and len(result["assets"]) == 33
+    assert all(asset["status"] == "OK" for asset in result["assets"])
+    assert len(parsed) == 33
+
+
+def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\ndiscover_gori=true\n")
+    dbfile = tmp_path / "chrome-map.sqlite3"
+    legacy = archive_route(SITE, "/api/items", "GET")["saved_id"]
+    site = archive_site_id(SITE)
+    with sqlite3.connect(dbfile) as db:
+        db.executescript("""
+            CREATE TABLE chrome_sites(id TEXT PRIMARY KEY, origin TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL);
+            CREATE TABLE chrome_routes(id TEXT PRIMARY KEY, site TEXT REFERENCES chrome_sites(id),
+                path TEXT, method TEXT, last_seen TEXT, UNIQUE(site,path,method));
+            CREATE TABLE chrome_reviews(route TEXT PRIMARY KEY REFERENCES chrome_routes(id),
+                state TEXT, note TEXT, version INTEGER);
+            CREATE TABLE chrome_sources(route TEXT REFERENCES chrome_routes(id),source TEXT,
+                PRIMARY KEY(route,source));
+        """)
+        db.execute("INSERT INTO chrome_sites VALUES (?,?,?)", (site, SITE, 1))
+        db.execute("INSERT INTO chrome_routes VALUES (?,?,?,?,?)", (legacy, site, "/api/items", "GET", None))
+        db.execute("INSERT INTO chrome_reviews VALUES (?,?,?,?)", (legacy, "NEEDS_REVIEW", "기존 메모", 1))
+        db.execute("INSERT INTO chrome_sources VALUES (?,?)", (legacy, "HTTP"))
+
+    def post(web, sid, path, generation="1"):
+        auth = EXTENSION | {"X-Webmap-Capture-Generation": generation}
+        row = {"id": str(uuid4()), "url": SITE + path, "document": SITE + "/", "method": "GET", "at": 1,
+               "resource": "Fetch", "status": 200, "request_body": {"state": "none"},
+               "response_body": {"state": "none"}}
+        return web.post(CAPTURE + sid + "/record", headers=auth, json=row)
+
+    projects = "/api/v1/chrome/projects"
+    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as web:
+        assert web.get(projects).json() == [{"id": "legacy", "name": "기존 Chrome 지도"}]
+        original = SITES + "/" + site + "/routes/" + legacy
+        assert web.get(original).json()["review"]["note"] == "기존 메모"
+        assert web.get(SITES + "/" + site + "/map").is_success
+        added = web.post(projects, headers=ACTION, json={"name": "별도 재점검"}).raise_for_status().json()
+        opts = {"project": added["id"], "origin": SITE}
+        started = web.post(CAPTURE + "start", headers=EXTENSION, json=opts).raise_for_status().json()
+        sid = started["id"]
+        assert post(web, sid, "/api/items").is_success
+        saved = SITES + "/" + started["site"]
+        separate = web.get(saved + "/map").raise_for_status().json()["routes"][0]
+        assert separate["id"] != legacy
+        assert web.get(saved + "/routes/" + separate["id"]).json()["review"]["note"] == ""
+        assert web.post(CAPTURE + sid + "/stop", headers=EXTENSION, json={"reason": "detached"}).is_success
+        assert web.post(CAPTURE + "start", headers=EXTENSION,
+                        json=opts | {"project": "legacy", "resume": True}).status_code == 409
+        resumed = web.post(CAPTURE + "start", headers=EXTENSION, json=opts | {"resume": True}).raise_for_status().json()
+        assert resumed["id"] == sid and resumed["generation"] == 2
+        assert post(web, sid, "/api/stale").status_code == 409
+        assert post(web, sid, "/api/details", generation="2").is_success
+        active = web.get(SESSIONS + "/" + sid + "/map").json()
+        assert {route["path"] for route in active["routes"]} == {"/api/items", "/api/details"}
+        header = EXTENSION | {"X-Webmap-Capture-Generation": "2"}
+        assert web.post(CAPTURE + sid + "/stop", headers=header, json={"reason": "user"}).is_success
+        assert web.post(CAPTURE + "start", headers=EXTENSION, json=opts | {"resume": True}).status_code == 409
+    assert ChromeStore(dbfile).detail(site, legacy)["review"]["note"] == "기존 메모"

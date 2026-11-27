@@ -12,8 +12,8 @@ async function read(url, options) {
   return response.json();
 }
 
-async function waitFor(fn, name) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+async function waitFor(fn, name, attempts = 100) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const result = await fn();
     if (result) return result;
     await delay(125);
@@ -60,7 +60,9 @@ async function connect(url) {
     async function target(url) {
       const {targetId} = await cdp("Target.createTarget",{url});
       const {sessionId} = await cdp("Target.attachToTarget",{targetId,flatten:true});
-      return async (method,params) => cdp(method,params,sessionId);
+      const call = (method,params) => cdp(method,params,sessionId);
+      call.targetId = targetId;
+      return call;
     }
     async function evaluate(tab, expression) {
       const output = await tab("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true,userGesture:true});
@@ -76,7 +78,7 @@ async function connect(url) {
       assert.deepEqual(await read(api), []);
       const saved = await read(archive);
       assert.equal(saved.length,1);
-      const dashboard = await target(base + "/chrome-map");
+      const dashboard = await target(base + "/chrome-map?project=" + saved[0].project);
       await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree')?.textContent.includes('GET /api/items/{id}/detail')"),"재시작 후 저장 지도");
       await selectRoute(dashboard,"GET /api/items/{id}/detail");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#review-note').value === " + JSON.stringify(reviewNote)),"저장된 메모 복원");
@@ -90,9 +92,13 @@ async function connect(url) {
     const worker = await waitFor(async () => (await cdp("Target.getTargets"))
       .targetInfos.find(t => t.type === "service_worker" && /^chrome-extension:\/\/[a-p]{32}\/worker\.js$/.test(t.url)), "캡처 확장");
     const ext = worker.url.slice(0, -"/worker.js".length);
-    const browserPage = await target(site + "/");
+    let browserPage = await target(site + "/");
     const popup = await target(ext + "/popup.html");
     const dashboard = await target(base + "/chrome-map");
+    await waitFor(() => evaluate(dashboard,"!!document.querySelector('#projects')?.options.length"),"프로젝트 목록");
+    await evaluate(dashboard,"document.querySelector('#project-name').value='상품몰 재점검';document.querySelector('#project-form').requestSubmit()");
+    const selectedProject = await waitFor(async () => (await read(base + "/api/v1/chrome/projects"))
+      .find(item => item.name === "상품몰 재점검"),"프로젝트 생성");
     await waitFor(() => evaluate(browserPage,"!!document.querySelector('#detail')"), "Next.js 버튼");
     try {
       await waitFor(() => evaluate(popup,"!!globalThis.chrome?.runtime && typeof current !== 'undefined' && !!current"), "확장 팝업 초기화");
@@ -100,10 +106,11 @@ async function connect(url) {
       const page = await evaluate(popup,"({url:location.href,title:document.title,text:document.body?.innerText.slice(0,200)})");
       throw new Error(error.message + " · " + JSON.stringify(page));
     }
-    const tab = await evaluate(popup,"chrome.debugger.getTargets().then(ts => ts.find(t => t.url === "
+    let tab = await evaluate(popup,"chrome.debugger.getTargets().then(ts => ts.find(t => t.url === "
       + JSON.stringify(site + "/") + ").tabId)");
-    await evaluate(popup,"tab = {id:" + tab + "}; refresh()");
     await evaluate(popup,"document.querySelector('#server').value=" + JSON.stringify(base));
+    await evaluate(popup,"tab = {id:" + tab + "}; refresh()");
+    await evaluate(popup,"document.querySelector('#project').value=" + JSON.stringify(selectedProject.id) + "; render()");
     assert(await evaluate(popup,"!document.querySelector('#start').disabled"),"수집 시작 버튼 활성화");
     await uiClick(popup,"#start");
     const start = await waitFor(async () => {
@@ -116,6 +123,7 @@ async function connect(url) {
       throw new Error(error.message + (status ? " · " + status : ""));
     });
     const capture = api + "/" + start.id;
+    assert.equal(start.project,selectedProject.id);
 
     await browserPage("Page.navigate",{url:site + "/?trial=real"});
     await waitFor(() => evaluate(browserPage,"location.search === '?trial=real' && !!document.querySelector('#detail')"), "캡처 후 페이지");
@@ -124,6 +132,24 @@ async function connect(url) {
       return data.routes.some(r => r.path === "/api/items/preview") && data;
     }, "초기 청크와 JS 전용 경로");
     await uiClick(browserPage,"#detail");
+    await waitFor(async () => (await read(capture + "/map")).routes.some(route => route.method === "GET" && route.path === "/api/items/42/detail" && route.records.length), "연결 해제 전 요청");
+    await cdp("Target.closeTarget",{targetId:browserPage.targetId});
+    await waitFor(async () => (await read(api)).some(session => session.id === start.id && session.state === "detached"), "Chrome 연결 해제");
+    const resumedUrl = site + "/?trial=resume";
+    browserPage = await target(resumedUrl);
+    await waitFor(() => evaluate(browserPage,"!!document.querySelector('#save')"),"이어 탐색할 새 탭");
+    tab = await evaluate(popup,"chrome.debugger.getTargets().then(ts => ts.find(t => t.url === "
+      + JSON.stringify(resumedUrl) + ").tabId)");
+    await evaluate(popup,"tab = {id:" + tab + "}; refresh()");
+    await waitFor(async () => {
+      await evaluate(popup,"refresh()");
+      return evaluate(popup,"!document.querySelector('#resume').disabled");
+    },"이어 캡처 버튼 활성화");
+    await uiClick(popup,"#resume");
+    await waitFor(async () => {
+      const active = await evaluate(popup,"!!current?.active && !document.querySelector('#stop').disabled");
+      return active && (await read(api)).some(session => session.id === start.id && session.state === "active" && session.generation === 2);
+    },"같은 세션으로 캡처 재개");
     await uiClick(browserPage,"#save");
     await uiClick(browserPage,"#redirect");
     await uiClick(browserPage,"#encoded");
@@ -132,7 +158,8 @@ async function connect(url) {
       const data = await read(capture + "/map");
       if (["GET","POST"].every(method => data.routes.some(r => r.path === "/api/items/42/detail" &&
            r.method === method && r.records.some(x => x.status === 200))) &&
-          [encodedPath,"/api/items/redirected"].every(path => data.routes.some(r => r.path === path && r.records.length))) return data;
+          [encodedPath,"/api/items/redirected"].every(path => data.routes.some(r => r.path === path && r.records.length)) &&
+          data.routes.some(r => r.path === "/api/items/export")) return data;
     },"GET·POST·리다이렉트 기록");
     assert(map.assets.filter(a => a.status === "OK").length >= 2);
     const delayed = map.assets.filter(asset => asset.status === "OK" && !initial.assets.some(before => before.id === asset.id));
@@ -187,15 +214,44 @@ async function connect(url) {
       + JSON.stringify(reviewNote) + ";note.dispatchEvent(new Event('input'));})()");
     await uiClick(dashboard,"#review-save");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#review-result').textContent.includes('저장했습니다')"),"실시간 지도에서 메모 저장");
-    await uiClick(dashboard,"#find-js");
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#evidence-list').textContent.includes('템플릿 일치') && document.querySelector('#evidence-list').textContent.includes('실제 요청 시작 위치')"),"JS 역검색 표시");
+    await waitFor(() => evaluate(dashboard,"!document.querySelector('#evidence').hidden && document.querySelector('#evidence-list').textContent.includes('템플릿 일치') && document.querySelector('#evidence-list').textContent.includes('실제 요청 시작 위치')"),"JS 근거 기본 펼침");
+    assert(await evaluate(dashboard,"!document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
+    await uiClick(dashboard,"#show-js-routes");
+    assert(await evaluate(dashboard,"[...document.querySelectorAll('[data-method=unknown]')].some(el => el.parentElement.textContent.includes('/api/items/export'))"));
+    await uiClick(dashboard,"#show-js-routes");
+    await uiClick(dashboard,'[data-branch="/api/items"]');
+    const beforeTree = (await read(api)).find(session => session.id === start.id).record_count;
+    await evaluate(browserPage,"fetch('/api/tree-after').then(r=>r.text())");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#status').textContent.includes('수집 " + (beforeTree + 1) + "건')"),"새 요청 지도 갱신");
+    assert(await evaluate(dashboard,"document.querySelector('[data-branch=\"/api/items\"]').getAttribute('aria-expanded')==='false' && document.querySelector('#route-title').textContent.includes('/api/items/42/detail')"));
+    await uiClick(dashboard,'[data-branch="/api/items"]');
     await evaluate(dashboard,"[...document.querySelectorAll('#evidence-list .row')].find(row => row.textContent.includes('템플릿 일치')).querySelector('button').click()");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code').textContent.includes('/detail')"),"JS 코드 위치 미리보기");
     await uiClick(dashboard,"[data-view=strings]");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#string-list').children.length >= 80"),"문자열 첫 페이지");
+    await evaluate(dashboard,"(()=>{const scroll=document.querySelector('#string-scroll');scroll.scrollTop=scroll.scrollHeight;scroll.dispatchEvent(new Event('scroll'));})()");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#string-list').children.length > 80"),"문자열 스크롤 추가 로드");
     await evaluate(dashboard,"const input=document.querySelector('#string-query');input.value='/api/items/export';input.dispatchEvent(new Event('input'))");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#string-list').textContent.includes('/api/items/export')"),"문자열 검색");
     await uiClick(dashboard,"#string-list button");
     await waitFor(() => evaluate(dashboard,"document.querySelectorAll('#occurrence-list button').length === 2"),"문자열 중복 위치");
+    assert(await evaluate(dashboard,"document.querySelector('#occurrence-type').textContent==='URL·경로' && document.querySelector('#string-list > button').textContent==='/api/items/export'"));
+
+    await evaluate(browserPage, "(async()=>{for(let start=0;start<33;start+=6) await Promise.all(Array.from({length:Math.min(6,33-start)},(_,i)=>new Promise((ok,fail)=>{const s=document.createElement('script');s.src='/fixtures/queue/chunk-'+(start+i)+'.js';s.onload=ok;s.onerror=fail;document.head.append(s);})))})()");
+    await uiClick(dashboard,"[data-view=routes]");
+    await evaluate(browserPage,"fetch('/api/items/while-analyzing').then(r=>r.text())");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree').textContent.includes('GET /api/items/while-analyzing')"),"분석 중 HTTP 경로 표시");
+    assert((await read(capture + "/map")).assets.some(asset => asset.status === "PENDING"));
+    await waitFor(async () => {
+      const data = await read(capture + "/map");
+      return data.assets.filter(asset => asset.url.includes("/fixtures/queue/") && asset.status === "OK").length === 33;
+    },"33개 청크 순차 분석",600).catch(async error => {
+      const assets = (await read(capture + "/map")).assets.filter(asset => asset.url.includes("/fixtures/queue/"));
+      const states = {};
+      for (const asset of assets) states[asset.status] = (states[asset.status] || 0) + 1;
+      const session = (await read(api)).find(item => item.id === start.id);
+      throw new Error(error.message + " · " + JSON.stringify({states,recordCount:session.record_count,analyzing:session.analyzing}));
+    });
 
     const streaming = await evaluate(browserPage,"(async()=>{const r=await fetch('/api/stream-proof');window.fixtureReader=r.body.getReader();await window.fixtureReader.read();return r.status})()");
     assert.equal(streaming,200);
@@ -224,7 +280,8 @@ async function connect(url) {
     assert.equal(final.record_count,0);
     console.log(JSON.stringify({
       Chrome:version.Browser, analyzedChunks:map.assets.filter(a => a.status === "OK").length,
-      delayedChunk:true,
+      delayedChunk:true, queuedChunks:33, httpDuringAnalysis:true, sameSessionResume:true, project:selectedProject.name,
+      observedOnlyTree:true, collapsePreserved:true,
       getPost:true, redirect:true, cache:true, wire304AndBrowser200:true, encodedPath:true,
       interruptedAfterStop:true, requestResponse:true, initiator:true, template:true,
       stringOccurrences:2, sensitive:true, stopped:true, outsideScope:true, routes:map.routes.length,

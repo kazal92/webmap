@@ -134,6 +134,15 @@ export function GET() {
   return new Response(stream, {headers:{'Content-Type':'text/event-stream','X-Fixture-Stage':'streaming'}});
 }
 """)
+    chunks = app / "fixtures" / "queue" / "[name]"
+    chunks.mkdir(parents=True)
+    (chunks / "route.js").write_text("""
+export async function GET(request, {params}) {
+  const {name} = await params;
+  return new Response('void ' + JSON.stringify('/api/queue/' + name) + ';',
+    {headers:{'Content-Type':'application/javascript'}});
+}
+""")
     next_cli = modules / "next" / "dist" / "bin" / "next"
     env = {**os.environ, "NEXT_TELEMETRY_DISABLED": "1"}
     subprocess.run(["node", str(next_cli), "build", "--webpack"], cwd=folder, env=env, timeout=180, check=True)
@@ -210,7 +219,7 @@ def run(folder, args):
         debug = chrome_debug_url(profile, *chrome)
         wait_for(debug + "/json/version", *chrome)
         subprocess.run(["node", str(HERE / "chrome_map_browser.cjs"), base, site, debug,
-                        f"http://127.0.0.1:{other_port}/"], check=True, timeout=100)
+                        f"http://127.0.0.1:{other_port}/"], check=True, timeout=120)
         assert (folder / "chrome-map.sqlite3").is_file()
         for db in folder.glob("chrome-map.sqlite3*"):
             assert b"LOCAL_FIXTURE_POST" not in db.read_bytes()

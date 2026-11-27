@@ -3,6 +3,7 @@
 const el = id => document.getElementById(id);
 const api = "/api/v1/chrome/sessions";
 const savedApi = "/api/v1/chrome/sites";
+const projectsApi = "/api/v1/chrome/projects";
 const pageSize = 80;
 const collator = new Intl.Collator("ko", {numeric:true});
 const labels = {
@@ -12,6 +13,7 @@ const labels = {
   COMMENT:"주석", NAVIGATION:"화면 이동", DYNAMIC:"동적 주소 미해결",
   EXACT:"전체 경로 일치", TEMPLATE:"템플릿 일치",
   CALL_METHOD_UNKNOWN:"코드상 호출식 · Method 미확인",
+  PENDING:"분석 대기",
   RUNTIME:"실제 요청 시작 위치 · Chrome",
   OK:"분석 완료", PARSE_ERROR:"파싱 실패", ANALYZER_ERROR:"분석기 오류",
   ANALYSIS_LIMIT:"분석 파일 한도 초과", available:"본문 확보", none:"본문 없음",
@@ -24,6 +26,7 @@ const labels = {
 
 let sessionId = "";
 let siteId = "";
+let projectId = new URLSearchParams(location.search).get("project") || localStorage.getItem("chrome-map-project") || "legacy";
 let currentView = "routes";
 let mapRevision = -1;
 let sessionData = {routes:[],assets:[],sensitive:[],unresolved:[]};
@@ -33,6 +36,9 @@ let detailGeneration = 0;
 let latestDetail = null;
 let evidenceOpen = false;
 let stringOffset = 0;
+let stringAsset = null;
+let stringLoading = false;
+let stringTotal = null;
 let selectedString = "";
 let positionOffset = 0;
 let stringGeneration = 0;
@@ -42,6 +48,7 @@ let refreshRunning = false;
 let stringTimer;
 let reviewContext = null;
 const reviewDrafts = new Map();
+const treeModes = new Map();
 
 function add(parent, tag, text, css) {
   const node = document.createElement(tag);
@@ -156,7 +163,7 @@ function renderPosition(parent, item, title) {
 }
 
 function selectedRoute() {
-  return sessionData.routes.find(route => route.id === routeId);
+  return sessionData.routes.find(route => route.id === routeId && routeVisible(route));
 }
 
 function pickRoute(id) {
@@ -164,8 +171,9 @@ function pickRoute(id) {
   routeId = id;
   if (changed) {
     recordId = "";
-    evidenceOpen = false;
+    evidenceOpen = true;
     closePreview();
+    el("evidence-list").replaceChildren();
   }
   updateSelection();
   void renderDetail().catch(statusError);
@@ -176,10 +184,26 @@ function updateSelection() {
     node.setAttribute("aria-current", String(node.dataset.route === routeId)));
 }
 
+function routeVisible(route) {
+  return el("show-js-routes").checked || route.sources.includes("HTTP");
+}
+
+function treeMode() {
+  if (!treeModes.has(siteId)) treeModes.set(siteId,{open:true,overrides:new Map()});
+  return treeModes.get(siteId);
+}
+
+function setBranches(open) {
+  const state = treeMode();
+  state.open = open;
+  state.overrides.clear();
+  renderTree();
+}
+
 function renderTree() {
   const query = el("route-query").value.trim().toLocaleLowerCase();
-  const routes = sessionData.routes.filter(route =>
-    ((route.method || "") + " " + route.path).toLocaleLowerCase().includes(query));
+  const routes = sessionData.routes.filter(route => routeVisible(route) &&
+    ((route.method || "메서드 미확인") + " " + route.path).toLocaleLowerCase().includes(query));
   el("route-count").textContent = routes.length + "개";
   const root = {branches:new Map(), routes:[]};
   for (const route of routes) {
@@ -192,7 +216,8 @@ function renderTree() {
     branch.routes.push(route);
   }
   const output = document.createDocumentFragment();
-  function writeTree(parent, branch) {
+  const mode = treeMode();
+  function writeTree(parent, branch, prefix = "") {
     const list = add(parent, "ul");
     const children = [
       ...branch.routes.map(route => ({name:route.path.split("/").at(-1),route})),
@@ -202,12 +227,31 @@ function renderTree() {
     for (const {name,route,child} of children) {
       const line = add(list, "li");
       if (child) {
-        add(line, "span", "/" + name, "segment");
-        writeTree(line, child);
+        const path = prefix + "/" + name;
+        let open = mode.overrides.get(path) ?? mode.open;
+        const branchButton = button(line,"",() => {
+          open = !open;
+          mode.overrides.set(path,open);
+          updateBranch();
+        },"segment");
+        branchButton.dataset.branch = path;
+        const contents = add(line,"div");
+        function updateBranch() {
+          branchButton.textContent = (open ? "▾ /" : "▸ /") + name;
+          branchButton.setAttribute("aria-expanded",String(open));
+          contents.hidden = !open;
+        }
+        writeTree(contents, child, path);
+        updateBranch();
       } else {
-        const node = button(line, (route.method || "?") + " " + route.path, () => pickRoute(route.id), "path-button");
+        const node = button(line, undefined, () => pickRoute(route.id), "path-button");
         node.dataset.route = route.id;
-        for (const source of route.sources) add(node, "span", labels[source], "tag");
+        const badge = add(node,"span",route.method || "메서드 미확인","method-badge");
+        badge.dataset.method = route.method || "unknown";
+        node.append(" " + route.path);
+        if (!route.sources.includes("HTTP")) {
+          for (const source of route.sources) add(node, "span", labels[source], "tag");
+        }
       }
     }
   }
@@ -219,6 +263,8 @@ function renderTree() {
 
 function updateOptions(id, options, selected) {
   const old = el(id);
+  if (old.value === selected && old.options.length === options.length &&
+      options.every(([value,label], index) => old.options[index].value === value && old.options[index].text === label)) return;
   old.replaceChildren(...options.map(([value,label]) => new Option(label, value)));
   old.value = selected;
 }
@@ -378,6 +424,8 @@ async function renderDetail() {
   el("requests").disabled = !captured;
   el("exchange").hidden = !captured;
   el("evidence").hidden = !evidenceOpen;
+  el("find-js").textContent = evidenceOpen ? "JS 근거 접기" : "JS 근거 펼치기";
+  el("find-js").setAttribute("aria-expanded",String(evidenceOpen));
   el("route-fields").replaceChildren();
   if (captured) {
     if (latestDetail?.id !== captured) {
@@ -396,15 +444,17 @@ async function renderDetail() {
       add(el("route-fields"), "p", field.kind + " · " + field.names.join(", ") + " · " + field.source);
     }
   }
-  if (evidenceOpen) await renderEvidence(sid,generation,route,captured);
+  if (evidenceOpen) void renderEvidence(sid,generation,route,captured).catch(error => {
+    if (isActive(sid,generation,detailGeneration)) statusError(error);
+  });
 }
 
 async function renderEvidence(sid,generation,route,captured) {
   const host = el("evidence-list");
-  host.replaceChildren();
   const path = captured ? "/records/" + captured : "/routes/" + route.id;
   const results = await load(sessionURL(sid) + path + "/references");
   if (!isActive(sid,generation,detailGeneration)) return;
+  host.replaceChildren();
   const frames = captured ? latestDetail?.initiator || [] : [];
   for (const frame of frames) renderPosition(host,frame,"실제 요청 시작 위치 · Chrome");
   for (const result of results) {
@@ -416,14 +466,14 @@ async function renderEvidence(sid,generation,route,captured) {
       add(row, "span", field.kind + " · " + field.names.join(", ") + " · " + field.source);
     }
   }
-  if (!frames.length && !results.length) add(host, "p", "이 경로에 연결할 코드 근거를 찾지 못했습니다.");
+  if (sessionData.assets.some(asset => asset.status === "PENDING")) add(host,"p","JS 분석 대기");
+  else if (!frames.length && !results.length) add(host, "p", "이 경로에 연결할 코드 근거를 찾지 못했습니다.");
   button(host, "JS 문자열에서 경로 검색", () => openStrings(route.path));
 }
 
 function openStrings(query, asset = "") {
   el("string-query").value = query;
-  el("string-kind").value = "";
-  el("string-asset").value = asset;
+  stringAsset = asset || null;
   resetStrings();
   setView("strings");
 }
@@ -440,13 +490,7 @@ function renderAnalysis() {
         const row = add(host, "div", undefined, "row");
         add(row, "strong", filename(item.url));
         add(row, "span", [labels[item.status],labels[item.map_status],item.limited ? "일부 항목만 분석" : ""].filter(Boolean).join(" · "));
-        if (item.status === "OK") button(row, "문자열 보기", () => {
-          el("string-asset").value = item.id;
-          el("string-query").value = "";
-          el("string-kind").value = "";
-          resetStrings();
-          setView("strings");
-        });
+        if (item.status === "OK") button(row, "문자열 보기", () => openStrings("",item.id));
       } else {
         const row = renderPosition(host,item,labels[item.kind]);
         if (item.reason) add(row,"span",item.reason);
@@ -456,43 +500,48 @@ function renderAnalysis() {
 }
 
 function stringFilters() {
-  return {
-    query:el("string-query").value, kind:el("string-kind").value,
-    asset:el("string-asset").value || null,
-  };
+  return {query:el("string-query").value,asset:stringAsset};
 }
 
 function resetStrings() {
   positionGeneration++;
+  stringGeneration++;
   selectedString = "";
   stringOffset = 0;
+  stringLoading = false;
+  stringTotal = null;
   positionOffset = 0;
   el("occurrences").hidden = true;
+  el("string-empty").hidden = true;
+  el("string-list").replaceChildren();
+  el("clear-string-asset").hidden = !stringAsset;
+  el("string-count").textContent = "";
 }
 
 async function renderStrings() {
+  if (stringLoading || currentView !== "strings" || !sessionId) return;
   const sid = sessionId;
   const generation = ++stringGeneration;
-  const data = await load(sessionURL(sid) + "/strings", {...stringFilters(),offset:stringOffset});
-  if (!isActive(sid,generation,stringGeneration) || currentView !== "strings") return;
-  el("string-count").textContent = data.total + "개";
-  el("strings-prev").disabled = stringOffset === 0;
-  el("strings-next").disabled = stringOffset + pageSize >= data.total;
-  el("string-list").replaceChildren();
-  for (const group of data.items) {
-    const row = add(el("string-list"),"tr");
-    const text = add(row,"td");
-    button(text, group.value || "(빈 문자열)", () => {
-      selectedString = group.id;
-      positionOffset = 0;
-      void renderOccurrences(true).catch(statusError);
-    });
-    add(row,"td",group.kind === "URL" ? (group.dynamic ? "경로 템플릿" : "URL·경로") : "일반 문자열");
-    add(row,"td",formatLocation(group.positions[0]) + (group.count > 1 ? " · 외 " + (group.count - 1) + "곳" : ""));
-  }
-  if (!data.items.length) {
-    const empty = add(add(el("string-list"),"tr"),"td","조건에 맞는 문자열이 없습니다.");
-    empty.colSpan = 3;
+  stringLoading = true;
+  try {
+    const data = await load(sessionURL(sid) + "/strings", {...stringFilters(),offset:stringOffset});
+    if (!isActive(sid,generation,stringGeneration) || currentView !== "strings") return;
+    stringTotal = data.total;
+    el("string-count").textContent = data.total + "개";
+    el("string-empty").hidden = data.total > 0;
+    for (const group of data.items) {
+      const value = group.value.replaceAll("\n","\\n").replaceAll("\r","\\r").replaceAll("\t","\\t");
+      const node = button(el("string-list"), value || "(빈 문자열)", () => {
+        el("string-list").querySelector('[aria-current="true"]')?.removeAttribute("aria-current");
+        node.setAttribute("aria-current","true");
+        selectedString = group.id;
+        positionOffset = 0;
+        void renderOccurrences(true).catch(statusError);
+      },"string-line");
+    }
+    stringOffset += data.items.length;
+  } finally {
+    if (generation === stringGeneration) stringLoading = false;
   }
 }
 
@@ -504,7 +553,9 @@ async function renderOccurrences(reset) {
   });
   if (!isActive(sid,generation,positionGeneration) || !data.items.length) return;
   if (reset) el("occurrence-list").replaceChildren();
-  for (const item of data.items[0].positions) renderPosition(el("occurrence-list"),item,"문자열 위치");
+  const group = data.items[0];
+  el("occurrence-type").textContent = group.kind === "URL" ? (group.dynamic ? "경로 템플릿" : "URL·경로") : "일반 문자열";
+  for (const item of group.positions) renderPosition(el("occurrence-list"),item,"문자열 위치");
   el("occurrences").hidden = false;
   el("occurrences-more").hidden = positionOffset + pageSize >= data.total;
 }
@@ -517,6 +568,7 @@ function setView(view) {
   }
   closePreview();
   if (view === "strings" && sessionId) void renderStrings().catch(statusError);
+  if (view === "analysis") renderAnalysis();
 }
 
 function changeSession(id) {
@@ -529,6 +581,7 @@ function changeSession(id) {
   latestDetail = null;
   evidenceOpen = false;
   closePreview();
+  stringAsset = null;
   resetStrings();
   el("workspace").hidden = true;
   if (savedView() && currentView !== "routes") setView("routes");
@@ -539,36 +592,42 @@ async function refresh() {
   if (refreshRunning) return;
   refreshRunning = true;
   try {
-    const [live, sites] = await Promise.all([load(api),load(savedApi)]);
+    const reload = url => load(url).catch(error => ({error,items:[]}));
+    const [live, saved, projectList] = await Promise.all([load(api),reload(savedApi),reload(projectsApi)]);
+    const projects = projectList.items ?? projectList;
+    const sites = saved.items ?? saved;
+    if (projects.length) {
+      if (!projects.some(project => project.id === projectId)) projectId = projects[0].id;
+      updateOptions("projects",projects.map(project => [project.id,project.name]),projectId);
+    }
     const sessions = [...live, ...sites.map(site => ({
-      id:"saved:" + site.id, site:site.id, origin:site.origin, state:"saved", revision:site.revision,
-    }))];
+      id:"saved:" + site.id, site:site.id, project:site.project, origin:site.origin, state:"saved", revision:site.revision,
+    }))].filter(item => (item.project || "legacy") === projectId);
     const selection = sessions.find(session => session.id === sessionId) || sessions[0];
     if (sessionId !== (selection?.id || "")) changeSession(selection?.id || "");
     siteId = selection?.site || "";
     updateOptions("sessions",sessions.map(s => [s.id,s.origin + " · " + labels[s.state]]),sessionId);
     el("sessions").disabled = !sessions.length;
     el("empty").hidden = Boolean(selection);
-    el("status").textContent = selection
+    const captureStatus = selection
       ? labels[selection.state] + (savedView() ? " · 경로와 검토 근거" : " · 수집 " + selection.record_count + "건")
         + (selection.omitted ? " · 누락 " + selection.omitted + "건" : "")
+        + (selection.analyzing ? " · JS 분석 중" : "")
         + (selection.archive_error ? " · JS 근거 저장 실패" : "")
       : "";
-    if (!selection || selection.revision === mapRevision) return;
+    el("status").textContent = [captureStatus,saved.error?.message,projectList.error?.message].filter(Boolean).join(" · ");
+    const revision = selection && [selection.revision,selection.analysis_version,selection.analyzing].join(":");
+    if (!selection || revision === mapRevision) return;
     const sid = sessionId;
     const data = await load((savedView(sid) ? savedApi + "/" + siteId : sessionURL(sid)) + "/map");
     if (sessionId !== sid) return;
     sessionData = data;
-    mapRevision = selection.revision;
+    mapRevision = revision;
     el("workspace").hidden = false;
-    const assetSelect = el("string-asset").value;
-    const assets = data.assets.filter(asset => asset.status === "OK");
-    updateOptions("string-asset",[["","모든 파일"],...assets.map(asset => [asset.id,filename(asset.url)])],
-      assets.some(asset => asset.id === assetSelect) ? assetSelect : "");
     renderTree();
-    renderAnalysis();
-    if (currentView === "strings") await renderStrings();
-    else if (currentView === "routes") await renderDetail();
+    if (currentView === "analysis") renderAnalysis();
+    if (currentView === "strings" && (stringOffset === 0 || nearStringEnd())) void renderStrings().catch(statusError);
+    else if (currentView === "routes") void renderDetail().catch(statusError);
   } catch (error) {
     statusError(error);
   } finally {
@@ -576,17 +635,47 @@ async function refresh() {
   }
 }
 
+function chooseProject(id) {
+  projectId = id;
+  localStorage.setItem("chrome-map-project",id);
+  const url = new URL(location.href);
+  url.searchParams.set("project",id);
+  history.replaceState(null,"",url);
+  changeSession("");
+  void refresh();
+}
+
+el("projects").addEventListener("change",() => chooseProject(el("projects").value));
+el("project-form").addEventListener("submit",async event => {
+  event.preventDefault();
+  const input = el("project-name");
+  try {
+    const created = await load(projectsApi,{name:input.value});
+    input.value = "";
+    chooseProject(created.id);
+  } catch (error) {
+    statusError(error);
+  }
+});
+
 el("sessions").addEventListener("change", () => {
   changeSession(el("sessions").value);
   void refresh();
 });
 el("route-query").addEventListener("input",renderTree);
+el("show-js-routes").addEventListener("change",() => {
+  renderTree();
+  void renderDetail().catch(statusError);
+});
+el("tree-expand").addEventListener("click",() => setBranches(true));
+el("tree-collapse").addEventListener("click",() => setBranches(false));
 el("requests").addEventListener("change", () => {
   recordId = el("requests").value;
+  el("evidence-list").replaceChildren();
   void renderDetail().catch(statusError);
 });
 el("find-js").addEventListener("click", () => {
-  evidenceOpen = true;
+  evidenceOpen = !evidenceOpen;
   void renderDetail().catch(statusError);
 });
 el("route-review").addEventListener("submit",event => void saveReview(event));
@@ -600,16 +689,16 @@ el("string-query").addEventListener("input", () => {
   resetStrings();
   stringTimer = setTimeout(() => void renderStrings().catch(statusError),120);
 });
-for (const id of ["string-kind","string-asset"]) el(id).addEventListener("change", () => {
-  resetStrings();
-  void renderStrings().catch(statusError);
+el("clear-string-asset").addEventListener("click", () => {
+  openStrings(el("string-query").value);
 });
-for (const [id, delta] of [["strings-prev",-pageSize],["strings-next",pageSize]]) {
-  el(id).addEventListener("click", () => {
-    stringOffset = Math.max(0,stringOffset + delta);
-    void renderStrings().catch(statusError);
-  });
+function nearStringEnd() {
+  const scroller = el("string-scroll");
+  return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 100;
 }
+el("string-scroll").addEventListener("scroll",() => {
+  if (nearStringEnd() && (stringTotal === null || stringOffset < stringTotal)) void renderStrings().catch(statusError);
+});
 el("occurrences-more").addEventListener("click", () => {
   positionOffset += pageSize;
   void renderOccurrences(false).catch(statusError);

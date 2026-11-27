@@ -14,8 +14,15 @@
 <main>
   <div class="heading">
     <h1>Chrome 지도</h1>
-    <label for="sessions">지도 선택 <select id="sessions"></select></label>
+    <div class="detail-controls">
+      <label for="projects">프로젝트 <select id="projects"></select></label>
+      <label for="sessions">지도 선택 <select id="sessions"></select></label>
+    </div>
   </div>
+  <form id="project-form" class="detail-controls">
+    <input id="project-name" maxlength="80" aria-label="새 프로젝트 이름" placeholder="새 프로젝트 이름" required>
+    <button type="submit">프로젝트 만들기</button>
+  </form>
   <p id="status" role="status"></p>
   <div id="empty">점검할 웹 탭에서 <strong>Pentest Map Chrome 캡처</strong> 확장을 열고 이 탭 캡처를 시작하세요. 시작한 뒤 페이지를 새로고침하면 이미 로드했던 청크도 다시 관찰할 수 있습니다.</div>
   <section id="workspace" hidden>
@@ -28,6 +35,11 @@
       <aside class="card">
         <div class="panel-heading"><h2>경로</h2><span id="route-count"></span></div>
         <input id="route-query" type="search" placeholder="경로 또는 Method 검색" aria-label="경로 또는 Method 검색">
+        <div class="detail-controls tree-controls">
+          <label><input id="show-js-routes" type="checkbox"> JS 참조도 보기</label>
+          <button id="tree-expand" type="button">모두 펼치기</button>
+          <button id="tree-collapse" type="button">모두 접기</button>
+        </div>
         <div id="route-tree" class="scroll"></div>
       </aside>
       <article class="card detail">
@@ -35,7 +47,7 @@
         <div id="route-detail" hidden>
           <div class="detail-controls" id="live-controls">
             <label>HTTP 기록 <select id="requests"></select></label>
-            <button type="button" id="find-js">JS에서 찾기</button>
+            <button type="button" id="find-js" aria-controls="evidence" aria-expanded="true">JS 근거 접기</button>
           </div>
           <div id="route-fields"></div>
           <section id="saved-evidence" hidden>
@@ -71,23 +83,16 @@
       <div class="panel-heading"><h2>JS 문자열</h2><span id="string-count"></span></div>
       <div class="filters">
         <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">
-        <select id="string-kind" aria-label="문자열 유형">
-          <option value="">모든 유형</option><option value="URL">URL·경로</option><option value="TEXT">일반 문자열</option>
-        </select>
-        <select id="string-asset" aria-label="JavaScript 파일"><option value="">모든 파일</option></select>
+        <button id="clear-string-asset" type="button" hidden>모든 파일 보기</button>
       </div>
-      <div class="table-wrap scroll">
-        <table>
-          <thead><tr><th scope="col">문자열</th><th scope="col">유형</th><th scope="col">발견 위치</th></tr></thead>
-          <tbody id="string-list"></tbody>
-        </table>
+      <div class="scroll" id="string-scroll" aria-label="JS 문자열 목록">
+        <div id="string-list"></div>
+        <div id="string-end" aria-hidden="true"></div>
       </div>
-      <div class="pagination">
-        <button type="button" id="strings-prev">이전</button>
-        <button type="button" id="strings-next">다음</button>
-      </div>
+      <p id="string-empty" hidden>조건에 맞는 문자열이 없습니다.</p>
       <section id="occurrences" hidden>
         <h3>등장 위치</h3>
+        <p id="occurrence-type"></p>
         <div id="occurrence-list"></div>
         <button type="button" id="occurrences-more" hidden>다음 위치 보기</button>
       </section>
