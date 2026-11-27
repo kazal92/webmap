@@ -55,7 +55,8 @@
           <button id="graph-zoom-out" type="button" aria-label="축소">−</button>
           <button id="graph-zoom-in" type="button" aria-label="확대">+</button>
           <button id="graph-fit" type="button">전체 맞춤</button>
-          <button id="graph-reset" type="button">배치 초기화</button>
+          <button id="graph-sort-horizontal" type="button" aria-pressed="true">좌우 정렬</button>
+          <button id="graph-sort-vertical" type="button" aria-pressed="false">위아래 정렬</button>
           <button id="graph-fullscreen" type="button" aria-pressed="false">전체화면</button>
           <span id="graph-legend" class="graph-legend" hidden>노란색 · JS 참조만</span>
         </div>
@@ -66,6 +67,7 @@
       <article class="card detail" id="route-inspector">
         <div id="graph-detail-header">
           <h2 id="route-title">경로를 선택하세요</h2>
+          <button id="graph-detail-minimize" type="button" hidden>최소화</button>
           <button id="graph-detail-close" type="button" aria-label="경로 상세 닫기" hidden>상세 닫기</button>
         </div>
         <div id="route-detail" hidden>
@@ -73,14 +75,14 @@
             <label>HTTP 기록 <select id="requests"></select></label>
             <button type="button" id="find-js" aria-controls="evidence" aria-expanded="true">JS 근거 접기</button>
           </div>
+          <p id="exchange-empty" role="status" hidden></p>
+          <div id="exchange" class="exchange" role="region" aria-label="HTTP 요청·응답"></div>
           <div id="route-fields"></div>
           <section id="saved-evidence" hidden>
             <h3>저장된 HTTP 상태와 JS 위치</h3>
             <p id="saved-statuses"></p>
             <ul id="saved-positions"></ul>
           </section>
-          <p id="exchange-empty" hidden></p>
-          <div id="exchange" class="exchange"></div>
           <section id="evidence" hidden>
             <h3>JS 근거</h3>
             <div id="evidence-list"></div>
@@ -101,6 +103,7 @@
         </div>
         <button id="graph-detail-resize" type="button" aria-label="상세창 크기 조절" title="드래그 또는 방향키로 크기 조절" hidden></button>
       </article>
+      <button id="graph-detail-restore" type="button" hidden></button>
     </div>
     <div id="scripts" class="view js-split" hidden>
       <aside class="card">
@@ -117,6 +120,7 @@
             <button id="js-open-strings" type="button">문자열 보기</button>
           </div>
           <p id="js-location" hidden></p>
+          <p id="js-position-message" class="exchange-meta" hidden></p>
           <div id="js-exchange" class="exchange"></div>
           <h3>코드에서 발견된 경로</h3>
           <div id="js-references"></div>
@@ -129,7 +133,7 @@
     </div>
     <div id="strings" class="view card" hidden>
       <div class="panel-heading"><h2>JS 문자열</h2><span id="string-count"></span></div>
-      <p id="saved-strings-info" hidden>보관 중인 JS 원문이 없습니다. 이 사이트를 캡처하면 문자열을 볼 수 있어요.</p>
+      <p id="saved-strings-info" hidden>JS 문자열 검색은 서버에 보관 중인 캡처에서 사용할 수 있습니다. 저장된 소스는 JS 트리에서 열 수 있습니다.</p>
       <div id="live-strings">
         <div class="filters">
           <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">

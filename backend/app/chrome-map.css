@@ -31,6 +31,7 @@ body.resizing-routes{cursor:col-resize;user-select:none}
 .exchange{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
 .exchange section{min-width:0}
 .exchange-meta,.copy-status,#exchange-empty,#js-status,#js-location{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#exchange-empty{margin:12px 0;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#f4f7f6}
 .copy-status{grid-column:1/-1;margin:0}
 .copy-status:empty{display:none}
 .source-mark{background:#ffdf65;color:inherit}
@@ -72,7 +73,8 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 #routes.graph-mode #route-inspector{position:fixed;z-index:2;left:var(--inspector-x);top:var(--inspector-y);width:var(--inspector-width);height:var(--inspector-height);display:flex;flex-direction:column;padding:0;overflow:hidden;box-shadow:0 12px 36px #18332d40}
 #routes.graph-mode #graph-detail-header{display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--soft);cursor:move;touch-action:none;user-select:none}
 #routes.graph-mode #route-title{min-width:0;margin:0;font-size:16px}
-#graph-detail-close{flex:none}
+#graph-detail-close,#graph-detail-minimize{flex:none}
+#graph-detail-restore{position:fixed;z-index:2;right:12px;bottom:12px;max-width:calc(100% - 24px);text-overflow:ellipsis;white-space:nowrap;overflow:hidden;box-shadow:0 4px 12px #18332d26}
 #routes.graph-mode #route-detail{flex:1;min-height:0;overflow:auto;padding:12px 14px 30px}
 #graph-detail-resize{position:absolute;right:3px;bottom:3px;width:24px;height:24px;padding:0;cursor:nwse-resize;touch-action:none;background:var(--white)}
 #graph-detail-resize::before{content:"";display:block;width:10px;height:10px;margin:auto;border-right:2px solid var(--accent);border-bottom:2px solid var(--accent)}

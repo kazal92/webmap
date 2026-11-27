@@ -6,6 +6,26 @@ const { TraceMap, originalPositionFor } = require("@jridgewell/trace-mapping");
 const fs = require("node:fs");
 
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
+let map = null;
+if (input.map) {
+  try { map = new TraceMap(input.map); }
+  catch { map = null; }
+}
+function mappedLocation(line, column) {
+  if (!map) return null;
+  try {
+    const point = originalPositionFor(map,{line,column});
+    if (point.source && point.source.length <= 2048 && point.line != null && point.column != null) {
+      return {file:point.source,line:point.line,column:point.column + 1};
+    }
+  } catch {}
+  return null;
+}
+if (input.position) {
+  const {line,column} = input.position;
+  process.stdout.write(JSON.stringify({original:mappedLocation(line,column - 1)}));
+  process.exit(0);
+}
 const ast = (() => {
   try {
     return parse(input.text, {sourceType:"unambiguous",plugins:["jsx","typescript"]});
@@ -67,22 +87,14 @@ const calls=[], edges=[], hints=[], strings=[], seenFunctions=new Map();
 let stringsLimited=false;
 const methods=new Set(["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]);
 const lineMap = new Map();
-let map = null;
-if (input.map) {
-  try { map = new TraceMap(input.map); }
-  catch { map = null; }
-}
 function location(node) {
   const {line,column}=node.loc.start;
   const result={line,column:column+1};
   if (map) {
     const key=line+":"+column;
-    if (!lineMap.has(key)) {
-      try { lineMap.set(key,originalPositionFor(map,{line,column})); }
-      catch { lineMap.set(key,null); }
-    }
-    const p=lineMap.get(key);
-    if (p?.source && p.source.length<=2048 && p.line != null && p.column != null) result.original={file:p.source,line:p.line,column:p.column+1};
+    if (!lineMap.has(key)) lineMap.set(key,mappedLocation(line,column));
+    const original = lineMap.get(key);
+    if (original) result.original = original;
   }
   return result;
 }

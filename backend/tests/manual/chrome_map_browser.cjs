@@ -115,12 +115,29 @@ async function connect(url) {
       assert(await evaluate(dashboard,"document.querySelector('#saved-positions').textContent.includes('.js:')"));
       assert(await evaluate(dashboard,"document.querySelector('#saved-statuses').textContent.includes('200')"));
       assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden"));
-      assert(await evaluate(dashboard,"document.querySelector('#exchange-empty').textContent.includes('원문을 보관 중인 캡처가 없습니다')"));
+      assert(await evaluate(dashboard,"document.querySelector('#exchange-empty').textContent.startsWith('원문 보관 종료')"));
+      await waitFor(() => evaluate(dashboard,"!!document.querySelector('#saved-positions button')"),"재시작 후 Chrome 실행 위치 링크");
+      await uiClick(dashboard,"#saved-positions button");
+      await waitFor(() => evaluate(dashboard,"!document.querySelector('#scripts').hidden && !!document.querySelector('#js-response-raw mark')"),"저장된 JS 원문에서 실행 위치 강조");
+      assert(await evaluate(dashboard,"document.querySelector('#js-request-raw').closest('section').hidden && document.querySelector('#js-response-meta').textContent.includes('저장된 JS 소스') && !document.querySelector('#js-response-copy').disabled"));
+      const savedMap = await read(archive + "/" + saved[0].id + "/map");
+      const savedCode = savedMap.assets.filter(row=>row.status === "OK");
+      let detailAsset;
+      for (const asset of savedCode) {
+        const details = await read(archive + "/" + saved[0].id + "/scripts/" + asset.id);
+        if (details.references.some(ref=>ref.path === "/api/items/export")) {
+          detailAsset = new URL(asset.url).pathname;
+          break;
+        }
+      }
+      assert(detailAsset,"코드에서만 찾은 경로의 분석 결과도 저장");
+      await evaluate(dashboard,"[...document.querySelectorAll('#js-tree [data-script-path]')].find(node=>node.dataset.scriptPath===" + JSON.stringify(detailAsset) + ").click()");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#js-references').textContent.includes('/api/items/export') && document.querySelector('#js-response-raw').textContent.includes('/api/items/export')"),"재시작 후 분석된 파일의 경로와 소스 표시");
       assert.deepEqual(await evaluate(dashboard,"[...document.querySelectorAll('#views button')].map(node=>node.textContent)"),["경로 지도","JS 트리","JS 문자열"]);
       await uiClick(dashboard,"[data-view=strings]");
       assert(await evaluate(dashboard,"!document.querySelector('#strings').hidden && !document.querySelector('#saved-strings-info').hidden"));
       await uiClick(dashboard,"[data-view=scripts]");
-      assert(await evaluate(dashboard,"!document.querySelector('#scripts').hidden && document.querySelector('#js-tree').textContent.includes('보관 중인 JavaScript 요청이 없습니다')"));
+      assert(await evaluate(dashboard,"!document.querySelector('#scripts').hidden && !!document.querySelector('#js-tree [data-script-path]')"));
       await evaluate(dashboard,"document.querySelector('#project-name').value='삭제 시험 프로젝트';document.querySelector('#project-form').requestSubmit()");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#projects').selectedOptions[0]?.text==='삭제 시험 프로젝트'"),"삭제할 시험 프로젝트 준비");
       await evaluate(dashboard,"window.confirm=(message)=>{window.fixtureConfirm=message;return false;}");
@@ -139,15 +156,20 @@ async function connect(url) {
       const second = await read(captureApi + "start",{method:"POST",headers:fixtureHeaders,
         body:JSON.stringify({project:saved[0].project,origin:new URL(other).origin})});
       await read(captureApi + second.id + "/record",{method:"POST",headers:fixtureHeaders,body:JSON.stringify({
-        id:crypto.randomUUID(),url:other + "api/other-origin",document:other,method:"GET",at:1,status:200,
-        request_body:{state:"none"},response_body:{state:"none"},
+        id:crypto.randomUUID(),url:other + "api/other-origin",document:other,method:"GET",at:1,wire_status:502,
+        wire_response_headers:{"X-Fixture":"headers-retained"},request_body:{state:"none"},response_body:{state:"unavailable"},
       })});
       await evaluate(dashboard,"const projects=document.querySelector('#projects');projects.value=" + JSON.stringify(saved[0].project) + ";projects.dispatchEvent(new Event('change'))");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#site-choice').hidden && document.querySelector('#sites').options.length===2"),"사이트가 여러 개일 때 드롭다운 표시");
       await evaluate(dashboard,"const sites=document.querySelector('#sites');sites.value=" + JSON.stringify(second.site) + ";sites.dispatchEvent(new Event('change'))");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree').textContent.includes('/api/other-origin') && !document.querySelector('#route-tree').textContent.includes('/api/items/{id}/detail')"),"새 사이트로 바꿔도 경로가 섞이지 않음");
+      await uiClick(dashboard,"[data-view=routes]");
+      await selectRoute(dashboard,"GET /api/other-origin");
+      await waitFor(() => evaluate(dashboard,"!document.querySelector('#exchange').hidden && document.querySelector('#response-meta').textContent.includes('본문 미수집') && document.querySelector('#response-raw').textContent.startsWith('HTTP/1.1 502 Bad Gateway\\r\\n') && document.querySelector('#response-raw').textContent.includes('X-Fixture: headers-retained') && !document.querySelector('#response-copy').disabled"),"본문 미수집과 확보한 전송 상태·응답 헤더 표시");
+      assert(await evaluate(dashboard,"document.querySelector('#request-meta').textContent.includes('본문 없음')"));
       console.log(JSON.stringify({restarted:true, savedMap:true, reviewNoteRestored:true, codeLocationRestored:true,
-        savedTabsVisible:true, projectDeleteWithConfirmation:true, responsiveSplit:true, separatedSiteViews:true}));
+        savedJsSource:true, savedJsReferences:true, savedJsHighlight:true, savedTabsVisible:true,
+        projectDeleteWithConfirmation:true, responsiveSplit:true, separatedSiteViews:true}));
       return;
     }
     const worker = await waitFor(async () => (await cdp("Target.getTargets"))
@@ -266,6 +288,31 @@ async function connect(url) {
     assert(details.fields.some(f => f.names.includes("label")));
     assert(details.response_headers["X-Fixture-Response"] || details.response_headers["x-fixture-response"]);
 
+    async function verifyRuntimeJump(requestID) {
+      const request = await read(capture + "/records/" + requestID);
+      let match;
+      for (const [index,frame] of request.initiator.entries()) {
+        const location = await read(capture + "/records/" + requestID + "/initiators/" + index);
+        if (!location.asset) continue;
+        const source = (await read(capture + "/records/" + location.asset)).response_body.text;
+        const lines = source?.match(/[^\r\n\u2028\u2029]*(?:\r\n|[\n\r\u2028\u2029]|$)/g) || [];
+        const offset = lines.slice(0,frame.line-1).join("").length + frame.column-1;
+        if (source && offset < source.length) {
+          match = {index,frame,location,source,offset};
+          break;
+        }
+      }
+      assert(match,"실제로 실행된 캡처 JS 파일 확인");
+      await evaluate(dashboard,"(()=>{const records=document.querySelector('#requests');records.value="+JSON.stringify(requestID)+";records.dispatchEvent(new Event('change'));})()");
+      await waitFor(() => evaluate(dashboard,"latestDetail?.id==="+JSON.stringify(requestID)+" && document.querySelectorAll('#evidence-list .runtime-source').length>"+match.index),"Chrome 실행 위치 링크");
+      await evaluate(dashboard,"document.querySelectorAll('#evidence-list .runtime-source')["+match.index+"].click()");
+      await waitFor(() => evaluate(dashboard,"!document.querySelector('#scripts').hidden && document.querySelector('#js-response-raw mark') && document.querySelector('#js-requests').value==="+JSON.stringify(match.location.asset)),"JS 트리의 캡처 소스로 이동");
+      const highlighted = await evaluate(dashboard,"(()=>{const raw=document.querySelector('#js-response-raw');const mark=raw.querySelector('mark');return {offset:mark.previousSibling.textContent.length-(raw.textContent.indexOf('\\r\\n\\r\\n')+4),text:mark.textContent,location:document.querySelector('#js-location').textContent};})()");
+      assert.equal(highlighted.offset,match.offset);
+      assert.equal(highlighted.text,String.fromCodePoint(match.source.codePointAt(match.offset)));
+      assert(highlighted.location.includes(":" + match.frame.line + ":" + match.frame.column));
+    }
+
     await evaluate(browserPage,"(async()=>{await (await fetch('/api/cache-proof')).text();await (await fetch('/api/cache-proof')).text()})()");
     const cached = await waitFor(async () => {
       const path = (await read(capture + "/map")).routes.find(r => r.path === "/api/cache-proof");
@@ -329,12 +376,14 @@ async function connect(url) {
     await uiClick(dashboard,"#review-save");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#review-result').textContent.includes('저장했습니다')"),"실시간 지도에서 메모 저장");
     await waitFor(() => evaluate(dashboard,"!document.querySelector('#evidence').hidden && document.querySelector('#evidence-list').textContent.includes('템플릿 일치') && document.querySelector('#evidence-list').textContent.includes('실제 요청 시작 위치')"),"JS 근거 기본 펼침");
+    await verifyRuntimeJump(get.records[0].id);
+    await uiClick(dashboard,"[data-view=routes]");
     assert(await evaluate(dashboard,"!document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
     await uiClick(dashboard,"#show-js-routes");
-    assert(await evaluate(dashboard,"[...document.querySelectorAll('#route-tree [data-js-only]')].some(node => node.textContent.includes('/api/items/export') && node.querySelector('[data-method=unknown]')?.textContent==='미확인' && node.querySelector('.source-dot')?.title==='문자열 참조')"));
-    await selectRoute(dashboard,"미확인 /api/items/export");
+    assert(await evaluate(dashboard,"[...document.querySelectorAll('#route-tree [data-js-only]')].some(node => node.textContent.includes('/api/items/export') && node.querySelector('[data-method=unknown]')?.textContent==='?' && node.querySelector('[data-method=unknown]').title==='메서드 미확인' && node.querySelector('.source-dot')?.title==='문자열 참조')"));
+    await selectRoute(dashboard,"? /api/items/export");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#route-title').textContent.includes('/api/items/export') && document.querySelector('#evidence-list').textContent.includes('문자열 참조')"),"JS에서 발견한 경로의 상세 근거");
-    assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden"));
+    assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden && document.querySelector('#exchange-empty').textContent.startsWith('요청 미관찰')"));
     await uiClick(dashboard,"#show-js-routes");
     assert(await evaluate(dashboard,"document.querySelector('#route-detail').hidden && !document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
     await uiClick(dashboard,"#path-graph-view");
@@ -342,12 +391,18 @@ async function connect(url) {
     const routeNode = "routeGraph.nodes().find(node=>node.data('label')==='POST /api/items/42/detail')";
     const graph = await graphLabels();
     assert(graph.includes("POST /api/items/42/detail") && graph.includes("GET /api/items/42/detail") && !graph.some(label=>label.includes("/api/items/export")));
+    const badges = await evaluate(dashboard,`routeGraph.nodes('[routeId]').filter(node=>['GET','POST'].includes(node.data('method')))
+      .map(node=>[node.data('method'),node.style('background-image')])`);
+    const badgesByMethod = new Map(badges);
+    assert.match(badgesByMethod.get("GET"),/data:image\/png/);
+    assert.match(badgesByMethod.get("POST"),/data:image\/png/);
+    assert.notEqual(badgesByMethod.get("GET"),badgesByMethod.get("POST"));
     assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && routeGraph.width()>innerWidth*.91 && routeGraph.height()>=345"));
     await dashboard("Page.bringToFront");
     await evaluate(dashboard,"document.querySelector('#route-graph').scrollIntoView({block:'center'});new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
     await evaluate(dashboard,"window.graphTouches=[];routeGraph.on('tap mousedown', event=>graphTouches.push({type:event.type,label:event.target.data?.('label'),position:event.renderedPosition}));void 0");
-    async function graphMouse(type, point, pressed = false) {
-      return dashboard("Input.dispatchMouseEvent",{type,...point,button:type==="mouseMoved" ? "none" : "left",
+    async function graphMouse(type, point, pressed = false, mouseButton = type==="mouseMoved" ? "none" : "left") {
+      return dashboard("Input.dispatchMouseEvent",{type,...point,button:mouseButton,
         buttons:pressed ? 1 : 0,clickCount:type==="mouseMoved" ? 0 : 1});
     }
     const graphPoint = () => evaluate(dashboard,"(()=>{const p=" + routeNode + ".renderedPosition();const canvas=routeGraph.container();const rect=canvas.getBoundingClientRect();return {x:rect.left+canvas.clientLeft+p.x,y:rect.top+canvas.clientTop+p.y};})()");
@@ -356,9 +411,9 @@ async function connect(url) {
     async function dragInspector(selector,dx,dy) {
       const start = await evaluate(dashboard,"(()=>{const bounds=document.querySelector("+JSON.stringify(selector)+").getBoundingClientRect();return {x:bounds.left+Math.min(bounds.width/2,24),y:bounds.top+bounds.height/2};})()");
       await graphMouse("mousePressed",start,true);
-      await graphMouse("mouseMoved",{x:start.x+dx/2,y:start.y+dy/2},true);
+      await graphMouse("mouseMoved",{x:start.x+dx/2,y:start.y+dy/2},true,"left");
       const end = {x:start.x+dx,y:start.y+dy};
-      await graphMouse("mouseMoved",end,true);
+      await graphMouse("mouseMoved",end,true,"left");
       await graphMouse("mouseReleased",end);
     }
     const point = await graphPoint();
@@ -369,6 +424,13 @@ async function connect(url) {
       throw new Error(error.message + " · " + JSON.stringify({point,details}));
     });
     assert.deepEqual(await graphLabels(),graph);
+    await waitFor(() => evaluate(dashboard,"!document.querySelector('#exchange').hidden && document.querySelector('#request-raw').textContent.startsWith('POST ') && document.querySelector('#response-raw').textContent.includes('LOCAL_FIXTURE_POST')"),"그래프 상세에서 요청·응답 원문 표시");
+    assert.equal(await copied("request"),postRaw);
+    assert.match(await copied("response"),/LOCAL_FIXTURE_POST 상품/);
+    await uiClick(dashboard,"#graph-detail-minimize");
+    assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && !document.querySelector('#graph-detail-restore').hidden && document.querySelector('#graph-detail-restore').textContent.includes('POST /api/items/42/detail')"));
+    await uiClick(dashboard,"#graph-detail-restore");
+    assert(await evaluate(dashboard,"!document.querySelector('#route-inspector').hidden && document.querySelector('#graph-detail-restore').hidden && document.querySelector('#request-raw').textContent.startsWith('POST ')"));
     const initialInspector = await inspectorRect();
     await dragInspector("#graph-detail-header",-64,0);
     const movedInspector = await inspectorRect();
@@ -377,10 +439,14 @@ async function connect(url) {
     const resizedInspector = await inspectorRect();
     assert(resizedInspector.width < movedInspector.width-40 && resizedInspector.height < movedInspector.height-25);
     assert(await inspectorInside());
+    await verifyRuntimeJump(post.records[0].id);
+    await uiClick(dashboard,"[data-view=routes]");
     await uiClick(dashboard,"#graph-detail-close");
+    await evaluate(dashboard,"document.querySelector('#route-graph').scrollIntoView({block:'center'});new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
     assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && routeGraph.width()>innerWidth*.91"));
     await uiClick(dashboard,"#show-js-routes");
     assert(await evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('kind')==='js' && node.data('label').includes('/api/items/export'))"));
+    assert(await evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('method')==='?' && node.style('background-image').includes('data:image/png'))"));
     await uiClick(dashboard,"#show-js-routes");
     assert.deepEqual(await graphLabels(),graph);
     const edgePoint = () => evaluate(dashboard,routeNode + ".connectedEdges().first().targetEndpoint()");
@@ -400,6 +466,7 @@ async function connect(url) {
     await evaluate(browserPage,"fetch('/api/items/graph-update').then(response=>response.text())");
     await waitFor(() => evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('label')==='GET /api/items/graph-update')"),"새 HTTP 경로가 그래프에 추가");
     assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
+    await evaluate(dashboard,"void " + routeNode + ".emit('tap')");
     const oldPan = await evaluate(dashboard,"routeGraph.pan()");
     const empty = await evaluate(dashboard,"(()=>{const rect=routeGraph.container().getBoundingClientRect();return {x:rect.left+12,y:rect.top+12};})()");
     await graphMouse("mousePressed",empty,true);
@@ -407,10 +474,15 @@ async function connect(url) {
     await graphMouse("mouseMoved",{x:empty.x+35,y:empty.y+21},true);
     await graphMouse("mouseReleased",{x:empty.x+35,y:empty.y+21});
     assert.notDeepEqual(await evaluate(dashboard,"routeGraph.pan()"),oldPan);
+    assert(await evaluate(dashboard,"!document.querySelector('#route-inspector').hidden"));
+    await graphMouse("mousePressed",empty,true);
+    await graphMouse("mouseReleased",empty);
+    assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && document.querySelector('#graph-detail-restore').hidden"));
     const zoom = await evaluate(dashboard,"routeGraph.zoom()");
     await uiClick(dashboard,"#graph-zoom-in");
     assert(await evaluate(dashboard,"routeGraph.zoom()>" + zoom));
     await uiClick(dashboard,"#graph-fit");
+    assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
     await uiClick(dashboard,"#graph-fullscreen");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#graph-fullscreen').getAttribute('aria-pressed')==='true' && (document.fullscreenElement?.id==='workspace' || document.querySelector('#workspace').classList.contains('graph-fullscreen-fallback'))"),"경로 그래프 전체화면 진입");
     await evaluate(dashboard,"void " + routeNode + ".emit('tap')");
@@ -428,7 +500,28 @@ async function connect(url) {
     await dashboard("Emulation.clearDeviceMetricsOverride");
     await waitFor(async () => (await inspectorRect()).width === resizedInspector.width,"화면 확대 후 저장된 상세창 크기 복원");
     await uiClick(dashboard,"#graph-detail-close");
-    await uiClick(dashboard,"#graph-reset");
+    await uiClick(dashboard,"#graph-sort-vertical");
+    assert(await evaluate(dashboard,"document.querySelector('#graph-sort-vertical').getAttribute('aria-pressed')==='true' && routeGraph.edges().every(edge=>edge.source().position('y')<edge.target().position('y'))"));
+    const verticalBeforeDrag = await evaluate(dashboard,routeNode + ".position()");
+    assert(await evaluate(dashboard,"localStorage.getItem(graphStorageKey)!==null && localStorage.getItem(graphPositionsKey())===null"));
+    await evaluate(dashboard,"document.querySelector('#route-graph').scrollIntoView({block:'center'});new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+    const downFrom = await graphPoint();
+    const downTo = {x:downFrom.x + (downFrom.x < 250 ? 57 : -57),y:downFrom.y-30};
+    await graphMouse("mousePressed",downFrom,true);
+    await graphMouse("mouseMoved",{x:(downFrom.x+downTo.x)/2,y:(downFrom.y+downTo.y)/2},true);
+    await graphMouse("mouseMoved",downTo,true);
+    await graphMouse("mouseReleased",downTo);
+    const verticalMoved = await waitFor(() => evaluate(dashboard,"new Map(JSON.parse(localStorage.getItem(graphPositionsKey())||'[]')).get(("+routeNode+").id())"),"위아래 정렬에서 박스를 옮겨 저장");
+    assert.notDeepEqual(verticalMoved,verticalBeforeDrag);
+    await uiClick(dashboard,"#graph-fit");
+    assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),verticalMoved);
+    await dashboard("Page.reload");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree')?.textContent.includes('GET /api/items/graph-update')"),"위아래 정렬 새로고침 준비");
+    await uiClick(dashboard,"#path-graph-view");
+    assert(await evaluate(dashboard,"document.querySelector('#graph-sort-vertical').getAttribute('aria-pressed')==='true'"));
+    assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),verticalMoved);
+    await uiClick(dashboard,"#graph-sort-horizontal");
+    assert(await evaluate(dashboard,"document.querySelector('#graph-sort-horizontal').getAttribute('aria-pressed')==='true' && routeGraph.edges().every(edge=>edge.source().position('x')<edge.target().position('x'))"));
     assert.notDeepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
     assert(await evaluate(dashboard,"localStorage.getItem(graphStorageKey)===null"));
     await uiClick(dashboard,"#path-tree-view");
@@ -517,6 +610,19 @@ async function connect(url) {
       throw new Error(error.message + " · " + JSON.stringify({states,recordCount:session.record_count,analyzing:session.analyzing}));
     });
 
+    await evaluate(browserPage,`fetch('/api/items/retention-proof?probe=LOCAL_ONLY_HTTP_QUERY',{
+      method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer LOCAL_ONLY_HTTP_AUTH'},
+      body:JSON.stringify({label:'LOCAL_ONLY_HTTP_BODY'})
+    }).then(response=>response.text())`);
+    const retention = await waitFor(async () => {
+      const route = (await read(capture + "/map")).routes.find(row=>row.path === "/api/items/retention-proof");
+      if (route?.records.length) return read(capture + "/records/" + route.records[0].id);
+    },"보관 범위 검증용 HTTP 원문 수집");
+    assert.match(retention.url,/LOCAL_ONLY_HTTP_QUERY/);
+    assert.match(retention.request_body.text,/LOCAL_ONLY_HTTP_BODY/);
+    assert.match(retention.response_body.text,/LOCAL_ONLY_HTTP_BODY/);
+    assert(Object.values(retention.wire_request_headers || retention.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
+
     const streaming = await evaluate(browserPage,"(async()=>{const r=await fetch('/api/stream-proof');window.fixtureReader=r.body.getReader();await window.fixtureReader.read();return r.status})()");
     assert.equal(streaming,200);
     await uiClick(popup,"#stop");
@@ -560,6 +666,7 @@ async function connect(url) {
       Chrome:version.Browser, analyzedChunks:map.assets.filter(a => a.status === "OK").length,
       delayedChunk:true, queuedChunks:33, httpDuringAnalysis:true, sameSessionResume:true, project:selectedProject.name,
       connectionKeyVerified:true, liveSavedCount:true, pauseAndResume:true, continuedSavedProject:true,
+      graphMethodBadges:true, graphDetailMinimizeRestore:true, graphCanvasClickAndPan:true,
       siteMapMerged:true, configurablePanelWidths:true, routeGraphSelection:true, stringFileFilter:true, copiedHttpMessages:true,
       jsTreeRecords:true, observedRouteFromJs:true, exactStringHighlights:true, jsReferenceFilter:true,
       observedOnlyTree:true, collapsePreserved:true,

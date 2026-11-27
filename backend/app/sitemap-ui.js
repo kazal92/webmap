@@ -338,23 +338,24 @@ class SitemapView {
   }
 }
 
-function sitemapGraphPositions({nodes,edges}) {
+function sitemapGraphPositions({nodes,edges}, direction = "horizontal") {
+  const vertical = direction === "vertical";
   const children = new Map(nodes.map(node => [node.id,[]]));
   const parents = new Set();
   for (const {source,target} of edges) {
     children.get(source).push(target);
     parents.add(target);
   }
-  const rows = new Map();
-  const spacing = 64;
-  let row = 0;
+  const siblings = new Map();
+  const spacing = vertical ? 224 : 64;
+  let leaf = 0;
   function place(id) {
     const branches = children.get(id).map(place);
-    const y = branches.length ? (branches[0] + branches.at(-1)) / 2 : row++ * spacing;
-    rows.set(id,y);
-    return y;
+    const offset = branches.length ? (branches[0] + branches.at(-1)) / 2 : leaf++ * spacing;
+    siblings.set(id,offset);
+    return offset;
   }
   for (const {id} of nodes) if (!parents.has(id)) place(id);
 
-  return new Map(nodes.map(({id,level}) => [id,{x:level * 240,y:rows.get(id)}]));
+  return new Map(nodes.map(({id,level}) => [id,vertical ? {x:siblings.get(id),y:level * 96} : {x:level * 240,y:siblings.get(id)}]));
 }

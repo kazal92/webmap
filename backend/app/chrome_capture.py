@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urldefrag, urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
@@ -18,11 +18,11 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .chrome_analysis import (
-    analyze_asset, catalog, find_references, parse_asset, record_summary, request_fields,
+    analyze_asset, catalog, find_references, observed_route_path, parse_asset, record_summary, request_fields,
     resource_type, script_key, source_map_for,
 )
-from .chrome_store import DEFAULT_PROJECT, ChromeStore, ReviewConflict, archive_route, archive_site_id
-from .javascript import sha
+from .chrome_store import DEFAULT_PROJECT, ChromeStore, ReviewConflict, archive_route, archive_site_id, location_file
+from .javascript import parser, sha
 from .settings import origin
 
 CAPTURE_PREFIX = "/api/v1/chrome/capture/"
@@ -99,6 +99,20 @@ class Review(BaseModel):
     state: Literal["UNREVIEWED", "NEEDS_REVIEW", "REVIEWED"]
     note: str = Field(max_length=2000)
     version: int = Field(ge=0, le=2**53 - 2)
+
+
+def script_versions(rows):
+    versions = {}
+    for row in rows:
+        if (resource_type(row) == "script" and 200 <= (row.status or 0) < 300
+                and (row.wire_status != 304 or row.response_body.text)):
+            versions.setdefault(urldefrag(row.url)[0], []).append(row)
+    return versions
+
+
+def script_at(versions, frame, at):
+    return max((row for row in versions.get(urldefrag(frame.url)[0], ()) if row.at <= at),
+               key=lambda row: row.at, default=None)
 
 
 @dataclass
@@ -186,6 +200,24 @@ class Capture:
                 asset = representatives.setdefault(script_key(row), str(row.id))
                 scripts.append({**record_summary(row), "asset": asset, "method": row.method})
         return scripts
+
+    def runtime_links(self):
+        with self.lock:
+            rows = tuple(self.records.values())
+        versions = script_versions(rows)
+        links = []
+        for row in rows:
+            if not row.initiator:
+                continue
+            path = observed_route_path(row)
+            if path is None:
+                continue
+            route = archive_route(self.scope, path, row.method, self.project)["saved_id"]
+            for frame in row.initiator:
+                script = script_at(versions, frame, row.at)
+                if script and script.response_body.text and script.response_body.state in {"available", "truncated"}:
+                    links.append((route, location_file(frame.url), frame.line, frame.column, row.at, str(script.id)))
+        return links
 
     def snapshot(self, *, budget=None):
         with self.analysis_lock:
@@ -294,6 +326,8 @@ def router(token, config):
             if revision > session.archive_revision:
                 try:
                     store.save_analysis(session.scope, snapshot["references"], snapshot["routes"].values(), session.project)
+                    store.save_scripts(archive_site_id(session.scope, session.project), str(session.id),
+                                       session.scripts(), snapshot, session.runtime_links())
                 except (OSError, sqlite3.Error):
                     session.archive_error = True
                 else:
@@ -348,7 +382,7 @@ def router(token, config):
                 session.omitted += 1
                 session.touched = monotonic()
                 return {"accepted": False, "record_count": len(session.records), "omitted": session.omitted}
-            store_call(store.observe, session.scope, row, session.project)
+            store_call(store.observe, session.scope, row, session.project, str(session.id))
             session.records[row.id] = row
             session.size += size
             session.revision += 1
@@ -398,7 +432,7 @@ def router(token, config):
     @api.get("/chrome-map")
     def page():
         return FileResponse(assets_dir / "chrome-map.html", headers={
-            "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         })
 
@@ -513,7 +547,7 @@ def router(token, config):
         row.initiator = frames
         generation = request.headers.get("x-webmap-capture-generation", "1")
         accepted = await run_in_threadpool(accept, session, row, size, generation)
-        if accepted["accepted"] and resource_type(row) in {"map", "script"}:
+        if accepted["accepted"] and (row.initiator or resource_type(row) in {"map", "script"}):
             schedule(session, background)
         return accepted
 
@@ -552,7 +586,7 @@ def router(token, config):
     def detail(sid: UUID, rid: UUID):
         row = record_for(existing(sid), rid)
         try:
-            phrase = HTTPStatus(row.status).phrase
+            phrase = HTTPStatus(row.status or row.wire_status).phrase
         except ValueError:
             phrase = ""
         return row.model_dump(mode="json") | {"fields": request_fields(row), "status_phrase": phrase}
@@ -563,6 +597,27 @@ def router(token, config):
         row = record_for(session, rid)
         session.prefer(row)
         return find_references(row, session.current()["references"])
+
+    @api.get(VIEW_PREFIX + "/{sid}/records/{rid}/initiators/{index}")
+    def initiator_source(sid: UUID, rid: UUID, index: int):
+        session = existing(sid)
+        request = record_for(session, rid)
+        if not 0 <= index < len(request.initiator):
+            raise HTTPException(404)
+        frame = request.initiator[index]
+        with session.lock:
+            rows = tuple(session.records.values())
+        script = script_at(script_versions(rows), frame, request.at)
+        if script is None:
+            return {"asset": None, "original": None}
+        maps = {}
+        for row in rows:
+            if resource_type(row) == "map" and row.response_body.state == "available":
+                maps.setdefault(urldefrag(row.url)[0], {})[row.response_body.text] = row
+        source_map, _ = source_map_for(script, maps)
+        position = {"line": frame.line, "column": frame.column}
+        original = parser("", source_map, position=position).get("original") if source_map else None
+        return {"asset": str(script.id), "original": original}
 
     @api.get(VIEW_PREFIX + "/{sid}/scripts/{rid}/references")
     def script_refs(sid: UUID, rid: UUID):
@@ -640,7 +695,14 @@ def router(token, config):
         routes = store_call(store.routes, site)
         if routes is None:
             raise HTTPException(404)
-        return {"routes": routes, "assets": [], "sensitive": [], "unresolved": []}
+        return {"routes": routes, "sensitive": [], "unresolved": [], **store_call(store.scripts, site)}
+
+    @api.get(SAVED_PREFIX + "/{site}/scripts/{script}")
+    def saved_script(site: str, script: UUID):
+        saved = store_call(store.script, site, str(script))
+        if saved is None:
+            raise HTTPException(404)
+        return saved
 
     @api.get(SAVED_PREFIX + "/{site}/routes/{route}")
     def saved_detail(site: str, route: str):

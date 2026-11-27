@@ -45,6 +45,16 @@ assert(!initial.nodes.some(item => (item.caption || item.label).includes('관찰
 const positions = sitemapGraphPositions(initial);
 assert.equal(positions.size,initial.nodes.length);
 assert(initial.edges.every(edge => positions.get(edge.source).x < positions.get(edge.target).x));
+const vertical = sitemapGraphPositions(initial,'vertical');
+assert(initial.edges.every(edge => vertical.get(edge.source).y < vertical.get(edge.target).y));
+assert.equal(vertical.get(byLabel('/category').id).y,vertical.get(byLabel('/_next').id).y);
+assert.equal(positions.get(byLabel('/category').id).x,positions.get(byLabel('/_next').id).x);
+const bottomNodes = initial.nodes.filter(node => node.kind === 'ENDPOINT');
+for (const [i,node] of bottomNodes.entries()) {
+  for (const other of bottomNodes.slice(i+1)) {
+    assert(Math.abs(vertical.get(node.id).x-vertical.get(other.id).x)>192);
+  }
+}
 
 const many = Array.from({length:1001}, (_,i) =>
   endpoint(i+10, '/api/group-'+String(Math.floor(i/20)).padStart(3,'0')+'/child-'+i));

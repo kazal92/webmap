@@ -13,11 +13,11 @@ const labels = {
   COMMENT:"주석", NAVIGATION:"화면 이동", DYNAMIC:"동적 주소 미해결",
   EXACT:"전체 경로 일치", TEMPLATE:"템플릿 일치",
   CALL_METHOD_UNKNOWN:"코드상 호출식 · Method 미확인",
-  PENDING:"분석 대기",
+  PENDING:"분석 대기", INCOMPLETE:"분석 완료 전 캡처 종료",
   RUNTIME:"실제 요청 시작 위치 · Chrome",
   OK:"분석 완료", PARSE_ERROR:"파싱 실패", ANALYZER_ERROR:"분석기 오류",
   ANALYSIS_LIMIT:"분석 파일 한도 초과", available:"본문 확보", none:"본문 없음",
-  unavailable:"본문 미확보", truncated:"본문 일부만 확보", binary:"바이너리 본문",
+  unavailable:"본문 미수집", truncated:"본문 일부만 확보", binary:"바이너리 본문",
   interrupted:"캡처 종료로 본문 미완료",
   CAPTURED_MAP:"원본 위치 있음", NO_MAP:"소스맵 참조 없음", MAP_UNAVAILABLE:"소스맵 미확보",
   MAP_AMBIGUOUS:"소스맵 버전 불명확", MAP_INVALID:"소스맵 해석 실패",
@@ -34,7 +34,8 @@ let graphView = false;
 let routeGraph;
 let graphStorageKey = "";
 let graphSignature = "";
-let graphPositions = new Map();
+let graphLayoutData;
+let graphDirection = "horizontal";
 let movedGraphNodes = new Map();
 let graphFullscreenFallback = false;
 const graphDetailStorageKey = "chrome-map-graph-detail";
@@ -151,7 +152,8 @@ async function showPosition(item) {
     return;
   }
   try {
-    const row = await load(sessionURL(sid) + "/records/" + asset);
+    const path = entry?.archived || item.archived ? siteURL() + "/scripts/" + asset : sessionURL(sid) + "/records/" + asset;
+    const row = await load(path);
     if (!isActive(site, generation, previewGeneration)) return;
     const line = row.response_body.text?.split(/\r\n|[\n\r\u2028\u2029]/)[item.line - 1];
     if (line === undefined) {
@@ -223,8 +225,12 @@ function routeVisible(route) {
 function routeButton(parent, route, css) {
   const node = button(parent,undefined,() => pickRoute(route.id),css);
   node.dataset.route = route.id;
-  const badge = add(node,"span",route.method || "미확인","method-badge");
+  const badge = add(node,"span",route.method || "?","method-badge");
   badge.dataset.method = route.method || "unknown";
+  if (!route.method) {
+    badge.title = "메서드 미확인";
+    badge.setAttribute("aria-label",badge.title);
+  }
   node.append(" " + route.path);
   if (isObservedRoute(route)) return;
   node.dataset.jsOnly = "";
@@ -271,7 +277,7 @@ function graphData(root, hasRoutes) {
         writeGraph(item.child,target,"/" + item.name,[...parts,item.name]);
       } else {
         const route = item.route;
-        nodes.push({id:target,label:(route.method || "미확인") + " " + route.path,level:level + 1,
+        nodes.push({id:target,label:(route.method || "?") + " " + route.path,caption:route.path,method:route.method || "?",level:level + 1,
           kind:isObservedRoute(route) ? "http" : "js",routeId:route.id});
       }
     }
@@ -280,12 +286,47 @@ function graphData(root, hasRoutes) {
   return {nodes,edges};
 }
 
+const graphBadges = new Map();
+function graphBadge(method) {
+  if (!graphBadges.has(method)) {
+    const probe = document.createElement("span");
+    probe.className = "method-badge";
+    probe.dataset.method = method === "?" ? "unknown" : method;
+    probe.hidden = true;
+    document.body.append(probe);
+    const style = getComputedStyle(probe);
+    const canvas = document.createElement("canvas");
+    canvas.width = 100;
+    canvas.height = 40;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(2,2);
+    ctx.fillStyle = style.backgroundColor;
+    ctx.strokeStyle = style.color;
+    ctx.beginPath();
+    ctx.roundRect(.5,.5,49,19,4);
+    ctx.fill();
+    if (method === "?") ctx.setLineDash([2,2]);
+    ctx.stroke();
+    ctx.fillStyle = style.color;
+    ctx.font = "bold 12px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(method,25,10,43);
+    probe.remove();
+    graphBadges.set(method,canvas.toDataURL());
+  }
+  return graphBadges.get(method);
+}
+
 const graphStyles = [
   {selector:"node",style:{label:"data(label)",width:192,height:38,shape:"round-rectangle",
     "background-color":"#eaf6ef","border-color":"#468168","border-width":1,color:"#1b272e",
     "text-valign":"center","text-halign":"center","text-wrap":"ellipsis","text-max-width":178,"font-size":13}},
   {selector:'node[kind="group"]',style:{"background-color":"#e9f0fa","border-color":"#6784ac"}},
   {selector:'node[kind="js"]',style:{"background-color":"#fff1d1","border-color":"#a76608","border-style":"dashed"}},
+  {selector:"node[routeId]",style:{label:"data(caption)","text-margin-x":28,"text-max-width":122,
+    "background-image":node => graphBadge(node.data("method")),"background-width":50,"background-height":20,
+    "background-position-x":6,"background-position-y":"50%"}},
   {selector:"node:selected",style:{"border-color":"#116d54","border-width":3}},
   {selector:"edge",style:{width:1.6,"line-color":"#779397","target-arrow-color":"#779397",
     "target-arrow-shape":"triangle","curve-style":"bezier"}},
@@ -311,12 +352,33 @@ function fitGraph() {
   }
 }
 
+function graphPositionsKey() {
+  return graphDirection === "vertical" ? graphStorageKey + ":vertical" : graphStorageKey;
+}
+
+function updateGraphSortButtons() {
+  el("graph-sort-horizontal").setAttribute("aria-pressed",String(graphDirection === "horizontal"));
+  el("graph-sort-vertical").setAttribute("aria-pressed",String(graphDirection === "vertical"));
+}
+
+function sortGraph(direction) {
+  if (!routeGraph?.nodes().length) return;
+  graphDirection = direction;
+  localStorage.setItem(graphStorageKey + ":direction",direction);
+  movedGraphNodes.clear();
+  localStorage.removeItem(graphPositionsKey());
+  const positions = sitemapGraphPositions(graphLayoutData,direction);
+  routeGraph.nodes().positions(node => positions.get(node.id()));
+  updateGraphSortButtons();
+  fitGraph();
+}
+
 function renderGraph(root, hasRoutes) {
   const ready = typeof cytoscape === "function" && typeof sitemapGraphPositions === "function";
   el("graph-message").textContent = ready ? "표시할 경로가 없습니다." : "그래프 라이브러리를 불러올 수 없습니다. npm --prefix backend ci 실행 후 다시 열어 주세요.";
   el("graph-message").hidden = ready && hasRoutes;
   el("graph-legend").hidden = !el("show-js-routes").checked;
-  for (const id of ["graph-zoom-in","graph-zoom-out","graph-fit","graph-reset"]) el(id).disabled = !ready || !hasRoutes;
+  for (const id of ["graph-zoom-in","graph-zoom-out","graph-fit","graph-sort-horizontal","graph-sort-vertical"]) el(id).disabled = !ready || !hasRoutes;
   if (!ready) return;
   const key = "chrome-map-graph-layout:" + projectId + ":" + siteId;
   if (key !== graphStorageKey) {
@@ -325,12 +387,17 @@ function renderGraph(root, hasRoutes) {
       layout:{name:"preset",fit:false},minZoom:.005,maxZoom:2.5,boxSelectionEnabled:false});
     graphStorageKey = key;
     graphSignature = "";
-    movedGraphNodes = loadGraphPositions(key);
+    graphDirection = localStorage.getItem(key + ":direction") === "vertical" ? "vertical" : "horizontal";
+    movedGraphNodes = loadGraphPositions(graphPositionsKey());
+    updateGraphSortButtons();
     routeGraph.on("tap","node[routeId]",event => pickRoute(event.target.data("routeId")));
+    routeGraph.on("tap",event => {
+      if (event.target === routeGraph && !el("route-inspector").hidden) setGraphDetail(false);
+    });
     routeGraph.on("dragfree","node",event => {
       const {x,y} = event.target.position();
       movedGraphNodes.set(event.target.id(),{x,y});
-      localStorage.setItem(key,JSON.stringify([...movedGraphNodes]));
+      localStorage.setItem(graphPositionsKey(),JSON.stringify([...movedGraphNodes]));
     });
   }
 
@@ -338,7 +405,9 @@ function renderGraph(root, hasRoutes) {
   const signature = JSON.stringify(data);
   if (signature === graphSignature) return;
   graphSignature = signature;
-  graphPositions = sitemapGraphPositions(data);
+  graphLayoutData = data;
+  const graphPositions = sitemapGraphPositions(data,graphDirection);
+  const downward = graphDirection === "vertical";
   const wasEmpty = !routeGraph.nodes().length;
   const ids = new Set([...data.nodes,...data.edges].map(item => item.id));
   routeGraph.batch(() => {
@@ -353,8 +422,9 @@ function renderGraph(root, hasRoutes) {
       const pinned = movedGraphNodes.get(node.id);
       const position = {...(pinned || graphPositions.get(node.id))};
       if (!pinned) {
-        while (occupied.some(other => Math.abs(other.x - position.x) < 190 && Math.abs(other.y - position.y) < 40)) {
-          position.y += 64;
+        while (occupied.some(other => Math.abs(other.x - position.x) < 192 && Math.abs(other.y - position.y) < 40)) {
+          if (downward) position.x += 224;
+          else position.y += 64;
         }
       }
       occupied.push(position);
@@ -399,10 +469,14 @@ function positionGraphDetail() {
   }
 }
 
-function setGraphDetail(open) {
+function setGraphDetail(open, minimized = false) {
   el("route-inspector").hidden = graphView && !open;
   el("graph-detail-close").hidden = !graphView;
+  el("graph-detail-minimize").hidden = !graphView;
   el("graph-detail-resize").hidden = !graphView;
+  const restore = el("graph-detail-restore");
+  restore.hidden = !graphView || !minimized;
+  if (minimized) restore.textContent = "상세 열기 · " + el("route-title").textContent;
   const header = el("graph-detail-header");
   if (graphView) {
     header.tabIndex = 0;
@@ -613,6 +687,10 @@ function loadExchange(prefix) {
   el(prefix + "copy-status").textContent = "";
 }
 
+function observedBodyState(body) {
+  return body.state === "available" && body.text == null ? "unavailable" : body.state;
+}
+
 function renderExchange(record, prefix = "", range = null) {
   const part = name => el(prefix + name);
   const url = new URL(record.url);
@@ -623,54 +701,62 @@ function renderExchange(record, prefix = "", range = null) {
   const encoding = Object.entries(requestHeaders).find(([name]) => name.toLowerCase() === "content-encoding")?.[1];
   const contentType = Object.entries(requestHeaders).find(([name]) => name.toLowerCase() === "content-type")?.[1] || "";
   const request = record.request_body;
+  const requestState = observedBodyState(request);
   const requestLines = ["Host: " + url.host, ...messageHeaders(requestHeaders,[...framing,"host"])];
   const requestText = request.text ?? "";
-  if (request.state === "available" || request.state === "none" && Object.keys(requestHeaders).some(name => name.toLowerCase() === "content-length")) {
+  if (requestState === "available" || requestState === "none" && Object.keys(requestHeaders).some(name => name.toLowerCase() === "content-length")) {
     requestLines.push("Content-Length: " + new TextEncoder().encode(requestText).length);
   }
   const encodable = !encoding || encoding.trim().toLowerCase() === "identity";
   const multipart = /^multipart\/form-data\b/i.test(contentType);
   part("request-meta").textContent = [url.host + (url.protocol === "https:" ? " · HTTPS" : " · HTTP"),
     record.wire_request_headers ? "실제 전송 헤더" : "Chrome 관찰 헤더",
-    labels[request.state], encodable ? "" : "압축 요청 본문 · 복사 불가",
+    labels[requestState], encodable ? "" : "압축 요청 본문 · 복사 불가",
     multipart ? "파일 업로드 본문 미확인 · 복사 불가" : ""].filter(Boolean).join(" · ");
   part("request-raw").textContent = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,requestText);
-  part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(request.state);
+  part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(requestState);
 
   const body = record.response_body;
-  const wireMatches = record.wire_status == null || record.wire_status === record.status;
+  const bodyState = observedBodyState(body);
+  const status = record.status ?? record.wire_status;
+  const wireMatches = record.wire_status == null || record.wire_status === status;
   const responseHeaders = (wireMatches && record.wire_response_headers) || record.response_headers;
   const responseLines = messageHeaders(responseHeaders,[...framing,"content-encoding"]);
-  const hasBody = record.method !== "HEAD" && ![204,205,304].includes(record.status) && record.status >= 200;
+  const hasBody = record.method !== "HEAD" && ![204,205,304].includes(status) && status >= 200;
   const responseText = hasBody ? body.text ?? "" : "";
-  if (hasBody && body.state === "available") responseLines.push("Content-Length: " + new TextEncoder().encode(responseText).length);
-  part("response-meta").textContent = [responseStatus(record), labels[body.state]].join(" · ");
-  const output = part("response-raw");
-  const head = record.status ? rawMessage(["HTTP/1.1",record.status,record.status_phrase || ""].join(" "),responseLines,"") : "";
-  output.textContent = record.status ? head + responseText : "";
-  part("response-copy").disabled = !record.status;
-  if (record.status && range && range[0] >= 0 && range[1] > range[0] && range[1] <= responseText.length) {
+  if (hasBody && bodyState === "available") responseLines.push("Content-Length: " + new TextEncoder().encode(responseText).length);
+  part("response-meta").textContent = [responseStatus(record),status ? labels[bodyState] : "응답 미수집"].join(" · ");
+  const head = status ? rawMessage(["HTTP/1.1",status,record.status_phrase || ""].join(" "),responseLines,"") : "";
+  part("response-copy").disabled = !status;
+  return renderSourceText(part("response-raw"),head,status ? responseText : "",range);
+}
+
+function renderSourceText(output, head, text, range) {
+  if (range && range[0] >= 0 && range[1] > range[0] && range[1] <= text.length) {
     const mark = document.createElement("mark");
     mark.className = "source-mark";
-    mark.textContent = responseText.slice(...range);
-    output.replaceChildren(head + responseText.slice(0,range[0]),mark,responseText.slice(range[1]));
+    mark.textContent = text.slice(...range);
+    output.replaceChildren(head + text.slice(0,range[0]),mark,text.slice(range[1]));
     return mark;
   }
+  output.textContent = head + text;
   return null;
 }
 
 async function copyExchange(prefix, side) {
   const raw = el(prefix + side + "-raw");
+  const feedback = el(prefix + "copy-status");
+  feedback.textContent = "";
   try {
     await navigator.clipboard.writeText(raw.textContent);
-    el(prefix + "copy-status").textContent = "복사했습니다.";
+    feedback.textContent = "복사했습니다.";
   } catch {
     const range = document.createRange();
     range.selectNodeContents(raw);
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    el(prefix + "copy-status").textContent = "선택한 원문을 Ctrl+C로 복사하세요.";
+    feedback.textContent = "선택한 원문을 Ctrl+C로 복사하세요.";
   }
 }
 
@@ -698,7 +784,10 @@ function showSavedEvidence(data) {
   for (const item of data.locations) {
     const location = (item.file || "파일 이름 미확인") + ":" + item.line + ":" + item.column;
     const original = item.original_file ? item.original_file + ":" + item.original_line + ":" + item.original_column : "";
-    add(positions, "li", [labels[item.kind],location,item.function,original].filter(Boolean).join(" · "));
+    const title = [labels[item.kind],location,item.function,original].filter(Boolean).join(" · ");
+    const row = add(positions,"li");
+    if (item.script) button(row,title,() => openJsOccurrence({...item.script,line:item.line,column:item.column,runtime:true}));
+    else row.textContent = title;
   }
   if (!data.locations.length) add(positions,"li","저장된 JS 위치가 없습니다.");
 }
@@ -782,6 +871,12 @@ async function saveReview(event) {
   }
 }
 
+function showExchangeUnavailable(message) {
+  el("exchange").hidden = true;
+  el("exchange-empty").textContent = message;
+  el("exchange-empty").hidden = false;
+}
+
 async function renderDetail() {
   const site = siteId;
   const generation = ++detailGeneration;
@@ -810,15 +905,17 @@ async function renderDetail() {
   ].join(" · ")]);
   updateOptions("requests", records.length ? records : [["","선택할 HTTP 기록 없음"]], recordId);
   el("requests").disabled = !captured;
-  el("exchange").hidden = !captured;
-  el("exchange-empty").hidden = Boolean(captured);
-  if (!captured) el("exchange-empty").textContent = route.sources.includes("HTTP") ?
-    "이 경로의 요청·응답 원문을 보관 중인 캡처가 없습니다." : "이 경로에서 관찰된 HTTP 요청이 없습니다.";
   el("evidence").hidden = !evidenceOpen || !route.captures.length;
   el("find-js").textContent = evidenceOpen ? "JS 근거 접기" : "JS 근거 펼치기";
   el("find-js").setAttribute("aria-expanded",String(evidenceOpen));
   el("route-fields").replaceChildren();
-  if (captured) {
+  if (!captured) {
+    showExchangeUnavailable(isObservedRoute(route) ?
+      "원문 보관 종료 · 저장된 경로와 관찰 상태를 확인할 수 있습니다." :
+      "요청 미관찰 · 이 경로의 실제 HTTP 요청이 수집되지 않았습니다.");
+  } else {
+    el("exchange-empty").hidden = true;
+    el("exchange").hidden = false;
     if (latestDetail?.id !== captured.id) loadExchange("");
     let record;
     try {
@@ -826,10 +923,8 @@ async function renderDetail() {
         await load(sessionURL(captured.session) + "/records/" + captured.id);
     } catch (error) {
       if (!isActive(site,generation,detailGeneration)) return;
-      if (error.status !== 404) throw error;
-      el("exchange").hidden = true;
-      el("exchange-empty").hidden = false;
-      el("exchange-empty").textContent = "이 요청의 원문 보관 시간이 지났습니다.";
+      showExchangeUnavailable(error.status === 404 ? "원문 보관 종료 · 선택한 요청의 원문을 더 이상 조회할 수 없습니다." :
+        "원문 조회 실패 · " + error.message);
       return;
     }
     if (!isActive(site,generation,detailGeneration)) return;
@@ -860,7 +955,12 @@ async function renderEvidence(site,generation,route,captured) {
   const results = lists.flat();
   host.replaceChildren();
   const frames = captured ? latestDetail?.initiator || [] : [];
-  for (const frame of frames) renderPosition(host,{...frame,session:captured.session},"실제 요청 시작 위치 · Chrome");
+  for (const [index,frame] of frames.entries()) {
+    const row = add(host,"div",undefined,"row");
+    button(row,labels.RUNTIME + " · " + formatLocation(frame),
+      () => void openRuntimeSource(frame,captured,index),"runtime-source");
+    if (frame.function) add(row,"code",frame.function);
+  }
   for (const result of results) {
     const row = renderPosition(host,result,labels[result.match || result.kind]);
     if (result.target && result.kind !== "COMMENT") {
@@ -884,7 +984,7 @@ function openStrings(query, asset = "") {
 }
 
 function updateStringAssets() {
-  const assets = sessionData.assets.filter(asset => asset.status === "OK");
+  const assets = sessionData.assets.filter(asset => asset.status === "OK" && !asset.archived);
   const names = new Map();
   const labelsByPath = new Map();
   for (const {url} of assets) {
@@ -911,11 +1011,29 @@ function scriptPath(row) {
 }
 
 function openJsOccurrence(item) {
-  jsPath = scriptPath(item);
+  const captured = sessionData.scripts.find(row => row.id === item.asset && row.session === item.session);
+  jsPath = scriptPath(captured || item);
   jsRecord = item.asset;
   jsFocus = item;
   el("js-query").value = "";
   setView("scripts");
+}
+
+async function openRuntimeSource(frame, captured, index) {
+  const site = siteId;
+  const generation = ++previewGeneration;
+  const reading = () => isActive(site,generation,previewGeneration) && currentView === "routes" && recordId === captured.id;
+  try {
+    const source = await load(sessionURL(captured.session) + "/records/" + captured.id + "/initiators/" + index);
+    if (reading()) openJsOccurrence({...frame,...source,session:captured.session,runtime:true});
+  } catch (error) {
+    if (!reading()) return;
+    if (error.status !== 404) {
+      statusError(error);
+      return;
+    }
+    openJsOccurrence({...frame,session:captured.session,runtime:true,expired:true});
+  }
 }
 
 function renderJsTree() {
@@ -975,7 +1093,7 @@ function renderJsReferences(entries, captured) {
     observed.get(route.path).push(route);
   }
   for (const entry of entries) {
-    const ref = {...entry,session:captured.session};
+    const ref = {...entry,session:captured.session,archived:captured.archived};
     const row = renderPosition(host,ref,[labels[ref.kind],ref.method].filter(Boolean).join(" · "));
     const matches = ref.origin === siteOrigin ? (observed.get(ref.path) || []).filter(route =>
       !ref.method || ref.method === route.method) : [];
@@ -990,10 +1108,33 @@ function renderJsReferences(entries, captured) {
   }
 }
 
+function sourcePointRange(text, point) {
+  if (typeof text !== "string") return null;
+  const lineBreaks = /\r\n|[\n\r\u2028\u2029]/g;
+  for (let line = 1; line < point.line; line++) {
+    if (!lineBreaks.exec(text)) return null;
+  }
+  const offset = lineBreaks.lastIndex + point.column - 1;
+  if (offset >= (lineBreaks.exec(text)?.index ?? text.length)) return null;
+  return [offset,offset + (text.codePointAt(offset) > 0xffff ? 2 : 1)];
+}
+
 function showJsExchange(record, captured, focus) {
-  const mark = renderExchange(record,"js-",focus?.range);
+  const range = focus?.runtime ? sourcePointRange(record.response_body.text,focus) : focus?.range;
+  let mark;
+  if (captured.archived) {
+    const body = record.response_body;
+    el("js-response-meta").textContent = "저장된 JS 소스 · " + labels[observedBodyState(body)];
+    el("js-response-copy").disabled = body.text == null;
+    mark = renderSourceText(el("js-response-raw"),"",body.text ?? "",range);
+  } else {
+    mark = renderExchange(record,"js-",range);
+  }
+  const message = el("js-position-message");
+  message.hidden = !focus?.runtime || Boolean(mark);
+  message.textContent = message.hidden ? "" : "캡처한 JS 응답 본문에서 이 위치를 확인할 수 없습니다.";
   if (mark) mark.scrollIntoView({block:"center",inline:"nearest"});
-  jsLoaded = {id:captured.id,session:captured.session,record,focus};
+  jsLoaded = {id:captured.id,session:captured.session,archived:captured.archived,record,focus};
 }
 
 async function renderJsDetail() {
@@ -1005,8 +1146,9 @@ async function renderJsDetail() {
   el("js-title").textContent = jsPath || "JS 파일을 선택하세요";
   el("js-detail").hidden = !captured;
   if (!captured) {
-    el("js-status").textContent = jsFocus ? formatLocation(jsFocus) + " · 원문 보관 시간이 지났습니다." :
-      jsPath ? "보관 중인 JS 요청이 없습니다." : "";
+    const missing = jsFocus?.runtime && !jsFocus.asset && !jsFocus.expired ?
+      "이 요청에 연결되는 JS 캡처가 없습니다." : "원문 보관 시간이 지났습니다.";
+    el("js-status").textContent = jsFocus ? formatLocation(jsFocus) + " · " + missing : jsPath ? "보관 중인 JS 요청이 없습니다." : "";
     return;
   }
   jsRecord = captured.id;
@@ -1017,25 +1159,29 @@ async function renderJsDetail() {
     " · 원본 " + [focus.original.file,focus.original.line,focus.original.column].join(":") : "") : "";
   el("js-status").textContent = [labels[asset?.status],labels[asset?.map_status],asset?.limited ? "일부 항목만 분석" : ""].filter(Boolean).join(" · ");
   updateOptions("js-requests",records.map(row => [row.id, [row.method, row.wire_status ?? row.status ?? "응답 미확보",
-    new Date(row.at).toLocaleTimeString(),new URL(row.url).search].filter(Boolean).join(" · ")]),jsRecord);
-  el("js-open-strings").disabled = asset?.status !== "OK";
+    row.archived ? new Date(row.at).toLocaleString() : new Date(row.at).toLocaleTimeString(),
+    row.archived ? "저장됨" : new URL(row.url).search].filter(Boolean).join(" · ")]),jsRecord);
+  el("js-open-strings").disabled = captured.archived || asset?.status !== "OK";
   el("js-open-strings").onclick = () => openStrings("",captured.asset);
+  el("js-request-raw").closest("section").hidden = Boolean(captured.archived);
   try {
-    const cached = jsLoaded?.id === captured.id && jsLoaded?.session === captured.session;
+    const cached = jsLoaded?.id === captured.id && jsLoaded?.session === captured.session && jsLoaded?.archived === captured.archived;
     if (!cached) {
       loadExchange("js-");
+      el("js-position-message").hidden = true;
       el("js-references").replaceChildren();
       el("js-candidates").hidden = true;
     } else if (jsLoaded.focus !== focus) showJsExchange(jsLoaded.record,captured,focus);
     const base = sessionURL(captured.session);
     const [record,refs] = await Promise.all([
-      cached ? jsLoaded.record : load(base + "/records/" + captured.id),
-      asset?.status === "OK" ? load(base + "/scripts/" + captured.asset + "/references") : [],
+      cached ? jsLoaded.record : load(captured.archived ? siteURL() + "/scripts/" + captured.id : base + "/records/" + captured.id),
+      !captured.archived && asset?.status === "OK" ? load(base + "/scripts/" + captured.asset + "/references") : [],
     ]);
     if (!isActive(site,generation,jsGeneration) || currentView !== "scripts") return;
     if (!cached) showJsExchange(record,captured,focus);
-    renderJsReferences(refs,captured);
-    const sensitive = sessionData.sensitive.filter(item => item.session === captured.session && item.asset === captured.asset);
+    renderJsReferences(captured.archived ? record.references : refs,captured);
+    const sensitive = captured.archived ? record.sensitive.map(item => ({...item,session:captured.session,archived:true})) :
+      sessionData.sensitive.filter(item => item.session === captured.session && item.asset === captured.asset);
     el("js-candidates").hidden = !sensitive.length;
     el("js-sensitive").replaceChildren();
     for (const item of sensitive) {
@@ -1161,6 +1307,10 @@ function combineMaps(archived, captures) {
   const covered = new Set();
   const routes = new Map();
   const data = {routes:[],assets:[],scripts:[],sensitive:[]};
+  const live = new Set(captures.map(([sid]) => sid));
+  for (const key of ["assets","scripts"]) {
+    data[key] = (archived[key] || []).filter(item => !live.has(item.session));
+  }
   for (const [sid,map] of captures) {
     for (const key of ["assets","scripts","sensitive"]) {
       for (const item of map[key] || []) data[key].push({...item,session:sid});
@@ -1339,6 +1489,14 @@ el("sites").addEventListener("change", () => {
 el("path-tree-view").addEventListener("click",() => setPathView(false));
 el("path-graph-view").addEventListener("click",() => setPathView(true));
 el("graph-detail-close").addEventListener("click",() => setGraphDetail(false));
+el("graph-detail-minimize").addEventListener("click",() => {
+  setGraphDetail(false,true);
+  el("graph-detail-restore").focus();
+});
+el("graph-detail-restore").addEventListener("click",() => {
+  setGraphDetail(true);
+  el("graph-detail-header").focus({preventScroll:true});
+});
 graphDetailHandle("graph-detail-header",false);
 graphDetailHandle("graph-detail-resize",true);
 window.addEventListener("resize",positionGraphDetail);
@@ -1350,13 +1508,8 @@ for (const [id,factor] of [["graph-zoom-out",.8],["graph-zoom-in",1.25]]) {
   });
 }
 el("graph-fit").addEventListener("click",fitGraph);
-el("graph-reset").addEventListener("click",() => {
-  if (!routeGraph) return;
-  movedGraphNodes.clear();
-  localStorage.removeItem(graphStorageKey);
-  routeGraph.nodes().positions(node => graphPositions.get(node.id()));
-  fitGraph();
-});
+el("graph-sort-horizontal").addEventListener("click",() => sortGraph("horizontal"));
+el("graph-sort-vertical").addEventListener("click",() => sortGraph("vertical"));
 el("graph-fullscreen").addEventListener("click",() => void toggleGraphFullscreen().catch(statusError));
 document.addEventListener("fullscreenchange",syncGraphFullscreen);
 document.addEventListener("keydown",event => {

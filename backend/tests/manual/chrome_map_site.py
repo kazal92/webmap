@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -222,9 +223,11 @@ def run(folder, args):
         subprocess.run(["node", str(HERE / "chrome_map_browser.cjs"), base, site, debug,
                         f"http://127.0.0.1:{other_port}/"], check=True, timeout=120)
         assert (folder / "chrome-map.sqlite3").is_file()
+        with sqlite3.connect(folder / "chrome-map.sqlite3") as db:
+            assert db.execute("SELECT 1 FROM chrome_script_bodies WHERE instr(source, ?) > 0 LIMIT 1",
+                              ("SYNTHETIC_PRIVATE_314159",)).fetchone()
         for db in folder.glob("chrome-map.sqlite3*"):
-            assert b"LOCAL_FIXTURE_POST" not in db.read_bytes()
-            assert b"SYNTHETIC_PRIVATE_314159" not in db.read_bytes()
+            assert b"LOCAL_ONLY_HTTP_" not in db.read_bytes()
         stop(webapp[0])
         restarted = launch("dashboard-restart", app_cmd, cwd=ROOT, child_env={**env, "WEBMAP_CONFIG": str(config)})
         wait_for(base + "/chrome-map", *restarted)
