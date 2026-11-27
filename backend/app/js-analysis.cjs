@@ -118,6 +118,7 @@ function add(path, library, method, address, base=null, fields=[]) {
   if (calls.length >= 5000) return;
   calls.push({library,method:methods.has(method) ? method : null,
     target:address.value,dynamic:address.dynamic,base,function:functionRef(path.getFunctionParent()),...location(path.node),
+    ...(input.strings ? {range:[path.node.start,path.node.end]} : {}),
     ...(input.strings && fields.length ? {fields} : {})});
 }
 function selectMethod(config, key, fallback) {
@@ -202,7 +203,8 @@ traverse(ast,{
         binding.path.isVariableDeclarator() ? binding.path.get("init") : null;
       const from = path.getFunctionParent();
       if (from && definition?.isFunction()) {
-        edges.push({from:functionRef(from),to:functionRef(definition),...location(n)});
+        edges.push({from:functionRef(from),to:functionRef(definition),...location(n),
+          ...(input.strings ? {range:[n.start,n.end]} : {})});
       }
     }
   }

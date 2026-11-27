@@ -136,11 +136,11 @@ def analyze_asset(row, documents, parsed):
         if len(callers[edge["to"]]) < 20:
             callers[edge["to"]].append({
                 "function": functions[edge["from"]]["name"],
-                "line": edge["line"], "column": edge["column"],
+                **{name: edge[name] for name in ("line", "column", "range") if name in edge},
             })
 
     def position(entry):
-        position = {name: entry[name] for name in ("line", "column", "original") if name in entry}
+        position = {name: entry[name] for name in ("line", "column", "original", "range") if name in entry}
         position.update(asset=str(row.id), url=row.url)
         func = functions.get(entry.get("function"))
         if func:
@@ -174,7 +174,7 @@ def analyze_asset(row, documents, parsed):
         pos = position(item)
         strings.append({
             "value": value, "kind": "URL" if addresses else "TEXT", "dynamic": item["dynamic"],
-            "position": {**pos, "range": item["range"]},
+            "position": pos,
         })
         for address in sorted(addresses):
             if is_static_path(address[1]) or address[1].endswith((".js", ".mjs", ".cjs")):

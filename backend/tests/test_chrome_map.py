@@ -1,14 +1,17 @@
+import json
 import subprocess
 import sqlite3
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import chrome_capture
 from app.chrome_analysis import find_references, path_template_matches
 from app.chrome_capture import Capture, Record
+from app.chrome_projects import ChromeProjects
 from app.chrome_store import ChromeStore, archive_route, archive_site_id
 from app.main import create_app
 
@@ -22,6 +25,11 @@ EXTENSION = {
     "X-Webmap-Browser-Key": "",
 }
 ACTION = {"X-Webmap-Action": "sync"}
+
+
+@pytest.fixture(autouse=True)
+def isolated_chrome_projects(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBMAP_CHROME_PROJECTS", str(tmp_path / "projects"))
 
 
 def test_path_template_uses_whole_segments_and_fixed_parts():
@@ -190,6 +198,8 @@ fetch(runtimeAddress);
             return source.encode("utf-16-le")[2 * left:2 * right].decode("utf-16-le")
 
         assert [raw_source(item) for item in locations] == ["/api/items/export"] * 2
+        assert raw_source(template) == "client.get(`/items/${id}/detail?sort=asc`)"
+        assert raw_source(template["callers"][0]) == "detail(id)"
         escaped = client.post(base + "/strings", headers=ACTION, json={"query": "local chunk"}).json()["items"][0]
         assert raw_source(escaped["positions"][0]) == r"local\x20chunk"
         repeated = js | {"id": str(uuid4())}
@@ -221,7 +231,7 @@ fetch(runtimeAddress);
         assert [site["origin"] for site in restarted.get(SITES).json()] == [SITE]
 
 
-def test_saved_maps_and_js_sources_resume_after_restart_without_raw_http(tmp_path):
+def test_http_js_analysis_and_reviews_resume_after_restart(tmp_path):
     config = tmp_path / "config.toml"
     config.write_text("[server]\ndiscover_gori=true\n")
     review_action = {"X-Webmap-Action": "review"}
@@ -234,10 +244,10 @@ def test_saved_maps_and_js_sources_resume_after_restart_without_raw_http(tmp_pat
         return web.post(CAPTURE + "start", headers=EXTENSION, json={"origin": site}).raise_for_status().json()
 
     def record(web, session, path, *, method="GET", status=200, resource="Fetch", text="PRIVATE_RESPONSE_12345",
-               at=1000, initiator=()):
+               at=1000, initiator=(), item_id=None, json_body=False):
         origin = session["origin"]
         item = {
-            "id": str(uuid4()), "url": origin + path, "document": origin + "/shop", "at": at,
+            "id": item_id or str(uuid4()), "url": origin + path, "document": origin + "/shop", "at": at,
             "resource": resource, "method": method, "status": status,
             "request_headers": {"Cookie": "session=PRIVATE_COOKIE_12345"},
             "wire_request_headers": {"Authorization": "Bearer PRIVATE_WIRE_12345"},
@@ -245,6 +255,15 @@ def test_saved_maps_and_js_sources_resume_after_restart_without_raw_http(tmp_pat
             "response_body": {"state": "available", "text": text},
             "initiator": list(initiator),
         }
+        if json_body:
+            media = {"Content-Type": "application/json"}
+            item["wire_request_headers"].update(media)
+            item["response_headers"] = media | {"Set-Cookie": "session=PRIVATE_SET_COOKIE"}
+            item["request_body"]["text"] = '{"count":2,"name":"PRIVATE_PERSON","email":"private@example.com"}'
+            item["response_body"]["text"] = (
+                '{"items":[],"nested":{"token":"PRIVATE_TOKEN","이름":"PRIVATE_PERSON"},'
+                '"debug":"PRIVATE_WIRE_12345","ok":true}'
+            )
         web.post(CAPTURE + session["id"] + "/record", headers=EXTENSION, json=item).raise_for_status()
         return item
 
@@ -260,7 +279,7 @@ fetch('/api/items/preview');
 const example = 'PRIVATE_JS_LITERAL_12345';
 """
         script = record(web, session, chunk_path, resource="Script", text=source)
-        get = record(web, session, "/api/items/42/detail?check=PRIVATE_QUERY_12345", at=1100,
+        get = record(web, session, "/api/items/42/detail?check=PRIVATE_QUERY_12345", at=1100, json_body=True,
                      initiator=[{"url": script["url"], "line": 2, "column": 30}])
         repeat = record(web, session, chunk_path, resource="Script", text=source, at=1200)
         record(web, session, "/api/items/42/detail", method="POST", status=204)
@@ -279,7 +298,8 @@ const example = 'PRIVATE_JS_LITERAL_12345';
         assert web.patch(get_route, headers=review_action, json=review).status_code == 409
         assert web.get(post_route).json()["review"]["note"] == ""
         live = web.get(SESSIONS + "/" + session["id"] + "/records/" + get["id"]).json()
-        assert live["request_body"]["text"] == "PRIVATE_REQUEST_12345"
+        assert "PRIVATE_PERSON" in live["request_body"]["text"]
+        saved_record = web.get(site + "/records/" + get["id"]).raise_for_status().json()
 
     with client() as restarted:
         assert restarted.get(SESSIONS).json() == []
@@ -298,15 +318,38 @@ const example = 'PRIVATE_JS_LITERAL_12345';
         js_url = site + "/scripts/" + script["id"]
         js = restarted.get(js_url).raise_for_status().json()
         assert js["response_body"]["text"] == source
-        assert any(item["line"] == 3 and item["path"] == "/api/items/preview" for item in js["references"])
-        assert restarted.get(site + "/scripts/" + repeat["id"]).json() == js
+        call = next(item for item in js["references"] if item["kind"] == "CALL" and item["path"] == "/api/items/preview")
+        assert call["line"] == 3 and source[slice(*call["range"])] == "fetch('/api/items/preview')"
+        repeated = restarted.get(site + "/scripts/" + repeat["id"]).json()
+        assert repeated["id"] == repeat["id"]
+        assert repeated["references"] == js["references"]
+        assert repeated["response_body"] == js["response_body"]
+        assert restarted.get(site + "/records/" + get["id"]).json() == saved_record
+        assert saved_record["request_headers"]["Cookie"] == "[가림]"
+        assert saved_record["wire_request_headers"]["Authorization"] == "[가림]"
+        assert saved_record["response_headers"]["Set-Cookie"] == "[가림]"
+        assert "PRIVATE_QUERY" not in saved_record["url"]
+        assert json.loads(saved_record["request_body"]["text"]) == {"count": 2, "name": "[가림]", "email": "[가림]"}
+        assert json.loads(saved_record["response_body"]["text"]) == {
+            "items": [], "nested": {"token": "[가림]", "이름": "[가림]"}, "debug": "[가림]", "ok": True
+        }
+        strings = restarted.post(site + "/strings", headers=ACTION, json={"query": "PRIVATE_JS_LITERAL"})
+        group = strings.raise_for_status().json()["items"][0]
+        assert group["count"] == 1
+        occurrence = group["positions"][0]
+        assert occurrence["asset"] == script["id"] and occurrence["archived"]
+        assert source[slice(*occurrence["range"])] == "PRIVATE_JS_LITERAL_12345"
         assert restarted.get(SESSIONS + "/" + session["id"] + "/records/" + get["id"]).status_code == 404
         same = start(restarted, SITE)
+        record(restarted, same, "/api/items/42/detail?check=PRIVATE_QUERY_12345", item_id=get["id"])
         record(restarted, same, "/api/items/43/detail", status=403)
         other = start(restarted, "http://localhost:4112")
         record(restarted, other, "/api/items/43/detail")
         rows = restarted.get(site + "/map").json()["routes"]
         assert sum(row["path"] == path and row["method"] == "GET" for row in rows) == 1
+        retained = next(row for row in rows if (row["path"], row["method"]) == (path, "GET"))
+        assert len(retained["records"]) == 2
+        assert sum(row["id"] == get["id"] for row in retained["records"]) == 1
         assert [row["code"] for row in restarted.get(get_route).json()["statuses"]] == [200, 403]
         wrong = SITES + "/" + other["site"] + "/routes/" + entries["GET", path]["id"]
         assert restarted.get(wrong).status_code == 404
@@ -314,11 +357,12 @@ const example = 'PRIVATE_JS_LITERAL_12345';
         assert restarted.get(wrong_script).status_code == 404
         assert restarted.get(get_route).json()["review"]["note"] == note
 
-    with sqlite3.connect(tmp_path / "chrome-map.sqlite3") as db:
+    with sqlite3.connect(tmp_path / "projects" / "기본 프로젝트" / "chrome-map.sqlite3") as db:
         dump = "\n".join(db.iterdump())
         assert db.execute("SELECT COUNT(*) FROM chrome_script_bodies").fetchone() == (1,)
     assert "PRIVATE_JS_LITERAL_12345" in dump
     assert "PRIVATE_" not in dump.replace("PRIVATE_JS_LITERAL_12345", "") and "SHORT_PRIVATE" not in dump
+    assert "private@example.com" not in dump
     assert "/api/token/{id}" in dump
 
 
@@ -389,6 +433,7 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         db.execute("INSERT INTO chrome_routes VALUES (?,?,?,?,?)", (legacy, site, "/api/items", "GET", None))
         db.execute("INSERT INTO chrome_reviews VALUES (?,?,?,?)", (legacy, "NEEDS_REVIEW", "기존 메모", 1))
         db.execute("INSERT INTO chrome_sources VALUES (?,?)", (legacy, "HTTP"))
+    initial_bytes = dbfile.read_bytes()
 
     def post(web, sid, path, generation="1"):
         auth = EXTENSION | {"X-Webmap-Capture-Generation": generation}
@@ -403,6 +448,7 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         assert web.get(projects).json() == [{"id": "legacy", "name": "기존 Chrome 지도"}]
         original = SITES + "/" + site + "/routes/" + legacy
         assert web.get(original).json()["review"]["note"] == "기존 메모"
+        assert dbfile.read_bytes() == initial_bytes
         assert web.get(SITES + "/" + site + "/map").is_success
         added = web.post(projects, headers=ACTION, json={"name": "별도 재점검"}).raise_for_status().json()
         opts = {"project": added["id"], "origin": SITE}
@@ -425,7 +471,13 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         header = EXTENSION | {"X-Webmap-Capture-Generation": "2"}
         assert web.post(CAPTURE + sid + "/stop", headers=header, json={"reason": "user"}).is_success
         assert web.post(CAPTURE + "start", headers=EXTENSION, json=opts | {"resume": True}).status_code == 409
-    assert ChromeStore(dbfile).detail(site, legacy)["review"]["note"] == "기존 메모"
+    assert dbfile.read_bytes() == initial_bytes
+    assert {path.parent.name for path in (tmp_path / "projects").glob("*/chrome-map.sqlite3")} == {
+        "기존 Chrome 지도", "별도 재점검"
+    }
+    restarted = ChromeProjects(tmp_path / "projects", dbfile)
+    assert restarted.site(site).detail(site, legacy)["review"]["note"] == "기존 메모"
+    assert len(restarted.projects()) == 2
 
 
 def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp_path):
@@ -476,10 +528,8 @@ def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp
         assert web.get(other_script).json()["response_body"]["text"] == "fetch('/api/items')"
         assert web.get(SESSIONS + "/" + first_session + "/map").status_code == 404
         assert web.get(other_route).json()["review"]["note"] == "두 번째 프로젝트 메모"
-        archive = ChromeStore(tmp_path / "chrome-map.sqlite3")
-        reference = {"origin": SITE, "path": "/api/late-result", "kind": "CALL", "method": "GET",
-                     "url": SCRIPT, "line": 1, "column": 1}
-        archive.save_analysis(SITE, [reference], [], "legacy")
+        archives = ChromeProjects(tmp_path / "projects", tmp_path / "chrome-map.sqlite3")
+        assert archives.project("legacy") is None
         assert len(web.get(SITES).json()) == 1
         assert web.post(CAPTURE + "start", headers=EXTENSION,
                         json={"origin": SITE, "project": "legacy"}).status_code == 404
@@ -496,6 +546,34 @@ def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp
         assert restarted.get(project_api).json() == []
         assert restarted.get(SITES).json() == []
         assert restarted.post(project_api, headers=ACTION, json={"name": "새 프로젝트"}).status_code == 201
+
+
+def test_interrupted_migration_resumes_and_folder_names_are_portable(tmp_path, monkeypatch):
+    dbfile = tmp_path / "chrome-map.sqlite3"
+    old = ChromeStore(dbfile)
+    added = old.create_project("../테스트:2")
+    original = dbfile.read_bytes()
+    root = tmp_path / "projects"
+    store = ChromeProjects(root, dbfile)
+    publish = store.publish
+
+    def interrupt(*args):
+        publish(*args)
+        raise OSError("서버 종료")
+
+    monkeypatch.setattr(store, "publish", interrupt)
+    with pytest.raises(OSError, match="서버 종료"):
+        store.projects()
+    assert len(list(root.glob("*/chrome-map.sqlite3"))) == 1
+
+    restarted = ChromeProjects(root, dbfile)
+    assert {p["id"] for p in restarted.projects()} == {added["id"], "legacy"}
+    assert restarted.project(added["id"]).path.parent.name == "_테스트_2"
+    assert dbfile.read_bytes() == original
+    for name in ("CON.txt", "con.TXT"):
+        created = restarted.create_project(name)
+        assert restarted.project(created["id"]).path.parent.name.startswith("_")
+    assert len({file.parent.name.casefold() for file in root.glob("*/chrome-map.sqlite3")}) == 4
 
 
 def test_capture_connection_pause_and_automatic_resume(tmp_path):

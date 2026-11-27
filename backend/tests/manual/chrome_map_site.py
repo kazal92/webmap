@@ -83,11 +83,21 @@ export function openDetail(id) {
 }
 export function dynamicRequest(url) { return fetch(url); }
 """)
+    public = folder / "public"
+    public.mkdir()
+    (public / "callsite-proof.js").write_text("""
+function loadProof() { return fetch('/api/items/callsite-proof'); }
+function openProof() { return loadProof(); }
+window.openProof = openProof;
+""")
     api = app / "api" / "items" / "[...path]"
     api.mkdir(parents=True)
     (api / "route.js").write_text("""
 export function GET() {
-  return Response.json({result:'LOCAL_FIXTURE_GET'}, {headers:{'X-Fixture-Response':'present'}});
+  const headers = new Headers({'X-Fixture-Response':'present'});
+  headers.append('Set-Cookie','fixture_one=alpha; Path=/; HttpOnly');
+  headers.append('Set-Cookie','fixture_two=beta; Path=/');
+  return Response.json({result:'LOCAL_FIXTURE_GET'}, {headers});
 }
 export async function POST(request) {
   const { label } = await request.json();
@@ -204,7 +214,8 @@ def run(folder, args):
             return proc, log
 
         app_cmd = [sys.executable, "-m", "backend.app"]
-        webapp = launch("dashboard", app_cmd, cwd=ROOT, child_env={**env, "WEBMAP_CONFIG": str(config)})
+        app_env = {**env, "WEBMAP_CONFIG": str(config), "WEBMAP_CHROME_PROJECTS": str(folder / "projects")}
+        webapp = launch("dashboard", app_cmd, cwd=ROOT, child_env=app_env)
         next_server = launch("next", ["node", str(next_cli), "start", "--hostname", "127.0.0.1", "--port", str(site_port)])
         other = launch("outside", [sys.executable, "-m", "http.server", str(other_port), "--bind", "127.0.0.1"])
         extension = ROOT / "chrome-capture-extension"
@@ -222,14 +233,17 @@ def run(folder, args):
         wait_for(debug + "/json/version", *chrome)
         subprocess.run(["node", str(HERE / "chrome_map_browser.cjs"), base, site, debug,
                         f"http://127.0.0.1:{other_port}/"], check=True, timeout=120)
-        assert (folder / "chrome-map.sqlite3").is_file()
-        with sqlite3.connect(folder / "chrome-map.sqlite3") as db:
+        project_databases = list((folder / "projects").glob("*/chrome-map.sqlite3"))
+        assert project_databases
+        for file in project_databases:
+            assert b"LOCAL_ONLY_HTTP_" not in file.read_bytes()
+        with sqlite3.connect(max(project_databases, key=lambda file: file.stat().st_size)) as db:
             assert db.execute("SELECT 1 FROM chrome_script_bodies WHERE instr(source, ?) > 0 LIMIT 1",
                               ("SYNTHETIC_PRIVATE_314159",)).fetchone()
-        for db in folder.glob("chrome-map.sqlite3*"):
-            assert b"LOCAL_ONLY_HTTP_" not in db.read_bytes()
+            assert db.execute("SELECT 1 FROM chrome_records WHERE instr(message, ?) > 0 LIMIT 1",
+                              ("ARCHIVED_HTTP_LABEL",)).fetchone()
         stop(webapp[0])
-        restarted = launch("dashboard-restart", app_cmd, cwd=ROOT, child_env={**env, "WEBMAP_CONFIG": str(config)})
+        restarted = launch("dashboard-restart", app_cmd, cwd=ROOT, child_env=app_env)
         wait_for(base + "/chrome-map", *restarted)
         subprocess.run(["node", str(HERE / "chrome_map_browser.cjs"), base, site, debug,
                         f"http://127.0.0.1:{other_port}/", "restore"], check=True, timeout=50)

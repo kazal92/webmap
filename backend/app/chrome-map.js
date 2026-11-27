@@ -26,16 +26,20 @@ const labels = {
 
 let siteId = "";
 let siteOrigin = "";
-let siteSessions = [];
+let stringIndexRevision = "";
 let projectGeneration = 0;
 let projectId = new URLSearchParams(location.search).get("project") || localStorage.getItem("chrome-map-project") || "legacy";
 let currentView = "routes";
-let graphView = false;
 let routeGraph;
 let graphStorageKey = "";
 let graphSignature = "";
 let graphLayoutData;
+let graphScope = "";
+let graphTraceActive = false;
+let graphLayoutContext = null;
+let graphNarrowed = false;
 let graphDirection = "horizontal";
+let fullGraphDirection = "horizontal";
 let movedGraphNodes = new Map();
 let graphFullscreenFallback = false;
 const graphDetailStorageKey = "chrome-map-graph-detail";
@@ -51,9 +55,10 @@ let jsRecord = "";
 let jsFocus = null;
 let jsGeneration = 0;
 let jsLoaded = null;
+let jsEvidenceSignature = "";
 let detailGeneration = 0;
 let latestDetail = null;
-let evidenceOpen = false;
+let evidenceSignature = "";
 let stringOffset = 0;
 let stringAsset = null;
 let stringLoading = false;
@@ -131,41 +136,57 @@ function isActive(site, generation, current) {
 
 function closePreview() {
   previewGeneration++;
-  el("source-preview").hidden = true;
+  const preview = el("source-preview");
+  preview.hidden = true;
+  if (preview.parentElement !== el("workspace")) el("workspace").append(preview);
+  el("source-open").onclick = null;
 }
 
-async function showPosition(item) {
+async function showPosition(item, anchor) {
   const site = siteId;
   const generation = ++previewGeneration;
   const entry = sessionData.assets.find(asset => asset.url === item.url && asset.status === "OK" &&
     (!item.session || asset.session === item.session));
   const asset = item.asset || entry?.id;
   const sid = item.session || entry?.session;
+  const output = el("source-code");
+  const open = el("source-open");
+  open.disabled = true;
+  open.onclick = null;
   el("source-title").textContent = formatLocation(item);
-  el("source-code").textContent = item.original
+  const header = item.original
     ? "원본 위치 " + item.original.file + ":" + item.original.line + ":" + item.original.column + "\n"
     : "";
-  el("source-preview").hidden = false;
-  el("source-preview").scrollIntoView({block:"nearest"});
+  output.textContent = header + "불러오는 중…";
+  const preview = el("source-preview");
+  const evidence = currentView === "scripts" ? el("js-evidence-panel") : el("evidence-list");
+  const inline = anchor && evidence.contains(anchor);
+  (inline ? anchor : el("workspace")).append(preview);
+  preview.hidden = false;
+  preview.scrollIntoView({block:"nearest"});
   if (!asset || !sid) {
-    el("source-code").textContent += "해당 위치의 JS 본문을 확보하지 못했습니다.";
+    output.textContent = header + "해당 위치의 JS 본문을 확보하지 못했습니다.";
     return;
   }
   try {
     const path = entry?.archived || item.archived ? siteURL() + "/scripts/" + asset : sessionURL(sid) + "/records/" + asset;
     const row = await load(path);
     if (!isActive(site, generation, previewGeneration)) return;
-    const line = row.response_body.text?.split(/\r\n|[\n\r\u2028\u2029]/)[item.line - 1];
-    if (line === undefined) {
-      el("source-code").textContent += "이 줄의 JS 본문을 확인할 수 없습니다.";
+    const text = row.response_body.text;
+    const range = sourceFocusRange(text,item);
+    if (!range) {
+      output.textContent = header + "이 위치의 JS 본문을 확인할 수 없습니다.";
       return;
     }
-    const column = Math.min(item.column - 1, line.length);
-    const start = Math.max(0, column - 120);
-    el("source-code").textContent += (start ? "…" : "") + line.slice(start,column + 160)
-      + (line.length > column + 160 ? "…" : "") + "\n" + " ".repeat(column - start + (start ? 1 : 0)) + "^";
+    const [from,to] = range;
+    const start = Math.max(0,from - 120);
+    const end = Math.min(text.length,Math.max(from + 160,Math.min(to + 60,from + 360)));
+    const snippet = text.slice(start,end) + (end < text.length ? "…" : "");
+    renderSourceText(output,header + (start ? "…" : ""),snippet,[from - start,Math.min(to,end) - start]);
+    open.disabled = false;
+    open.onclick = () => openJsOccurrence({...item,asset,session:sid,range});
   } catch (error) {
-    if (isActive(site, generation, previewGeneration)) el("source-code").textContent = error.message;
+    if (isActive(site, generation, previewGeneration)) output.textContent = header + error.message;
   }
 }
 
@@ -173,14 +194,14 @@ function renderPosition(parent, item, title, select = showPosition) {
   const row = add(parent, "div", undefined, "row");
   add(row, "strong", title);
   if (item.target) add(row, "code", item.target);
-  button(row, formatLocation(item), () => void select(item));
+  button(row, formatLocation(item), () => void select(item,row));
   if (item.function) add(row, "code", item.function);
   if (item.callers?.length) {
     const callers = add(row, "details");
-    add(callers, "summary", "이 함수를 참조하는 호출식");
+    add(callers, "summary", "호출 지점 (" + item.callers.length + ")");
     for (const call of item.callers) {
-      const position = {...item,...call,original:null};
-      button(callers, call.function + " · " + formatLocation(position), () => void showPosition(position));
+      const position = {...item,...call,range:call.range,original:null};
+      button(callers, call.function + " · " + formatLocation(position), () => void showPosition(position,row));
     }
   }
   if (item.original) add(row, "span", item.original.file + ":" + item.original.line + ":" + item.original.column);
@@ -188,19 +209,22 @@ function renderPosition(parent, item, title, select = showPosition) {
 }
 
 function selectedRoute() {
-  return sessionData.routes.find(route => route.id === routeId && routeVisible(route));
+  const graph = currentView === "graph";
+  return sessionData.routes.find(route => route.id === routeId && routeVisible(route) &&
+    (!graph || matchesRoute(route,searchQuery("graph-query"),graphScope)));
 }
 
 function pickRoute(id) {
   const changed = routeId !== id;
   routeId = id;
+  graphTraceActive = true;
   if (changed) {
     recordId = "";
-    evidenceOpen = true;
-    closePreview();
-    el("evidence-list").replaceChildren();
+    const route = selectedRoute();
+    setRouteDetailTab(route && !isObservedRoute(route) ? "js" : "http");
+    clearEvidence();
   }
-  if (graphView && currentView === "routes") setGraphDetail(true);
+  if (currentView === "graph") setGraphDetail(true);
   updateSelection();
   void renderDetail().catch(statusError);
 }
@@ -208,10 +232,27 @@ function pickRoute(id) {
 function updateSelection() {
   el("route-panel").querySelectorAll("[data-route]").forEach(node =>
     node.setAttribute("aria-current", String(node.dataset.route === routeId)));
-  if (routeGraph && graphView) {
-    routeGraph.nodes(":selected").unselect();
-    routeGraph.nodes().filter(node => node.data("routeId") === routeId).select();
-  }
+  if (currentView === "graph") updateGraphTrace();
+}
+
+function updateGraphTrace() {
+  if (!routeGraph) return;
+  const selected = graphTraceActive
+    ? routeGraph.nodes("[routeId]").filter(node => node.data("routeId") === routeId)
+    : routeGraph.collection();
+  const trace = selected.predecessors("edge");
+  const previous = routeGraph.edges(".graph-trace");
+  routeGraph.batch(() => {
+    routeGraph.nodes(":selected").not(selected).unselect();
+    selected.select();
+    previous.not(trace).removeClass("graph-trace");
+    trace.not(previous).addClass("graph-trace");
+  });
+}
+
+function clearGraphTrace() {
+  graphTraceActive = false;
+  updateGraphTrace();
 }
 
 function isObservedRoute(route) {
@@ -220,6 +261,15 @@ function isObservedRoute(route) {
 
 function routeVisible(route) {
   return isObservedRoute(route) || el("show-js-routes").checked;
+}
+
+function searchQuery(id) {
+  return el(id).value.trim().toLocaleLowerCase();
+}
+
+function matchesRoute(route, query, scope = "") {
+  return (!scope || route.path === scope || route.path.startsWith(scope + "/")) &&
+    (!query || ((route.method || "미확인") + " " + route.path).toLocaleLowerCase().includes(query));
 }
 
 function routeButton(parent, route, css) {
@@ -265,14 +315,30 @@ function sortedChildren(branch) {
   ].sort((a,b) => collator.compare(a.name,b.name) || collator.compare(a.route?.method || "",b.route?.method || ""));
 }
 
-function graphData(root, hasRoutes) {
+function routeHierarchy(routes, levels = 0) {
+  const root = {branches:new Map(),routes:[]};
+  for (const route of routes) {
+    const parts = route.path.split("/").slice(levels + 1,25);
+    let branch = root;
+    for (const part of parts.slice(0,-1)) {
+      if (!branch.branches.has(part)) branch.branches.set(part,{branches:new Map(),routes:[]});
+      branch = branch.branches.get(part);
+    }
+    branch.routes.push(route);
+  }
+  return root;
+}
+
+function graphData(routes, scope) {
   const nodes = [], edges = [];
+  const scopeParts = scope ? scope.split("/").slice(1) : [];
+  const root = routeHierarchy(routes,scopeParts.length);
   function writeGraph(branch, id, label, parts) {
-    const level = parts.length;
-    nodes.push({id,label,level,kind:"group"});
+    const level = parts.length - scopeParts.length;
+    nodes.push({id,label,level,kind:"group",scope:parts.length ? "/" + parts.join("/") : ""});
     for (const item of sortedChildren(branch)) {
       const target = JSON.stringify(item.child ? ["group",...parts,item.name] : ["route",item.route.path,item.route.method]);
-      edges.push({id:"edge:" + target,source:id,target});
+      edges.push({id:JSON.stringify(["edge",id,target]),source:id,target});
       if (item.child) {
         writeGraph(item.child,target,"/" + item.name,[...parts,item.name]);
       } else {
@@ -282,7 +348,10 @@ function graphData(root, hasRoutes) {
       }
     }
   }
-  if (hasRoutes) writeGraph(root,"site",siteOrigin,[]);
+  if (routes.length) {
+    const rootId = scope ? JSON.stringify(["group",...scopeParts]) : "site";
+    writeGraph(root,rootId,scope || siteOrigin,scopeParts);
+  }
   return {nodes,edges};
 }
 
@@ -328,8 +397,11 @@ const graphStyles = [
     "background-image":node => graphBadge(node.data("method")),"background-width":50,"background-height":20,
     "background-position-x":6,"background-position-y":"50%"}},
   {selector:"node:selected",style:{"border-color":"#116d54","border-width":3}},
-  {selector:"edge",style:{width:1.6,"line-color":"#779397","target-arrow-color":"#779397",
-    "target-arrow-shape":"triangle","curve-style":"bezier"}},
+  {selector:"edge",style:{width:1.25,"line-color":"#aebebc","curve-style":"round-taxi",
+    "taxi-direction":"horizontal","taxi-radius":7}},
+  {selector:"edge.graph-vertical",style:{"taxi-direction":"vertical"}},
+  {selector:"edge.graph-trace",style:{width:2.8,"line-color":"#116d54","target-arrow-color":"#116d54",
+    "target-arrow-shape":"triangle","arrow-scale":0.85}},
 ];
 
 function loadGraphPositions(key) {
@@ -356,28 +428,66 @@ function graphPositionsKey() {
   return graphDirection === "vertical" ? graphStorageKey + ":vertical" : graphStorageKey;
 }
 
-function updateGraphSortButtons() {
-  el("graph-sort-horizontal").setAttribute("aria-pressed",String(graphDirection === "horizontal"));
-  el("graph-sort-vertical").setAttribute("aria-pressed",String(graphDirection === "vertical"));
+function updateGraphDirection() {
+  const vertical = graphDirection === "vertical";
+  el("graph-sort-horizontal").setAttribute("aria-pressed",String(!vertical));
+  el("graph-sort-vertical").setAttribute("aria-pressed",String(vertical));
+  routeGraph.edges().toggleClass("graph-vertical",vertical);
 }
 
 function sortGraph(direction) {
   if (!routeGraph?.nodes().length) return;
   graphDirection = direction;
-  localStorage.setItem(graphStorageKey + ":direction",direction);
-  movedGraphNodes.clear();
-  localStorage.removeItem(graphPositionsKey());
+  if (!graphNarrowed) {
+    fullGraphDirection = direction;
+    localStorage.setItem(graphStorageKey + ":direction",direction);
+    movedGraphNodes.clear();
+    localStorage.removeItem(graphPositionsKey());
+  }
   const positions = sitemapGraphPositions(graphLayoutData,direction);
-  routeGraph.nodes().positions(node => positions.get(node.id()));
-  updateGraphSortButtons();
+  routeGraph.batch(() => {
+    routeGraph.nodes().positions(node => positions.get(node.id()));
+    updateGraphDirection();
+  });
   fitGraph();
 }
 
-function renderGraph(root, hasRoutes) {
+function renderGraphScope() {
+  const host = el("graph-scope");
+  host.replaceChildren();
+  const segments = graphScope ? graphScope.split("/").slice(1) : [];
+  if (segments.length || searchQuery("graph-query")) button(host,"전체",() => setGraphScope(""));
+  else add(host,"span","전체").setAttribute("aria-current","page");
+  let scope = "";
+  for (const [index,segment] of segments.entries()) {
+    scope += "/" + segment;
+    const target = scope;
+    add(host,"span","›").setAttribute("aria-hidden","true");
+    if (index === segments.length - 1) add(host,"span","/" + segment).setAttribute("aria-current","page");
+    else button(host,"/" + segment,() => setGraphScope(target));
+  }
+}
+
+function setGraphScope(scope) {
+  if (!scope) el("graph-query").value = "";
+  graphScope = scope;
+  clearGraphTrace();
+  setGraphDetail(false);
+  closePreview();
+  renderGraphScope();
+  renderGraph();
+  void renderDetail().catch(statusError);
+}
+
+function renderGraph() {
+  const query = searchQuery("graph-query");
+  const showJs = el("show-js-routes").checked;
+  const routes = sessionData.routes.filter(route => routeVisible(route) && matchesRoute(route,query,graphScope));
+  const hasRoutes = routes.length > 0;
   const ready = typeof cytoscape === "function" && typeof sitemapGraphPositions === "function";
   el("graph-message").textContent = ready ? "표시할 경로가 없습니다." : "그래프 라이브러리를 불러올 수 없습니다. npm --prefix backend ci 실행 후 다시 열어 주세요.";
   el("graph-message").hidden = ready && hasRoutes;
-  el("graph-legend").hidden = !el("show-js-routes").checked;
+  el("graph-legend").hidden = !showJs;
   for (const id of ["graph-zoom-in","graph-zoom-out","graph-fit","graph-sort-horizontal","graph-sort-vertical"]) el(id).disabled = !ready || !hasRoutes;
   if (!ready) return;
   const key = "chrome-map-graph-layout:" + projectId + ":" + siteId;
@@ -387,23 +497,37 @@ function renderGraph(root, hasRoutes) {
       layout:{name:"preset",fit:false},minZoom:.005,maxZoom:2.5,boxSelectionEnabled:false});
     graphStorageKey = key;
     graphSignature = "";
-    graphDirection = localStorage.getItem(key + ":direction") === "vertical" ? "vertical" : "horizontal";
+    graphLayoutContext = null;
+    fullGraphDirection = localStorage.getItem(key + ":direction") === "vertical" ? "vertical" : "horizontal";
+    graphDirection = fullGraphDirection;
     movedGraphNodes = loadGraphPositions(graphPositionsKey());
-    updateGraphSortButtons();
     routeGraph.on("tap","node[routeId]",event => pickRoute(event.target.data("routeId")));
+    routeGraph.on("tap",'node[kind="group"]',event => setGraphScope(event.target.data("scope")));
     routeGraph.on("tap",event => {
-      if (event.target === routeGraph && !el("route-inspector").hidden) setGraphDetail(false);
+      if (event.target !== routeGraph) return;
+      clearGraphTrace();
+      if (!el("route-inspector").hidden) setGraphDetail(false);
     });
     routeGraph.on("dragfree","node",event => {
+      if (graphNarrowed) return;
       const {x,y} = event.target.position();
       movedGraphNodes.set(event.target.id(),{x,y});
       localStorage.setItem(graphPositionsKey(),JSON.stringify([...movedGraphNodes]));
     });
   }
 
-  const data = graphData(root,hasRoutes);
+  const data = graphData(routes,graphScope);
   const signature = JSON.stringify(data);
-  if (signature === graphSignature) return;
+  const context = JSON.stringify([graphScope,query,showJs]);
+  const reflow = context !== graphLayoutContext;
+  if (!reflow && signature === graphSignature) return;
+  const narrowed = Boolean(graphScope || query);
+  if (graphNarrowed && !narrowed) {
+    graphDirection = fullGraphDirection;
+    movedGraphNodes = loadGraphPositions(graphPositionsKey());
+  }
+  graphNarrowed = narrowed;
+  graphLayoutContext = context;
   graphSignature = signature;
   graphLayoutData = data;
   const graphPositions = sitemapGraphPositions(data,graphDirection);
@@ -412,29 +536,33 @@ function renderGraph(root, hasRoutes) {
   const ids = new Set([...data.nodes,...data.edges].map(item => item.id));
   routeGraph.batch(() => {
     routeGraph.remove(routeGraph.elements().filter(element => !ids.has(element.id())));
-    const occupied = routeGraph.nodes().map(node => node.position());
+    const kept = reflow ? [] : routeGraph.nodes().map(node => node.position());
+    const pins = graphNarrowed ? new Map() : movedGraphNodes;
+    const occupied = kept.concat(data.nodes.map(node => pins.get(node.id)).filter(Boolean));
+    const checkOverlap = occupied.length > 0;
     for (const node of data.nodes) {
       const existing = routeGraph.getElementById(node.id);
-      if (existing.length) {
-        existing.data(node);
-        continue;
-      }
-      const pinned = movedGraphNodes.get(node.id);
+      if (existing.length) existing.data(node);
+      if (existing.length && !reflow) continue;
+      const pinned = pins.get(node.id);
       const position = {...(pinned || graphPositions.get(node.id))};
-      if (!pinned) {
+      if (!pinned && checkOverlap) {
         while (occupied.some(other => Math.abs(other.x - position.x) < 192 && Math.abs(other.y - position.y) < 40)) {
           if (downward) position.x += 224;
           else position.y += 64;
         }
       }
       occupied.push(position);
-      routeGraph.add({group:"nodes",data:node,position,selectable:Boolean(node.routeId)});
+      if (existing.length) existing.position(position);
+      else routeGraph.add({group:"nodes",data:node,position,selectable:Boolean(node.routeId)});
     }
     for (const edge of data.edges) {
       if (!routeGraph.getElementById(edge.id).length) routeGraph.add({group:"edges",data:edge,selectable:false});
     }
+    updateGraphDirection();
   });
-  if (wasEmpty && data.nodes.length) fitGraph();
+  updateSelection();
+  if (wasEmpty || reflow) fitGraph();
 }
 
 function readGraphDetailPlacement() {
@@ -453,9 +581,10 @@ function graphDetailLimits() {
 
 function fitGraphDetail(placement) {
   const limits = graphDetailLimits();
-  const width = Math.min(limits.width,Math.max(280,placement?.width ?? 592));
+  const defaultWidth = Math.max(592,Math.min(840,limits.width * .66));
+  const width = Math.min(limits.width,Math.max(280,placement?.width ?? defaultWidth));
   const height = Math.min(limits.height,Math.max(200,placement?.height ?? Math.min(580,limits.height * .88)));
-  const preferredTop = Math.max(graphDetailMargin,el("routes").getBoundingClientRect().top + 8);
+  const preferredTop = Math.max(graphDetailMargin,el("graph").getBoundingClientRect().top + 8);
   return {width,height,
     x:Math.max(graphDetailMargin,Math.min(limits.right - width,placement?.x ?? limits.right - width)),
     y:Math.max(graphDetailMargin,Math.min(limits.bottom - height,placement?.y ?? preferredTop))};
@@ -463,22 +592,24 @@ function fitGraphDetail(placement) {
 
 function positionGraphDetail() {
   const panel = el("route-inspector");
-  if (!graphView || currentView !== "routes" || panel.hidden) return;
+  if (currentView !== "graph" || panel.hidden) return;
   for (const [name,value] of Object.entries(fitGraphDetail(graphDetailPlacement))) {
     panel.style.setProperty("--inspector-" + name,value + "px");
   }
 }
 
 function setGraphDetail(open, minimized = false) {
-  el("route-inspector").hidden = graphView && !open;
-  el("graph-detail-close").hidden = !graphView;
-  el("graph-detail-minimize").hidden = !graphView;
-  el("graph-detail-resize").hidden = !graphView;
+  const graph = el("route-inspector").parentElement === el("graph");
+  el("route-inspector").hidden = graph && !open;
+  el("graph-detail-close").hidden = !graph;
+  el("graph-detail-minimize").hidden = !graph;
+  el("graph-detail-width").hidden = !graph;
+  el("graph-detail-resize").hidden = !graph;
   const restore = el("graph-detail-restore");
-  restore.hidden = !graphView || !minimized;
+  restore.hidden = !graph || !minimized;
   if (minimized) restore.textContent = "상세 열기 · " + el("route-title").textContent;
   const header = el("graph-detail-header");
-  if (graphView) {
+  if (graph) {
     header.tabIndex = 0;
     header.title = "드래그 또는 방향키로 상세창 이동";
   } else {
@@ -488,8 +619,12 @@ function setGraphDetail(open, minimized = false) {
   positionGraphDetail();
 }
 
-function changeGraphDetail(start, dx, dy, resize) {
-  if (resize) {
+function changeGraphDetail(start, dx, dy, action) {
+  if (action === "width") {
+    const right = start.x + start.width;
+    const x = Math.max(graphDetailMargin,Math.min(right - 280,start.x + dx));
+    graphDetailPlacement = {...start,x,width:right - x};
+  } else if (action === "resize") {
     const {right,bottom} = graphDetailLimits();
     graphDetailPlacement = {...start,width:Math.min(right - start.x,Math.max(280,start.width + dx)),
       height:Math.min(bottom - start.y,Math.max(200,start.height + dy))};
@@ -503,11 +638,12 @@ function saveGraphDetail() {
   localStorage.setItem(graphDetailStorageKey,JSON.stringify(graphDetailPlacement));
 }
 
-function graphDetailHandle(id, resize) {
+function graphDetailHandle(id, action) {
   const handle = el(id);
   let gesture;
   handle.addEventListener("pointerdown",event => {
-    if (!graphView || !event.isPrimary || event.button !== 0 || !resize && event.target.closest("button")) return;
+    if (currentView !== "graph" || !event.isPrimary || event.button !== 0 ||
+        action === "move" && event.target.closest("button")) return;
     event.preventDefault();
     handle.focus({preventScroll:true});
     gesture = {id:event.pointerId,x:event.clientX,y:event.clientY,start:fitGraphDetail(graphDetailPlacement),moved:false};
@@ -515,10 +651,11 @@ function graphDetailHandle(id, resize) {
   });
   handle.addEventListener("pointermove",event => {
     if (!gesture || gesture.id !== event.pointerId) return;
-    const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
+    const dx = event.clientX - gesture.x;
+    const dy = action === "width" ? 0 : event.clientY - gesture.y;
     if (dx === 0 && dy === 0 && !gesture.moved) return;
     gesture.moved = true;
-    changeGraphDetail(gesture.start,dx,dy,resize);
+    changeGraphDetail(gesture.start,dx,dy,action);
   });
   handle.addEventListener("lostpointercapture",event => {
     if (!gesture || gesture.id !== event.pointerId) return;
@@ -526,18 +663,14 @@ function graphDetailHandle(id, resize) {
     gesture = null;
   });
   handle.addEventListener("keydown",event => {
-    if (!graphView || event.target !== handle) return;
+    if (currentView !== "graph" || event.target !== handle) return;
     const steps = {ArrowLeft:[-16,0],ArrowRight:[16,0],ArrowUp:[0,-16],ArrowDown:[0,16]};
     const step = steps[event.key];
-    if (!step) return;
+    if (!step || action === "width" && step[1] !== 0) return;
     event.preventDefault();
-    changeGraphDetail(fitGraphDetail(graphDetailPlacement),...step,resize);
+    changeGraphDetail(fitGraphDetail(graphDetailPlacement),...step,action);
     saveGraphDetail();
   });
-}
-
-function syncGraphMode() {
-  document.body.classList.toggle("route-graph-wide",graphView && currentView === "routes");
 }
 
 function syncGraphFullscreen() {
@@ -573,27 +706,9 @@ async function toggleGraphFullscreen() {
 }
 
 function renderTree() {
-  const query = el("route-query").value.trim().toLocaleLowerCase();
-  const routes = sessionData.routes.filter(route => routeVisible(route) &&
-    ((route.method || "미확인") + " " + route.path).toLocaleLowerCase().includes(query));
+  const query = searchQuery("route-query");
+  const routes = sessionData.routes.filter(route => routeVisible(route) && matchesRoute(route,query));
   el("route-count").textContent = routes.length + "개";
-  const root = {branches:new Map(), routes:[]};
-  for (const route of routes) {
-    const parts = route.path.split("/").slice(1);
-    let branch = root;
-    for (const part of parts.slice(0, 24).slice(0, -1)) {
-      if (!branch.branches.has(part)) branch.branches.set(part, {branches:new Map(),routes:[]});
-      branch = branch.branches.get(part);
-    }
-    branch.routes.push(route);
-  }
-  if (graphView) {
-    if (currentView === "routes") {
-      renderGraph(root,Boolean(routes.length));
-      updateSelection();
-    }
-    return;
-  }
   const output = document.createDocumentFragment();
   const mode = treeMode();
   function writeTree(parent, branch, prefix = "") {
@@ -622,28 +737,15 @@ function renderTree() {
       }
     }
   }
-  if (routes.length) writeTree(output, root);
+  if (routes.length) writeTree(output,routeHierarchy(routes));
   else add(output, "p", query ? "검색 결과가 없습니다." : "관찰한 요청이나 경로가 아직 없습니다.");
   el("route-tree").replaceChildren(output);
   updateSelection();
 }
 
-function setPathView(graph) {
-  graphView = graph;
-  el("path-tree-view").setAttribute("aria-pressed",String(!graph));
-  el("path-graph-view").setAttribute("aria-pressed",String(graph));
-  el("route-tree").hidden = graph;
-  el("route-graph").hidden = !graph;
-  el("graph-controls").hidden = !graph;
-  if (!graph) {
-    el("graph-message").hidden = true;
-    void leaveGraphFullscreen().catch(statusError);
-  }
-  el("tree-expand").hidden = el("tree-collapse").hidden = graph;
-  el("routes").classList.toggle("graph-mode",graph);
-  setGraphDetail(false);
-  syncGraphMode();
-  renderTree();
+function renderRouteView() {
+  if (currentView === "graph") renderGraph();
+  if (currentView === "routes") renderTree();
 }
 
 function updateOptions(id, options, selected) {
@@ -710,6 +812,7 @@ function renderExchange(record, prefix = "", range = null) {
   const encodable = !encoding || encoding.trim().toLowerCase() === "identity";
   const multipart = /^multipart\/form-data\b/i.test(contentType);
   part("request-meta").textContent = [url.host + (url.protocol === "https:" ? " · HTTPS" : " · HTTP"),
+    record.archived ? "저장본 · 민감값 가림" : "",
     record.wire_request_headers ? "실제 전송 헤더" : "Chrome 관찰 헤더",
     labels[requestState], encodable ? "" : "압축 요청 본문 · 복사 불가",
     multipart ? "파일 업로드 본문 미확인 · 복사 불가" : ""].filter(Boolean).join(" · ");
@@ -724,10 +827,16 @@ function renderExchange(record, prefix = "", range = null) {
   const responseLines = messageHeaders(responseHeaders,[...framing,"content-encoding"]);
   const hasBody = record.method !== "HEAD" && ![204,205,304].includes(status) && status >= 200;
   const responseText = hasBody ? body.text ?? "" : "";
-  if (hasBody && bodyState === "available") responseLines.push("Content-Length: " + new TextEncoder().encode(responseText).length);
-  part("response-meta").textContent = [responseStatus(record),status ? labels[bodyState] : "응답 미수집"].join(" · ");
+  const complete = !hasBody || bodyState === "available" || bodyState === "none";
+  if (hasBody && (complete || responseText)) {
+    responseLines.push("Content-Length: " + new TextEncoder().encode(responseText).length);
+  }
+  part("response-meta").textContent = [record.archived ? "저장본" : "",responseStatus(record),
+    status ? labels[bodyState] : "응답 미수집"].filter(Boolean).join(" · ");
   const head = status ? rawMessage(["HTTP/1.1",status,record.status_phrase || ""].join(" "),responseLines,"") : "";
-  part("response-copy").disabled = !status;
+  const responseCopy = part("response-copy");
+  responseCopy.textContent = complete ? "복사" : responseText ? "부분 응답 복사" : "응답 헤더 복사";
+  responseCopy.disabled = !status;
   return renderSourceText(part("response-raw"),head,status ? responseText : "",range);
 }
 
@@ -873,8 +982,82 @@ async function saveReview(event) {
 
 function showExchangeUnavailable(message) {
   el("exchange").hidden = true;
+  el("route-http-modes").hidden = true;
   el("exchange-empty").textContent = message;
   el("exchange-empty").hidden = false;
+}
+
+function bindInspectorTabs(id) {
+  const tablist = el(id);
+  const tabs = [...tablist.querySelectorAll("[data-detail-tab]")];
+  function select(name) {
+    for (const tab of tabs) {
+      const selected = tab.dataset.detailTab === name;
+      tab.setAttribute("aria-selected",String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      el(tab.getAttribute("aria-controls")).hidden = !selected;
+    }
+  }
+  for (const tab of tabs) tab.addEventListener("click",() => select(tab.dataset.detailTab));
+  tablist.addEventListener("keydown",event => {
+    const focused = tabs.indexOf(event.target);
+    if (focused < 0) return;
+    const positions = {ArrowLeft:(focused + tabs.length - 1) % tabs.length,
+      ArrowRight:(focused + 1) % tabs.length,Home:0,End:tabs.length - 1};
+    const next = tabs[positions[event.key]];
+    if (!next) return;
+    event.preventDefault();
+    select(next.dataset.detailTab);
+    next.focus();
+  });
+  return select;
+}
+
+function bindExchangeModes(controlsId, exchangeId) {
+  const toolbar = el(controlsId);
+  const exchange = el(exchangeId);
+  const [request,response] = exchange.querySelectorAll("section");
+  const controls = toolbar.querySelectorAll("[data-message-mode]");
+  const modes = new Map();
+  let sourceOnly = false;
+  function render(archived = sourceOnly) {
+    sourceOnly = archived;
+    const mode = archived ? "response" : modes.get(currentView) || "compare";
+    toolbar.hidden = archived;
+    exchange.classList.toggle("single-exchange",mode !== "compare");
+    request.hidden = mode === "response";
+    response.hidden = mode === "request";
+    for (const control of controls) control.setAttribute("aria-pressed",String(control.dataset.messageMode === mode));
+  }
+  for (const control of controls) {
+    control.addEventListener("click",() => {
+      modes.set(currentView,control.dataset.messageMode);
+      render();
+    });
+  }
+  return {
+    render,
+    revealResponse(view) {
+      if (modes.get(view) === "request") modes.set(view,"response");
+    },
+  };
+}
+
+function showHttpStatus(id, code, phrase) {
+  const status = el(id);
+  status.hidden = code == null;
+  status.textContent = [code,phrase].filter(Boolean).join(" ");
+  status.classList.toggle("error",code >= 400);
+}
+
+function routeRecordLabel(row) {
+  const at = new Date(row.at);
+  const time = at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString() : at.toLocaleString();
+  const query = new URL(row.url).search.slice(1);
+  return [
+    time, row.failed ? "요청 실패" : row.wire_status ?? row.status ?? "응답 미확보",
+    query.length > 52 ? query.slice(0,52) + "…" : query,
+  ].filter(Boolean).join(" · ");
 }
 
 async function renderDetail() {
@@ -883,44 +1066,51 @@ async function renderDetail() {
   const route = selectedRoute();
   const detail = el("route-detail");
   detail.hidden = !route;
-  el("route-title").textContent = route ? (route.method || "미확인") + " " + route.path : "경로를 선택하세요";
+  el("route-detail-tools").hidden = !route;
+  const title = el("route-title");
+  title.textContent = route ? "" : "경로를 선택하세요";
   if (!route) {
+    showHttpStatus("route-http-status",null);
     reviewContext = null;
-    if (graphView) setGraphDetail(false);
+    if (currentView === "graph") setGraphDetail(false);
     return;
   }
+  const method = add(title,"span",route.method || "?","method-badge");
+  method.dataset.method = route.method || "unknown";
+  title.append(" " + route.path);
   if (!route.records.some(row => row.id === recordId)) recordId = route.records[0]?.id || "";
   const captured = route.records.find(row => row.id === recordId);
-  const showSaved = !captured && route.archived;
-  el("live-controls").hidden = !route.captures.length;
+  const showSaved = (!captured || captured.archived) && route.archived;
+  const showEvidence = Boolean(route.captures.length && !captured?.archived);
+  const cached = captured && latestDetail?.id === captured.id &&
+    Boolean(latestDetail.archived) === Boolean(captured.archived) ? latestDetail : null;
+  showHttpStatus("route-http-status",captured?.status ?? captured?.wire_status,cached?.status_phrase);
+  el("live-controls").hidden = !captured;
   el("saved-evidence").hidden = !showSaved;
   if (showSaved && reviewContext?.path !== siteURL() + "/routes/" + route.saved_id) {
     el("saved-positions").replaceChildren();
     el("saved-statuses").textContent = "불러오는 중";
   }
   void reviewFor(route,showSaved);
-  const records = route.records.map(row => [row.id, [
-    row.failed ? "요청 실패" : row.wire_status != null ? "HTTP " + row.wire_status : observedStatus(row),
-    new Date(row.at).toLocaleTimeString(), row.url,
-  ].join(" · ")]);
+  const records = route.records.map(row => [row.id,routeRecordLabel(row)]);
   updateOptions("requests", records.length ? records : [["","선택할 HTTP 기록 없음"]], recordId);
   el("requests").disabled = !captured;
-  el("evidence").hidden = !evidenceOpen || !route.captures.length;
-  el("find-js").textContent = evidenceOpen ? "JS 근거 접기" : "JS 근거 펼치기";
-  el("find-js").setAttribute("aria-expanded",String(evidenceOpen));
+  el("evidence").hidden = !showEvidence;
+  el("route-js-empty").hidden = showEvidence || showSaved;
   el("route-fields").replaceChildren();
   if (!captured) {
     showExchangeUnavailable(isObservedRoute(route) ?
-      "원문 보관 종료 · 저장된 경로와 관찰 상태를 확인할 수 있습니다." :
+      "이 경로에는 저장된 HTTP 요청·응답이 없습니다." :
       "요청 미관찰 · 이 경로의 실제 HTTP 요청이 수집되지 않았습니다.");
   } else {
     el("exchange-empty").hidden = true;
     el("exchange").hidden = false;
-    if (latestDetail?.id !== captured.id) loadExchange("");
+    routeMessages.render();
+    if (!cached) loadExchange("");
     let record;
     try {
-      record = latestDetail?.id === captured.id ? latestDetail :
-        await load(sessionURL(captured.session) + "/records/" + captured.id);
+      const base = captured.archived ? siteURL() : sessionURL(captured.session);
+      record = cached ?? await load(base + "/records/" + captured.id);
     } catch (error) {
       if (!isActive(site,generation,detailGeneration)) return;
       showExchangeUnavailable(error.status === 404 ? "원문 보관 종료 · 선택한 요청의 원문을 더 이상 조회할 수 없습니다." :
@@ -928,15 +1118,22 @@ async function renderDetail() {
       return;
     }
     if (!isActive(site,generation,detailGeneration)) return;
-    latestDetail = record;
+    latestDetail = {...record,archived:captured.archived};
+    showHttpStatus("route-http-status",record.status ?? record.wire_status,record.status_phrase);
     renderExchange(record);
     for (const field of record.fields.filter(entry => entry.names.length)) {
       add(el("route-fields"), "p", field.kind + " · " + field.names.join(", ") + " · " + field.source);
     }
   }
-  if (evidenceOpen && route.captures.length) void renderEvidence(site,generation,route,captured).catch(error => {
+  if (showEvidence) void renderEvidence(site,generation,route,captured).catch(error => {
     if (isActive(site,generation,detailGeneration)) statusError(error);
   });
+}
+
+function clearEvidence() {
+  closePreview();
+  evidenceSignature = "";
+  el("evidence-list").replaceChildren();
 }
 
 async function renderEvidence(site,generation,route,captured) {
@@ -953,8 +1150,13 @@ async function renderEvidence(site,generation,route,captured) {
   }));
   if (!isActive(site,generation,detailGeneration)) return;
   const results = lists.flat();
-  host.replaceChildren();
   const frames = captured ? latestDetail?.initiator || [] : [];
+  const pending = sessionData.assets.some(asset => asset.status === "PENDING");
+  const signature = JSON.stringify([route.id,captured?.id,frames,results,pending]);
+  if (signature === evidenceSignature) return;
+  if (host.contains(el("source-preview"))) closePreview();
+  host.replaceChildren();
+  evidenceSignature = signature;
   for (const [index,frame] of frames.entries()) {
     const row = add(host,"div",undefined,"row");
     button(row,labels.RUNTIME + " · " + formatLocation(frame),
@@ -970,7 +1172,7 @@ async function renderEvidence(site,generation,route,captured) {
       add(row, "span", field.kind + " · " + field.names.join(", ") + " · " + field.source);
     }
   }
-  if (sessionData.assets.some(asset => asset.status === "PENDING")) add(host,"p","JS 분석 대기");
+  if (pending) add(host,"p","JS 분석 대기");
   else if (!frames.length && !results.length) add(host, "p", "이 경로에 연결할 코드 근거를 찾지 못했습니다.");
   button(host, "JS 문자열에서 경로 검색", () => openStrings(route.path));
 }
@@ -984,7 +1186,7 @@ function openStrings(query, asset = "") {
 }
 
 function updateStringAssets() {
-  const assets = sessionData.assets.filter(asset => asset.status === "OK" && !asset.archived);
+  const assets = sessionData.assets.filter(asset => asset.status === "OK" && (!asset.archived || asset.indexed));
   const names = new Map();
   const labelsByPath = new Map();
   for (const {url} of assets) {
@@ -1016,13 +1218,15 @@ function openJsOccurrence(item) {
   jsRecord = item.asset;
   jsFocus = item;
   el("js-query").value = "";
+  setJsDetailTab("http");
+  jsMessages.revealResponse("scripts");
   setView("scripts");
 }
 
 async function openRuntimeSource(frame, captured, index) {
   const site = siteId;
   const generation = ++previewGeneration;
-  const reading = () => isActive(site,generation,previewGeneration) && currentView === "routes" && recordId === captured.id;
+  const reading = () => isActive(site,generation,previewGeneration) && isRouteView() && recordId === captured.id;
   try {
     const source = await load(sessionURL(captured.session) + "/records/" + captured.id + "/initiators/" + index);
     if (reading()) openJsOccurrence({...frame,...source,session:captured.session,runtime:true});
@@ -1068,6 +1272,7 @@ function renderJsTree() {
     }
     for (const {path,file} of branch.files) {
       const node = button(add(list,"li"),file,() => {
+        if (jsPath !== path) setJsDetailTab("http");
         jsPath = path;
         jsRecord = "";
         jsFocus = null;
@@ -1083,12 +1288,12 @@ function renderJsTree() {
   else add(host,"p",query ? "검색 결과가 없습니다." : "보관 중인 JavaScript 요청이 없습니다.");
 }
 
-function renderJsReferences(entries, captured) {
+function renderJsReferences(entries, captured, observedRoutes) {
   const host = el("js-references");
   host.replaceChildren();
   if (!entries.length) add(host,"p","이 파일에서 확인한 경로가 없습니다.");
   const observed = new Map();
-  for (const route of sessionData.routes.filter(isObservedRoute)) {
+  for (const route of observedRoutes) {
     if (!observed.has(route.path)) observed.set(route.path,[]);
     observed.get(route.path).push(route);
   }
@@ -1108,8 +1313,33 @@ function renderJsReferences(entries, captured) {
   }
 }
 
+function clearJsEvidence() {
+  if (el("js-evidence-panel").contains(el("source-preview"))) closePreview();
+  jsEvidenceSignature = "";
+  el("js-references").replaceChildren();
+  el("js-sensitive").replaceChildren();
+  el("js-candidates").hidden = true;
+}
+
+function renderJsEvidence(references, sensitive, captured) {
+  const paths = new Set(references.map(ref => ref.path));
+  const observed = sessionData.routes.filter(route => paths.has(route.path) && isObservedRoute(route));
+  const signature = JSON.stringify([captured.id,captured.session,references,sensitive,
+    observed.map(route => [route.id,route.path,route.method])]);
+  if (signature === jsEvidenceSignature) return;
+  if (el("js-evidence-panel").contains(el("source-preview"))) closePreview();
+  jsEvidenceSignature = signature;
+  renderJsReferences(references,captured,observed);
+  el("js-candidates").hidden = !sensitive.length;
+  el("js-sensitive").replaceChildren();
+  for (const item of sensitive) {
+    const row = renderPosition(el("js-sensitive"),item,labels[item.kind]);
+    if (item.reason) add(row,"span",item.reason);
+  }
+}
+
 function sourcePointRange(text, point) {
-  if (typeof text !== "string") return null;
+  if (!Number.isInteger(point.line) || point.line < 1 || !Number.isInteger(point.column) || point.column < 1) return null;
   const lineBreaks = /\r\n|[\n\r\u2028\u2029]/g;
   for (let line = 1; line < point.line; line++) {
     if (!lineBreaks.exec(text)) return null;
@@ -1119,19 +1349,29 @@ function sourcePointRange(text, point) {
   return [offset,offset + (text.codePointAt(offset) > 0xffff ? 2 : 1)];
 }
 
+function sourceFocusRange(text, focus) {
+  if (typeof text !== "string" || !focus) return null;
+  const range = focus.range;
+  if (Array.isArray(range) && range.length === 2 && range.every(Number.isInteger) &&
+      range[0] >= 0 && range[1] > range[0] && range[1] <= text.length) return range;
+  return sourcePointRange(text,focus);
+}
+
 function showJsExchange(record, captured, focus) {
-  const range = focus?.runtime ? sourcePointRange(record.response_body.text,focus) : focus?.range;
+  const range = sourceFocusRange(record.response_body.text,focus);
   let mark;
-  if (captured.archived) {
+  if (captured.archived && !captured.has_http) {
     const body = record.response_body;
     el("js-response-meta").textContent = "저장된 JS 소스 · " + labels[observedBodyState(body)];
+    el("js-response-copy").textContent = "JS 소스 복사";
     el("js-response-copy").disabled = body.text == null;
     mark = renderSourceText(el("js-response-raw"),"",body.text ?? "",range);
   } else {
+    showHttpStatus("js-http-status",record.status ?? record.wire_status,record.status_phrase);
     mark = renderExchange(record,"js-",range);
   }
   const message = el("js-position-message");
-  message.hidden = !focus?.runtime || Boolean(mark);
+  message.hidden = !focus || Boolean(mark);
   message.textContent = message.hidden ? "" : "캡처한 JS 응답 본문에서 이 위치를 확인할 수 없습니다.";
   if (mark) mark.scrollIntoView({block:"center",inline:"nearest"});
   jsLoaded = {id:captured.id,session:captured.session,archived:captured.archived,record,focus};
@@ -1145,7 +1385,9 @@ async function renderJsDetail() {
   const captured = selected || (!jsFocus ? records[0] : null);
   el("js-title").textContent = jsPath || "JS 파일을 선택하세요";
   el("js-detail").hidden = !captured;
+  el("js-detail-tools").hidden = !captured;
   if (!captured) {
+    showHttpStatus("js-http-status",null);
     const missing = jsFocus?.runtime && !jsFocus.asset && !jsFocus.expired ?
       "이 요청에 연결되는 JS 캡처가 없습니다." : "원문 보관 시간이 지났습니다.";
     el("js-status").textContent = jsFocus ? formatLocation(jsFocus) + " · " + missing : jsPath ? "보관 중인 JS 요청이 없습니다." : "";
@@ -1161,17 +1403,18 @@ async function renderJsDetail() {
   updateOptions("js-requests",records.map(row => [row.id, [row.method, row.wire_status ?? row.status ?? "응답 미확보",
     row.archived ? new Date(row.at).toLocaleString() : new Date(row.at).toLocaleTimeString(),
     row.archived ? "저장됨" : new URL(row.url).search].filter(Boolean).join(" · ")]),jsRecord);
-  el("js-open-strings").disabled = captured.archived || asset?.status !== "OK";
+  el("js-open-strings").disabled = asset?.status !== "OK" || Boolean(asset.archived && !asset.indexed);
   el("js-open-strings").onclick = () => openStrings("",captured.asset);
-  el("js-request-raw").closest("section").hidden = Boolean(captured.archived);
+  jsMessages.render(Boolean(captured.archived && !captured.has_http));
   try {
     const cached = jsLoaded?.id === captured.id && jsLoaded?.session === captured.session && jsLoaded?.archived === captured.archived;
     if (!cached) {
       loadExchange("js-");
       el("js-position-message").hidden = true;
-      el("js-references").replaceChildren();
-      el("js-candidates").hidden = true;
+      clearJsEvidence();
     } else if (jsLoaded.focus !== focus) showJsExchange(jsLoaded.record,captured,focus);
+    showHttpStatus("js-http-status",captured.archived && !captured.has_http ? null : captured.status ?? captured.wire_status,
+      cached ? jsLoaded.record.status_phrase : null);
     const base = sessionURL(captured.session);
     const [record,refs] = await Promise.all([
       cached ? jsLoaded.record : load(captured.archived ? siteURL() + "/scripts/" + captured.id : base + "/records/" + captured.id),
@@ -1179,19 +1422,15 @@ async function renderJsDetail() {
     ]);
     if (!isActive(site,generation,jsGeneration) || currentView !== "scripts") return;
     if (!cached) showJsExchange(record,captured,focus);
-    renderJsReferences(captured.archived ? record.references : refs,captured);
     const sensitive = captured.archived ? record.sensitive.map(item => ({...item,session:captured.session,archived:true})) :
       sessionData.sensitive.filter(item => item.session === captured.session && item.asset === captured.asset);
-    el("js-candidates").hidden = !sensitive.length;
-    el("js-sensitive").replaceChildren();
-    for (const item of sensitive) {
-      const row = renderPosition(el("js-sensitive"),item,labels[item.kind]);
-      if (item.reason) add(row,"span",item.reason);
-    }
+    renderJsEvidence(captured.archived ? record.references : refs,sensitive,captured);
   } catch (error) {
     if (!isActive(site,generation,jsGeneration) || currentView !== "scripts") return;
     if (error.status !== 404) throw error;
     el("js-detail").hidden = true;
+    el("js-detail-tools").hidden = true;
+    showHttpStatus("js-http-status",null);
     el("js-status").textContent = (focus ? formatLocation(focus) + " · " : "") + "원문 보관 시간이 지났습니다.";
   }
 }
@@ -1216,7 +1455,7 @@ function resetStrings() {
 }
 
 async function renderStrings() {
-  if (stringLoading || currentView !== "strings" || !siteSessions.length) return;
+  if (stringLoading || currentView !== "strings" || !stringIndexRevision) return;
   const site = siteId;
   const generation = ++stringGeneration;
   stringLoading = true;
@@ -1257,23 +1496,36 @@ async function renderOccurrences(reset) {
   el("occurrences-more").hidden = positionOffset + pageSize >= data.total;
 }
 
+function isRouteView() {
+  return currentView === "routes" || currentView === "graph";
+}
+
 function setView(view) {
   currentView = view;
   for (const node of el("views").querySelectorAll("[data-view]")) {
     node.setAttribute("aria-pressed", String(node.dataset.view === view));
     el(node.dataset.view).hidden = node.dataset.view !== view;
   }
-  syncGraphMode();
-  positionGraphDetail();
-  if (view !== "routes") void leaveGraphFullscreen().catch(statusError);
+  if (view !== "graph") void leaveGraphFullscreen().catch(statusError);
   closePreview();
   if (view === "strings" && stringOffset === 0) void renderStrings().catch(statusError);
   if (view === "scripts") {
     renderJsTree();
     void renderJsDetail().catch(statusError);
   }
-  if (view === "routes") {
-    if (graphView) renderTree();
+  if (isRouteView()) {
+    const inspector = el("route-inspector");
+    if (inspector.parentElement !== el(view)) {
+      el(view).append(inspector);
+      setGraphDetail(false);
+    }
+    if (view === "graph") renderGraphScope();
+    renderRouteView();
+    if (view === "graph") {
+      routeGraph?.resize();
+      updateSelection();
+      positionGraphDetail();
+    }
     void renderDetail().catch(statusError);
   }
 }
@@ -1281,12 +1533,16 @@ function setView(view) {
 function changeSite(id, origin = "") {
   siteId = id;
   siteOrigin = origin;
-  siteSessions = [];
+  stringIndexRevision = "";
   sessionData = {routes:[],assets:[],scripts:[],sensitive:[]};
   reviewContext = null;
   mapRevision = -1;
   archiveRevision = null;
   routeId = "";
+  graphScope = "";
+  graphTraceActive = false;
+  el("graph-query").value = "";
+  renderGraphScope();
   setGraphDetail(false);
   recordId = "";
   latestDetail = null;
@@ -1294,8 +1550,10 @@ function changeSite(id, origin = "") {
   jsFocus = jsLoaded = null;
   jsGeneration++;
   el("js-query").value = "";
-  evidenceOpen = false;
-  closePreview();
+  setRouteDetailTab("http");
+  setJsDetailTab("http");
+  clearEvidence();
+  clearJsEvidence();
   stringAsset = null;
   el("string-query").value = "";
   resetStrings();
@@ -1308,6 +1566,7 @@ function combineMaps(archived, captures) {
   const routes = new Map();
   const data = {routes:[],assets:[],scripts:[],sensitive:[]};
   const live = new Set(captures.map(([sid]) => sid));
+  const liveRecords = new Set();
   for (const key of ["assets","scripts"]) {
     data[key] = (archived[key] || []).filter(item => !live.has(item.session));
   }
@@ -1325,18 +1584,41 @@ function combineMaps(archived, captures) {
       const stored = savedRoutes.get(route.saved_id);
       combined.captures.push(sid);
       combined.records.push(...route.records.map(row => ({...row,session:sid})));
+      for (const row of route.records) liveRecords.add(row.id);
       combined.sources = [...new Set([...combined.sources,...route.sources,...(stored?.sources || [])])];
       covered.add(route.saved_id);
+    }
+  }
+  const byPath = new Map([...routes.values()].map(route => [JSON.stringify([route.path,route.method]),route]));
+  for (const route of archived.routes) {
+    const records = route.records.filter(row => !liveRecords.has(row.id));
+    if (!covered.has(route.id) || records.length) {
+      const related = byPath.get(JSON.stringify([route.path,route.method]));
+      if (related) related.records.push(...records);
+      else data.routes.push({...route,records,captures:[],archived:true});
     }
   }
   for (const route of routes.values()) {
     route.records.sort((a,b) => b.at - a.at);
     data.routes.push(route);
   }
-  for (const route of archived.routes) {
-    if (!covered.has(route.id)) data.routes.push({...route,captures:[],archived:true});
-  }
   return data;
+}
+
+function showCaptureStatus(capture) {
+  const status = el("capture-status");
+  const state = capture?.state || "";
+  const collecting = state === "active" || state === "paused";
+  const details = [
+    state && state !== "user" ? labels[state] : "",
+    collecting ? "수집 " + capture.record_count + "건" : "",
+    capture?.omitted ? "누락 " + capture.omitted + "건" : "",
+    capture?.analyzing ? "JS 분석 중" : "",
+    capture?.archive_error ? "JS 근거 저장 실패" : "",
+  ].filter(Boolean).join(" · ");
+  status.dataset.state = state;
+  status.textContent = details;
+  status.hidden = !details;
 }
 
 let refreshQueued = false;
@@ -1379,12 +1661,8 @@ async function refresh() {
     el("empty-project").hidden = !!projectId;
     el("empty-capture").hidden = !projectId;
     const capture = selection?.live.find(item => item.state === "active") || selection?.live[0];
-    const captureStatus = capture ? labels[capture.state] + " · 수집 " + capture.record_count + "건"
-      + (capture.omitted ? " · 누락 " + capture.omitted + "건" : "")
-      + (capture.analyzing ? " · JS 분석 중" : "")
-      + (capture.archive_error ? " · JS 근거 저장 실패" : "")
-      : selection ? "보관된 경로와 검토 근거" : "";
-    el("status").textContent = [captureStatus,saved.error?.message,projectList.error?.message].filter(Boolean).join(" · ");
+    showCaptureStatus(capture);
+    el("status").textContent = [saved.error?.message,projectList.error?.message].filter(Boolean).join(" · ");
     if (!selection) return;
     const revision = JSON.stringify([selection.saved?.revision,
       selection.live.map(row => [row.id,row.revision,row.analysis_version,row.analyzing])]);
@@ -1401,10 +1679,11 @@ async function refresh() {
     if (generation !== projectGeneration || siteId !== sid) return;
     const previousRoute = selectedRoute();
     const retained = captures.filter(([,data]) => data);
-    const retainedIds = retained.map(([id]) => id);
-    if (siteSessions.join() !== retainedIds.join()) resetStrings();
-    siteSessions = retainedIds;
     sessionData = combineMaps(archived || {routes:[]},retained);
+    const stringAssets = sessionData.assets.filter(row => row.status === "OK" && (!row.archived || row.indexed));
+    const index = stringAssets.map(row => row.id).sort().join();
+    if (stringIndexRevision !== index) resetStrings();
+    stringIndexRevision = index;
     if (previousRoute && !selectedRoute()) {
       const replacement = sessionData.routes.find(route => route.saved_id === previousRoute.saved_id && routeVisible(route));
       routeId = replacement?.id || "";
@@ -1412,16 +1691,16 @@ async function refresh() {
     archiveRevision = selection.saved?.revision ?? null;
     mapRevision = revision;
     el("workspace").hidden = false;
-    el("live-strings").hidden = !siteSessions.length;
-    el("saved-strings-info").hidden = Boolean(siteSessions.length);
+    el("live-strings").hidden = !stringIndexRevision;
+    el("saved-strings-info").hidden = Boolean(stringIndexRevision);
     updateStringAssets();
-    renderTree();
+    renderRouteView();
     if (currentView === "scripts") {
       renderJsTree();
       void renderJsDetail().catch(statusError);
     }
     if (currentView === "strings" && (stringOffset === 0 || nearStringEnd())) void renderStrings().catch(statusError);
-    if (currentView === "routes") void renderDetail().catch(statusError);
+    if (isRouteView()) void renderDetail().catch(statusError);
   } catch (error) {
     if (generation === projectGeneration) statusError(error);
   } finally {
@@ -1444,37 +1723,85 @@ function chooseProject(id) {
   void refresh();
 }
 
-el("projects").addEventListener("change",() => chooseProject(el("projects").value));
+const createProjectDialog = el("project-create-dialog");
+const deleteProjectDialog = el("project-delete-dialog");
+let projectToDelete = null;
+
+function setProjectDialogBusy(dialog, busy) {
+  dialog.setAttribute("aria-busy",String(busy));
+  for (const control of dialog.querySelectorAll("button,input")) control.disabled = busy;
+}
+
+for (const [dialog,cancel] of [[createProjectDialog,"project-create-cancel"],[deleteProjectDialog,"project-delete-cancel"]]) {
+  el(cancel).addEventListener("click",() => dialog.close());
+  dialog.addEventListener("cancel",event => {
+    if (dialog.getAttribute("aria-busy") === "true") event.preventDefault();
+  });
+}
+
+el("projects").addEventListener("change",() => {
+  el("project-feedback").textContent = "";
+  chooseProject(el("projects").value);
+});
+el("project-create").addEventListener("click",() => {
+  el("project-feedback").textContent = "";
+  el("project-create-error").textContent = "";
+  el("project-form").reset();
+  createProjectDialog.showModal();
+});
 el("project-form").addEventListener("submit",async event => {
   event.preventDefault();
-  const input = el("project-name");
+  if (!createProjectDialog.open || createProjectDialog.getAttribute("aria-busy") === "true") return;
+  const name = el("project-name").value;
+  el("project-create-error").textContent = "";
+  setProjectDialogBusy(createProjectDialog,true);
   try {
-    const created = await load(projectsApi,{name:input.value});
-    input.value = "";
+    const created = await load(projectsApi,{name});
+    createProjectDialog.close();
     el("project-feedback").textContent = created.name + " 프로젝트를 만들었어요.";
     chooseProject(created.id);
   } catch (error) {
-    el("project-feedback").textContent = error.message;
+    el("project-create-error").textContent = error.message;
+  } finally {
+    setProjectDialogBusy(createProjectDialog,false);
+    if (createProjectDialog.open) el("project-name").focus();
   }
 });
 
-el("project-delete").addEventListener("click",async () => {
-  const project = el("projects").selectedOptions[0];
-  if (!project || deletingProject) return;
-  if (!window.confirm(project.text + " 프로젝트의 저장 지도, 검토 메모, 캡처 세션을 삭제할까요?")) return;
+el("project-delete").addEventListener("click",() => {
+  const option = el("projects").selectedOptions[0];
+  if (!option || deletingProject) return;
+  projectToDelete = {id:option.value,name:option.text};
+  el("project-feedback").textContent = "";
+  el("project-delete-error").textContent = "";
+  el("project-delete-description").textContent = "‘" + projectToDelete.name + "’ 프로젝트의 저장 지도, 검토 메모, 캡처 세션을 삭제할까요?";
+  deleteProjectDialog.showModal();
+});
+deleteProjectDialog.addEventListener("close",() => {
+  if (!deleteProjectDialog.open) projectToDelete = null;
+});
+el("project-delete-form").addEventListener("submit",async event => {
+  event.preventDefault();
+  const project = projectToDelete;
+  if (!deleteProjectDialog.open || !project || deletingProject) return;
   deletingProject = true;
   el("project-delete").disabled = true;
+  el("project-delete-error").textContent = "";
+  setProjectDialogBusy(deleteProjectDialog,true);
   try {
-    await load(projectsApi + "/" + encodeURIComponent(project.value),undefined,"DELETE");
-    el("project-feedback").textContent = project.text + " 프로젝트를 삭제했어요.";
-    if (projectId === project.value) {
-      const next = [...el("projects").options].find(item => item.value !== project.value);
+    await load(projectsApi + "/" + encodeURIComponent(project.id),undefined,"DELETE");
+    deleteProjectDialog.close();
+    el("project-feedback").textContent = project.name + " 프로젝트를 삭제했어요.";
+    if (projectId === project.id) {
+      const next = [...el("projects").options].find(item => item.value !== project.id);
       chooseProject(next?.value || "");
     }
   } catch (error) {
-    el("project-feedback").textContent = error.message;
+    el("project-delete-error").textContent = error.message;
   } finally {
     deletingProject = false;
+    setProjectDialogBusy(deleteProjectDialog,false);
+    if (deleteProjectDialog.open) el("project-delete-cancel").focus();
     void refresh();
   }
 });
@@ -1486,8 +1813,6 @@ el("sites").addEventListener("change", () => {
   changeSite(option.value,option.text);
   void refresh();
 });
-el("path-tree-view").addEventListener("click",() => setPathView(false));
-el("path-graph-view").addEventListener("click",() => setPathView(true));
 el("graph-detail-close").addEventListener("click",() => setGraphDetail(false));
 el("graph-detail-minimize").addEventListener("click",() => {
   setGraphDetail(false,true);
@@ -1497,8 +1822,9 @@ el("graph-detail-restore").addEventListener("click",() => {
   setGraphDetail(true);
   el("graph-detail-header").focus({preventScroll:true});
 });
-graphDetailHandle("graph-detail-header",false);
-graphDetailHandle("graph-detail-resize",true);
+graphDetailHandle("graph-detail-header","move");
+graphDetailHandle("graph-detail-width","width");
+graphDetailHandle("graph-detail-resize","resize");
 window.addEventListener("resize",positionGraphDetail);
 for (const [id,factor] of [["graph-zoom-out",.8],["graph-zoom-in",1.25]]) {
   el(id).addEventListener("click",() => {
@@ -1516,13 +1842,21 @@ document.addEventListener("keydown",event => {
   if (event.key === "Escape" && graphFullscreenFallback) void leaveGraphFullscreen().catch(statusError);
 });
 new ResizeObserver(() => {
-  if (graphView && currentView === "routes") routeGraph?.resize();
+  if (currentView === "graph") routeGraph?.resize();
 }).observe(el("route-graph"));
 el("route-query").addEventListener("input",renderTree);
-el("show-js-routes").addEventListener("change",() => {
-  renderTree();
+el("graph-query").addEventListener("input",() => {
+  renderGraphScope();
+  renderGraph();
   void renderDetail().catch(statusError);
 });
+for (const id of ["show-js-routes","graph-js-routes"]) {
+  el(id).addEventListener("change",event => {
+    el("show-js-routes").checked = el("graph-js-routes").checked = event.currentTarget.checked;
+    renderRouteView();
+    void renderDetail().catch(statusError);
+  });
+}
 el("js-query").addEventListener("input",renderJsTree);
 el("js-requests").addEventListener("change",() => {
   jsRecord = el("js-requests").value;
@@ -1533,11 +1867,7 @@ el("tree-expand").addEventListener("click",() => setBranches(true));
 el("tree-collapse").addEventListener("click",() => setBranches(false));
 el("requests").addEventListener("change", () => {
   recordId = el("requests").value;
-  el("evidence-list").replaceChildren();
-  void renderDetail().catch(statusError);
-});
-el("find-js").addEventListener("click", () => {
-  evidenceOpen = !evidenceOpen;
+  clearEvidence();
   void renderDetail().catch(statusError);
 });
 el("route-review").addEventListener("submit",event => void saveReview(event));
@@ -1568,40 +1898,50 @@ el("occurrences-more").addEventListener("click", () => {
   void renderOccurrences(false).catch(statusError);
 });
 
-const divider = el("route-divider");
-const dividerMin = Number(divider.getAttribute("aria-valuemin"));
-const dividerMax = Number(divider.getAttribute("aria-valuemax"));
-function setRouteWidth(value) {
-  const width = Math.max(dividerMin,Math.min(dividerMax,Math.round(value)));
-  el("workspace").style.setProperty("--route-width",width + "%");
-  divider.setAttribute("aria-valuenow",String(width));
+function bindSplitDivider(id, storageKey) {
+  const divider = el(id);
+  const split = divider.parentElement;
+  const min = Number(divider.getAttribute("aria-valuemin"));
+  const max = Number(divider.getAttribute("aria-valuemax"));
+  function setWidth(value) {
+    const width = Math.max(min,Math.min(max,Math.round(value)));
+    split.style.setProperty("--tree-width",width + "%");
+    divider.setAttribute("aria-valuenow",String(width));
+  }
+  function saveWidth() {
+    localStorage.setItem(storageKey,divider.getAttribute("aria-valuenow"));
+  }
+  setWidth(Number(localStorage.getItem(storageKey)) || Number(divider.getAttribute("aria-valuenow")));
+  divider.addEventListener("pointerdown",event => {
+    if (event.button !== 0) return;
+    divider.setPointerCapture(event.pointerId);
+    document.body.classList.add("resizing-routes");
+  });
+  divider.addEventListener("pointermove",event => {
+    if (!divider.hasPointerCapture(event.pointerId)) return;
+    const bounds = split.getBoundingClientRect();
+    setWidth((event.clientX - bounds.left) / bounds.width * 100);
+  });
+  divider.addEventListener("lostpointercapture",() => {
+    document.body.classList.remove("resizing-routes");
+    saveWidth();
+  });
+  divider.addEventListener("keydown",event => {
+    const width = Number(divider.getAttribute("aria-valuenow"));
+    const values = {ArrowLeft:width - 2,ArrowRight:width + 2,Home:min,End:max};
+    if (values[event.key] === undefined) return;
+    event.preventDefault();
+    setWidth(values[event.key]);
+    saveWidth();
+  });
 }
-function saveRouteWidth() {
-  localStorage.setItem("chrome-map-route-width",divider.getAttribute("aria-valuenow"));
-}
-setRouteWidth(Number(localStorage.getItem("chrome-map-route-width")) || 34);
-divider.addEventListener("pointerdown",event => {
-  if (event.button !== 0) return;
-  divider.setPointerCapture(event.pointerId);
-  document.body.classList.add("resizing-routes");
-});
-divider.addEventListener("pointermove",event => {
-  if (!divider.hasPointerCapture(event.pointerId)) return;
-  const bounds = el("routes").getBoundingClientRect();
-  setRouteWidth((event.clientX - bounds.left) / bounds.width * 100);
-});
-divider.addEventListener("lostpointercapture",() => {
-  document.body.classList.remove("resizing-routes");
-  saveRouteWidth();
-});
-divider.addEventListener("keydown",event => {
-  const direction = {ArrowLeft:-2,ArrowRight:2};
-  if (!(event.key in direction)) return;
-  event.preventDefault();
-  setRouteWidth(Number(divider.getAttribute("aria-valuenow")) + direction[event.key]);
-  saveRouteWidth();
-});
+bindSplitDivider("route-divider","chrome-map-route-width");
+bindSplitDivider("js-divider","chrome-map-js-width");
 mountExchange(el("exchange"),"");
 mountExchange(el("js-exchange"),"js-");
+const setRouteDetailTab = bindInspectorTabs("route-detail-tabs");
+const setJsDetailTab = bindInspectorTabs("js-detail-tabs");
+const routeMessages = bindExchangeModes("route-http-modes","exchange");
+const jsMessages = bindExchangeModes("js-http-modes","js-exchange");
 void refresh();
 setInterval(refresh,2000);

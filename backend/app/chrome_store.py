@@ -11,7 +11,8 @@ from threading import Lock
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-from .chrome_analysis import DYNAMIC, observed_route_path, resource_type
+from .chrome_analysis import DYNAMIC, observed_route_path, record_summary, request_fields, resource_type
+from .chrome_http_archive import archived_exchange
 from .javascript import sha
 from .sensitive_hints import PRIVATE_KEY, redact_note
 
@@ -78,6 +79,15 @@ CREATE TABLE IF NOT EXISTS chrome_runtime_links (
     script TEXT NOT NULL,
     PRIMARY KEY(route,file,line,column)
 );
+CREATE TABLE IF NOT EXISTS chrome_records (
+    site TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    id TEXT NOT NULL, capture TEXT NOT NULL,
+    route TEXT REFERENCES chrome_routes(id) ON DELETE CASCADE,
+    at REAL NOT NULL, summary TEXT NOT NULL, message TEXT NOT NULL,
+    PRIMARY KEY(site,id)
+);
+CREATE INDEX IF NOT EXISTS chrome_records_route ON chrome_records(route,at DESC);
+CREATE TABLE IF NOT EXISTS chrome_import (source TEXT PRIMARY KEY);
 """
 
 
@@ -168,6 +178,8 @@ def saved_reference(entry):
         "asset": entry["asset"], "kind": entry["kind"], "method": entry.get("method"),
         "origin": entry.get("origin"), "path": path, "target": path, "dynamic": entry.get("dynamic", False),
         "url": script_url(entry["url"]), "function": function, "line": line, "column": column,
+        "range": entry.get("range"),
+        "fields": entry.get("fields", []),
         "original": {"file": original_file, "line": original_line, "column": original_column} if original_file else None,
         "callers": [
             call for call in entry.get("callers", [])
@@ -186,17 +198,22 @@ def add_route(db, site, path, method, source):
 
 
 class ChromeStore:
-    def __init__(self, path):
+    def __init__(self, path, *, seed=True, create=True):
         self.path = path
+        self.seed = seed
+        self.create = create
         self._ready = False
         self._init_lock = Lock()
 
     @contextmanager
     def database(self, *, write=False):
         with self._init_lock:
-            if not write and not self.path.is_file():
-                yield None
-                return
+            if not self.path.is_file():
+                if not write:
+                    yield None
+                    return
+                if not self.create:
+                    raise FileNotFoundError(self.path)
             if not self._ready:
                 try:
                     fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -212,7 +229,7 @@ class ChromeStore:
                         if statement.strip():
                             setup.execute(statement)
                     legacy = not any(row[1] == "project" for row in setup.execute("PRAGMA table_info(chrome_sites)"))
-                    if not initialized or legacy:
+                    if (self.seed and not initialized) or legacy:
                         has_sites = setup.execute("SELECT 1 FROM chrome_sites LIMIT 1").fetchone()
                         name = "기존 Chrome 지도" if has_sites else "기본 프로젝트"
                         setup.execute("INSERT OR IGNORE INTO chrome_projects VALUES (?,?)", (DEFAULT_PROJECT, name))
@@ -266,8 +283,24 @@ class ChromeStore:
         if path is None and not script:
             return
         site = archive_site_id(scope, project)
+        http_path = urlsplit(script_url(row.url)).path if script else archived_path(urlsplit(row.url).path)
+        message = archived_exchange(row, path=http_path, clean_path=archived_path,
+                                    script=script) if capture else None
         with self.database(write=True) as db:
             db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin,project) VALUES (?,?,?)", (site, scope, project))
+            if message is not None and db.execute(
+                "SELECT 1 FROM chrome_records WHERE site=? AND id=?", (site, str(row.id))
+            ).fetchone():
+                return False
+            rid = add_route(db, site, path, row.method, "HTTP") if path is not None else None
+            if message is not None:
+                summary = record_summary(row) | {"url": message["url"], "session": capture, "archived": True}
+                db.execute("INSERT INTO chrome_records VALUES (?,?,?,?,?,?,?)", (
+                    site, str(row.id), capture, rid, row.at, json.dumps(summary),
+                    json.dumps(message | {"fields": request_fields(row.model_copy(update={
+                        "url": message["url"], "request_body": row.request_body.model_copy(update=message["request_body"])
+                    }))}),
+                ))
             if script:
                 body = row.response_body
                 source = body.text if body.state in {"available", "truncated"} else None
@@ -283,8 +316,7 @@ class ChromeStore:
                       body.state, digest, script_id)).rowcount
                 if changed:
                     db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
-                return
-            rid = add_route(db, site, path, row.method, "HTTP")
+                return True
             now = datetime.now(UTC).isoformat(timespec="milliseconds")
             db.execute("UPDATE chrome_routes SET last_seen=? WHERE id=?", (now, rid))
             db.executemany("INSERT OR IGNORE INTO chrome_statuses VALUES (?,?,?)", [
@@ -295,6 +327,7 @@ class ChromeStore:
                 location_row(rid, "RUNTIME", frame.model_dump()) for frame in row.initiator
             ])
             db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
+            return True
 
     def save_scripts(self, site, capture, scripts, snapshot, links):
         assets = {asset["id"]: asset for asset in snapshot["assets"]}
@@ -304,6 +337,13 @@ class ChromeStore:
         sensitive = defaultdict(list)
         for item in snapshot["sensitive"]:
             sensitive[item["asset"]].append(saved_reference(item) | {"reason": item.get("reason")})
+        strings = defaultdict(list)
+        for group in snapshot["strings"]:
+            for position in group["positions"]:
+                strings[position["asset"]].append({
+                    **{key: group[key] for key in ("id", "value", "kind", "dynamic")},
+                    "position": position | {"url": script_url(position["url"]), "session": capture, "archived": True},
+                })
         with self.database(write=True) as db:
             before = db.total_changes
             for script in scripts:
@@ -316,6 +356,7 @@ class ChromeStore:
                         "status": asset["status"], "map_status": asset.get("map_status"),
                         "limited": asset.get("limited", False), "references": references[asset["id"]],
                         "sensitive": sensitive[asset["id"]],
+                        "strings": strings[asset["id"]],
                     }, sort_keys=True)
                 db.execute("""
                     UPDATE chrome_scripts SET asset=?,analysis=?
@@ -335,8 +376,10 @@ class ChromeStore:
                 SELECT id,capture AS session,url,method,status,wire_status,at,body_state,asset,
                     json_extract(analysis,'$.status') AS analysis_status,
                     json_extract(analysis,'$.map_status') AS map_status,
-                    json_extract(analysis,'$.limited') AS limited
-                FROM chrome_scripts WHERE site=? ORDER BY at DESC,id
+                    json_extract(analysis,'$.limited') AS limited,
+                    json_type(analysis,'$.strings') IS NOT NULL AS indexed,
+                    EXISTS(SELECT 1 FROM chrome_records r WHERE r.site=s.site AND r.id=s.id) AS has_http
+                FROM chrome_scripts s WHERE site=? ORDER BY at DESC,id
             """, (site,))
             scripts, assets = [], []
             for row in rows:
@@ -344,13 +387,14 @@ class ChromeStore:
                 analysis_status = script.pop("analysis_status")
                 map_status = script.pop("map_status")
                 limited = script.pop("limited")
+                indexed = script.pop("indexed")
                 scripts.append(script | {"archived": True})
                 if row["id"] == row["asset"]:
                     status = analysis_status or ("PENDING" if row["body_state"] == "available" else row["body_state"])
                     assets.append({
                         "id": row["id"], "session": row["session"], "url": row["url"], "archived": True,
                         "status": "INCOMPLETE" if status == "PENDING" else status,
-                        "map_status": map_status, "limited": bool(limited),
+                        "map_status": map_status, "limited": bool(limited), "indexed": bool(indexed),
                     })
             return {"scripts": scripts, "assets": assets}
 
@@ -371,6 +415,21 @@ class ChromeStore:
                 "response_body": {"state": row["body_state"], "text": row["source"]},
                 "references": result.get("references", []), "sensitive": result.get("sensitive", []),
             }
+
+    def strings(self, site, asset=None):
+        with self.database() as db:
+            rows = db.execute("""
+                SELECT json_extract(analysis,'$.strings') FROM chrome_scripts
+                WHERE site=? AND (? IS NULL OR id=?) AND analysis IS NOT NULL ORDER BY at,id
+            """, (site, asset, asset))
+            for (strings,) in rows:
+                if strings:
+                    yield from json.loads(strings)
+
+    def record(self, site, record):
+        with self.database() as db:
+            row = db.execute("SELECT message FROM chrome_records WHERE site=? AND id=?", (site, record)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def save_analysis(self, scope, references, routes, project=DEFAULT_PROJECT):
         scoped = [
@@ -410,10 +469,19 @@ class ChromeStore:
                 return []
             return [dict(row) for row in db.execute("SELECT * FROM chrome_sites ORDER BY origin")]
 
+    def has_site(self, site):
+        if not self.path.is_file():
+            return False
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT 1 FROM chrome_sites WHERE id=?", (site,)).fetchone() is not None
+
     def routes(self, site):
         with self.database() as db:
             if db is None or not db.execute("SELECT 1 FROM chrome_sites WHERE id=?", (site,)).fetchone():
                 return None
+            records = defaultdict(list)
+            for record in db.execute("SELECT route,summary FROM chrome_records WHERE site=? AND route IS NOT NULL ORDER BY at DESC,id", (site,)):
+                records[record["route"]].append(json.loads(record["summary"]))
             rows = db.execute("""
                 SELECT r.id,r.path,r.method,r.last_seen,
                        (SELECT group_concat(source) FROM chrome_sources WHERE route=r.id) AS sources
@@ -421,7 +489,7 @@ class ChromeStore:
             """, (site,))
             return [dict(row) | {
                 "method": row["method"] or None, "sources": sorted(row["sources"].split(",")),
-                "records": [], "saved_id": row["id"], "saved_path": row["path"],
+                "records": records[row["id"]], "saved_id": row["id"], "saved_path": row["path"],
             } for row in rows]
 
     def detail(self, site, route):

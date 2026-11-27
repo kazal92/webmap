@@ -1,8 +1,10 @@
 """로컬 Chrome 캡처 세션의 메모리 보관 및 조회."""
 
 import hmac
+import os
 import re
 import sqlite3
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
@@ -21,7 +23,8 @@ from .chrome_analysis import (
     analyze_asset, catalog, find_references, observed_route_path, parse_asset, record_summary, request_fields,
     resource_type, script_key, source_map_for,
 )
-from .chrome_store import DEFAULT_PROJECT, ChromeStore, ReviewConflict, archive_route, archive_site_id, location_file
+from .chrome_projects import DATABASE_NAME, PROJECTS_DIR, ChromeProjects
+from .chrome_store import DEFAULT_PROJECT, ReviewConflict, archive_route, archive_site_id, location_file
 from .javascript import parser, sha
 from .settings import origin
 
@@ -312,7 +315,8 @@ async def payload(request, model, limit):
 
 def router(token, config):
     api = APIRouter()
-    store = ChromeStore(Path(config).resolve().with_name("chrome-map.sqlite3"))
+    root = Path(os.environ["WEBMAP_CHROME_PROJECTS"]).resolve() if "WEBMAP_CHROME_PROJECTS" in os.environ else PROJECTS_DIR
+    store = ChromeProjects(root, Path(config).resolve().with_name(DATABASE_NAME))
     sessions = {}
     sessions_lock = Lock()
     analysis_gate = Lock()
@@ -325,9 +329,12 @@ def router(token, config):
             revision = snapshot["version"]
             if revision > session.archive_revision:
                 try:
-                    store.save_analysis(session.scope, snapshot["references"], snapshot["routes"].values(), session.project)
-                    store.save_scripts(archive_site_id(session.scope, session.project), str(session.id),
-                                       session.scripts(), snapshot, session.runtime_links())
+                    project = store.project(session.project)
+                    if project is None:
+                        return
+                    project.save_analysis(session.scope, snapshot["references"], snapshot["routes"].values(), session.project)
+                    project.save_scripts(archive_site_id(session.scope, session.project), str(session.id),
+                                         session.scripts(), snapshot, session.runtime_links())
                 except (OSError, sqlite3.Error):
                     session.archive_error = True
                 else:
@@ -382,10 +389,14 @@ def router(token, config):
                 session.omitted += 1
                 session.touched = monotonic()
                 return {"accepted": False, "record_count": len(session.records), "omitted": session.omitted}
-            store_call(store.observe, session.scope, row, session.project, str(session.id))
-            session.records[row.id] = row
-            session.size += size
-            session.revision += 1
+            project = store_call(store.project, session.project)
+            if project is None:
+                raise HTTPException(404, "Chrome 프로젝트를 찾을 수 없습니다.")
+            stored = store_call(project.observe, session.scope, row, session.project, str(session.id))
+            if stored is not False:
+                session.records[row.id] = row
+                session.size += size
+                session.revision += 1
             session.touched = monotonic()
             return {"accepted": True, "record_count": len(session.records), "omitted": session.omitted}
 
@@ -457,13 +468,14 @@ def router(token, config):
 
     @api.delete(PROJECTS + "/{project}", status_code=204)
     def delete_project(project: str):
-        with sessions_lock:
+        with sessions_lock, ExitStack() as archive_writers:
             prune()
             linked = [session for session in sessions.values() if session.project == project]
             for session in linked:
                 with session.lock:
                     if session.state == "active":
                         raise HTTPException(409, "프로젝트의 캡처를 종료한 뒤 삭제하세요.")
+                archive_writers.enter_context(session.archive_lock)
             if not store_call(store.delete_project, project):
                 raise HTTPException(404, "Chrome 프로젝트를 찾을 수 없습니다.")
             for session in linked:
@@ -585,11 +597,14 @@ def router(token, config):
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}")
     def detail(sid: UUID, rid: UUID):
         row = record_for(existing(sid), rid)
+        return with_status_phrase(row.model_dump(mode="json") | {"fields": request_fields(row)})
+
+    def with_status_phrase(row):
         try:
-            phrase = HTTPStatus(row.status or row.wire_status).phrase
+            phrase = HTTPStatus(row["status"] or row["wire_status"]).phrase
         except ValueError:
             phrase = ""
-        return row.model_dump(mode="json") | {"fields": request_fields(row), "status_phrase": phrase}
+        return row | {"status_phrase": phrase}
 
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}/references")
     def request_refs(sid: UUID, rid: UUID):
@@ -668,22 +683,36 @@ def router(token, config):
 
     @api.post(SAVED_PREFIX + "/{site}/strings")
     def site_strings(site: str, search: StringQuery):
+        project = store_call(store.site, site)
         with sessions_lock:
             prune()
             linked = [session for session in sessions.values()
                       if archive_site_id(session.scope, session.project) == site]
         groups = {}
+        seen = set()
+
+        def merge(group, position):
+            if search.selected and group["id"] != search.selected:
+                return
+            if search.asset and position["asset"] != str(search.asset):
+                return
+            if search.query.casefold() not in group["value"].casefold():
+                return
+            key = (group["id"], position["asset"], position["line"], position["column"])
+            if key not in seen:
+                seen.add(key)
+                groups.setdefault(group["id"], {
+                    **{field: group[field] for field in ("id", "value", "kind", "dynamic")}, "positions": []
+                })["positions"].append(position)
+
         for session in linked:
             for group in session.current()["strings"]:
-                if search.selected and group["id"] != search.selected:
-                    continue
-                if search.query.casefold() not in group["value"].casefold():
-                    continue
-                positions = [{**position, "session": str(session.id)} for position in group["positions"]
-                             if not search.asset or position["asset"] == str(search.asset)]
-                if positions:
-                    merged = groups.setdefault(group["id"], {**group, "positions": []})
-                    merged["positions"].extend(positions)
+                for position in group["positions"]:
+                    merge(group, {**position, "session": str(session.id)})
+        if project is not None:
+            archived = store_call(list, project.strings(site, str(search.asset) if search.asset else None))
+            for entry in archived:
+                merge(entry, entry["position"])
         return string_page(groups.values(), search)
 
     @api.get(SAVED_PREFIX)
@@ -692,21 +721,37 @@ def router(token, config):
 
     @api.get(SAVED_PREFIX + "/{site}/map")
     def saved_map(site: str):
-        routes = store_call(store.routes, site)
+        project = project_for_site(site)
+        routes = store_call(project.routes, site)
         if routes is None:
             raise HTTPException(404)
-        return {"routes": routes, "sensitive": [], "unresolved": [], **store_call(store.scripts, site)}
+        return {"routes": routes, "sensitive": [], "unresolved": [], **store_call(project.scripts, site)}
+
+    def project_for_site(site):
+        project = store_call(store.site, site)
+        if project is None:
+            raise HTTPException(404)
+        return project
+
+    @api.get(SAVED_PREFIX + "/{site}/records/{record}")
+    def saved_record(site: str, record: UUID):
+        saved = store_call(project_for_site(site).record, site, str(record))
+        if saved is None:
+            raise HTTPException(404)
+        return with_status_phrase(saved) | {"archived": True}
 
     @api.get(SAVED_PREFIX + "/{site}/scripts/{script}")
     def saved_script(site: str, script: UUID):
-        saved = store_call(store.script, site, str(script))
+        project = project_for_site(site)
+        saved = store_call(project.script, site, str(script))
         if saved is None:
             raise HTTPException(404)
-        return saved
+        record = store_call(project.record, site, str(script))
+        return with_status_phrase(record) | saved | {"archived": True} if record else saved
 
     @api.get(SAVED_PREFIX + "/{site}/routes/{route}")
     def saved_detail(site: str, route: str):
-        detail = store_call(store.detail, site, route)
+        detail = store_call(project_for_site(site).detail, site, route)
         if detail is None:
             raise HTTPException(404)
         return detail
@@ -714,7 +759,7 @@ def router(token, config):
     @api.patch(SAVED_PREFIX + "/{site}/routes/{route}")
     def save_review(site: str, route: str, review: Review):
         try:
-            result = store_call(store.review, site, route, review.state, review.note, review.version)
+            result = store_call(project_for_site(site).review, site, route, review.state, review.note, review.version)
         except ReviewConflict:
             raise HTTPException(409, "다른 화면에서 메모가 갱신됐습니다. 초안을 복사한 뒤 경로를 다시 여세요.") from None
         except ValueError as error:
