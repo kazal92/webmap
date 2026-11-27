@@ -14,6 +14,33 @@ const missing = state => ({state, text: null});
 let active = null;
 let starting = false;
 let previous = null;
+const statusPorts = new Set();
+
+function captureStatus() {
+  const session = active;
+  return {starting, previous, active:session ? {
+    id:session.id, origin:session.scope, server:session.server, project:session.project,
+    saved:session.saved, pending:session.pending.size, dropped:session.dropped + session.omitted,
+    closing:session.closing, stopping:session.stopping, error:session.closeError || session.error,
+  } : null};
+}
+
+function publishStatus() {
+  const status = captureStatus();
+  for (const port of statusPorts) {
+    try {
+      port.postMessage(status);
+    } catch {
+      statusPorts.delete(port);
+    }
+  }
+}
+
+function localhostServer(value) {
+  if (typeof value !== "string" || !/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(value)) return false;
+  const port = Number(value.slice(value.lastIndexOf(":") + 1));
+  return port >= 1 && port <= 65535;
+}
 
 function webOrigin(value) {
   try {
@@ -65,6 +92,7 @@ async function send(session, path, data, retry = false) {
       const detail = (await response.json().catch(() => ({}))).detail;
       const error = new Error(typeof detail === "string" ? detail : "서버 응답 " + response.status);
       error.permanent = response.status < 500;
+      error.status = response.status;
       throw error;
     } catch (error) {
       if (!retry || error.permanent || attempt === 1) throw error;
@@ -183,6 +211,7 @@ async function responseBody(session, id, row) {
 function finish(session, id, item, allowBody) {
   if (session.pending.size >= MAX_PENDING_RESULTS) {
     session.dropped++;
+    publishStatus();
     return;
   }
   const task = (async () => {
@@ -193,22 +222,33 @@ function finish(session, id, item, allowBody) {
       const [responseData,requestData] = await Promise.all([response,item.requestBody,waitForWire(item)]);
       item.row.response_body = responseData;
       item.row.request_body = requestData;
-      await send(session, session.id + "/record", item.row, true);
+      const result = await send(session, session.id + "/record", item.row, true);
+      session.saved = Math.max(session.saved, result.record_count);
+      session.omitted = Math.max(session.omitted, result.omitted);
     } catch (error) {
       session.dropped++;
       session.error = error.message;
     }
   })();
   session.pending.add(task);
-  void task.finally(() => session.pending.delete(task));
+  publishStatus();
+  void task.finally(() => {
+    session.pending.delete(task);
+    publishStatus();
+  });
 }
 
 async function stop(reason, detach = true) {
   const session = active;
   if (!session || session.stopping) return;
   session.stopping = true;
+  session.closing = reason;
+  session.closeError = "";
+  publishStatus();
   const unfinished = Array.from(session.requests.values());
   session.requests.clear();
+  let summary;
+  let failure;
   try {
     await Promise.allSettled(session.pending);
     for (let offset = 0; offset < unfinished.length; offset += UPLOAD_BATCH) {
@@ -218,41 +258,78 @@ async function stop(reason, detach = true) {
       }
       await Promise.allSettled(session.pending);
     }
-    await send(session, session.id + "/stop", {reason, dropped:session.dropped}, true);
+    summary = await send(session, session.id + "/stop", {reason, dropped:session.dropped}, true);
   } catch (error) {
-    session.error = error.message;
+    failure = error;
   } finally {
     session.wire.clear();
     if (detach) await chrome.debugger.detach({tabId:session.tab}).catch(() => {});
-    previous = {server:session.server, origin:session.scope, project:session.project, reason, error:session.error};
-    if (active === session) active = null;
+    session.stopping = false;
+    if (!failure || failure.status === 404 || failure.status === 409) {
+      previous = {server:session.server, origin:session.scope, project:session.project, tab:session.tab,
+        reason:summary?.state || "error", error:failure?.message || session.error,
+        saved:summary?.record_count ?? session.saved, dropped:summary?.omitted ?? session.dropped + session.omitted};
+      if (active === session) active = null;
+    } else {
+      session.closeError = failure.message;
+    }
+    publishStatus();
   }
+  if (failure) throw failure;
+  return summary;
+}
+
+async function connect(message) {
+  if (!localhostServer(message.server) || typeof message.key !== "string") {
+    throw new Error("로컬 서버 주소를 http://127.0.0.1:포트 형식으로 입력하세요.");
+  }
+  const connection = {server:message.server, key:message.key};
+  let result;
+  try {
+    result = await send(connection, "connect", {});
+  } catch (error) {
+    if (error.status === 404) throw new Error("연결 확인 주소가 없습니다. Pentest Map 서버를 최신 코드로 다시 실행하세요.");
+    if (!error.status) throw new Error("로컬 서버에 연결할 수 없습니다. 주소와 실행 상태를 확인하세요.");
+    throw error;
+  }
+  await chrome.storage.session.set({connection});
+  await chrome.storage.local.set({server:connection.server});
+  return result;
+}
+
+async function connectedServer(server) {
+  const {connection} = await chrome.storage.session.get("connection");
+  if (!connection || connection.server !== server) throw new Error("먼저 로컬 서버에 연결하세요.");
+  return connection;
 }
 
 async function start(message) {
   if (active || starting) throw new Error("진행 중인 캡처를 먼저 종료하세요.");
-  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(message.server) ||
-      typeof message.key !== "string" || !Number.isInteger(message.tab)) {
+  if (!localhostServer(message.server) || !Number.isInteger(message.tab)) {
     throw new Error("127.0.0.1의 대시보드 주소와 Chrome 탭을 확인하세요.");
   }
+  const connection = await connectedServer(message.server);
   const target = (await chrome.debugger.getTargets()).find(item => item.tabId === message.tab && item.type === "page");
   const scope = webOrigin(target?.url);
   if (!scope || scope !== message.origin || scope === message.server || active || starting) {
     throw new Error("표시된 수집 출처와 일치하는 웹 탭을 선택하세요.");
   }
   starting = true;
+  publishStatus();
   const session = {
-    server:message.server, key:message.key, tab:message.tab, scope,
+    ...connection, tab:message.tab, scope,
     project:message.project,
-    requests:new Map(), wire:new Map(), pending:new Set(), dropped:0,
+    requests:new Map(), wire:new Map(), pending:new Set(), dropped:0, saved:0, omitted:0,
   };
   try {
     const {resumeSession} = await chrome.storage.local.get("resumeSession");
     const resumeId = resumeSession?.server === session.server ? resumeSession.id : null;
     const created = await send(session, "start", {origin:scope, project:session.project,
-      resume:Boolean(message.resume), resume_session:message.resume ? resumeId : null});
+      resume:"auto", resume_session:resumeId});
     session.id = created.id;
     session.generation = created.generation;
+    session.saved = created.record_count;
+    session.omitted = created.omitted;
     active = session;
     await chrome.debugger.attach({tabId:session.tab}, "1.3");
     const result = await command(session, "Page.getFrameTree");
@@ -263,13 +340,26 @@ async function start(message) {
       maxResourceBufferSize:2 * 1024 * 1024});
     await chrome.storage.local.set({server:message.server, project:session.project,
       resumeSession:{server:session.server,id:session.id}});
-    return {id:session.id, origin:scope};
+    return created;
   } catch (error) {
-    if (active === session) await stop(message.resume ? "detached" : "error");
+    if (active === session) await stop(session.generation > 1 ? "detached" : "error").catch(() => {});
     throw error;
   } finally {
     starting = false;
+    publishStatus();
   }
+}
+
+async function endPaused(message) {
+  const connection = await connectedServer(message.server);
+  const {paused} = await send(connection, "connect", {});
+  const session = paused.find(item => item.id === message.id);
+  if (!session) throw new Error("종료할 일시 중지 세션을 찾을 수 없습니다.");
+  const summary = await send({...connection, generation:session.generation}, session.id + "/stop", {reason:"user"}, true);
+  previous = {...summary, server:connection.server, reason:summary.state,
+    saved:summary.record_count, dropped:summary.omitted};
+  publishStatus();
+  return summary;
 }
 
 function requestStarted(session, data) {
@@ -292,7 +382,7 @@ function requestStarted(session, data) {
   const mainDocument = data.type === "Document" && data.frameId === session.main;
   const key = webOrigin(request.url);
   if (mainDocument && key !== session.scope) {
-    void stop("outside_scope");
+    void stop("outside_scope").catch(() => {});
     return;
   }
   const document = mainDocument ? request.url : data.documentURL;
@@ -304,6 +394,7 @@ function requestStarted(session, data) {
   if (SKIP_TYPES.has(data.type) || SKIP_PATH.test(path)) return;
   if (session.requests.size >= 300) {
     session.dropped++;
+    publishStatus();
     return;
   }
   const row = {
@@ -325,10 +416,10 @@ function requestStarted(session, data) {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const session = active;
-  if (!session || session.stopping || source.tabId !== session.tab) return;
+  if (!session || session.closing || source.tabId !== session.tab) return;
   if (method === "Page.frameNavigated" && !params.frame.parentId) {
     session.main = params.frame.id;
-    if (webOrigin(params.frame.url) !== session.scope) void stop("outside_scope");
+    if (webOrigin(params.frame.url) !== session.scope) void stop("outside_scope").catch(() => {});
   }
   if (method === "Network.requestWillBeSent") return requestStarted(session, params);
   for (const [side,{event}] of Object.entries(WIRE_LANES)) {
@@ -357,20 +448,28 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 });
 
 chrome.debugger.onDetach.addListener(source => {
-  if (active && source.tabId === active.tab) void stop("detached", false);
+  if (active && !active.closing && source.tabId === active.tab) void stop("detached", false).catch(() => {});
+});
+
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== "capture-status" || port.sender?.url !== chrome.runtime.getURL("popup.html")) return;
+  statusPorts.add(port);
+  port.onDisconnect.addListener(() => statusPorts.delete(port));
+  port.postMessage(captureStatus());
 });
 
 async function dispatch(message, sender) {
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")) return;
+  if (message.type === "connect") return connect(message);
   if (message.type === "start") return start(message);
+  if (message.type === "pause") return stop("paused");
   if (message.type === "stop") return stop("user");
+  if (message.type === "end-paused") return endPaused(message);
   if (message.type === "status") {
     const targets = await chrome.debugger.getTargets();
     return {
       origin:webOrigin(targets.find(t => t.tabId === message.tab && t.type === "page")?.url),
-      active:active ? {id:active.id, origin:active.scope, server:active.server,
-        project:active.project, error:active.error} : null,
-      previous,
+      ...captureStatus(),
     };
   }
 }

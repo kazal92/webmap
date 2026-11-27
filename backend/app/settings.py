@@ -115,6 +115,24 @@ def server_port(path, default=8765):
     return port
 
 
+def local_bind_host(value):
+    if value in {"localhost", "127.0.0.1"}:
+        return "127.0.0.1"
+    if value in {"::1", "[::1]"}:
+        return "::1"
+    raise ValueError("호스트는 127.0.0.1, localhost, ::1 중 하나를 지정하세요.")
+
+
+def listen_port(value):
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        port = 0
+    if not 1 <= port <= 65535:
+        raise ValueError("포트는 1~65535 사이의 정수입니다.")
+    return port
+
+
 def browser_token(path):
     token = server_settings(path).get("browser_token")
     if token is None:

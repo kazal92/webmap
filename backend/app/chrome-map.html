@@ -16,6 +16,7 @@
     <h1>Chrome 지도</h1>
     <div class="detail-controls">
       <label for="projects">프로젝트 <select id="projects"></select></label>
+      <button id="project-delete" type="button" disabled>프로젝트 삭제</button>
       <label for="sessions">지도 선택 <select id="sessions"></select></label>
     </div>
   </div>
@@ -23,8 +24,12 @@
     <input id="project-name" maxlength="80" aria-label="새 프로젝트 이름" placeholder="새 프로젝트 이름" required>
     <button type="submit">프로젝트 만들기</button>
   </form>
+  <p id="project-feedback" role="status"></p>
   <p id="status" role="status"></p>
-  <div id="empty">점검할 웹 탭에서 <strong>Pentest Map Chrome 캡처</strong> 확장을 열고 이 탭 캡처를 시작하세요. 시작한 뒤 페이지를 새로고침하면 이미 로드했던 청크도 다시 관찰할 수 있습니다.</div>
+  <div id="empty">
+    <span id="empty-project" hidden>먼저 프로젝트를 만들어 주세요.</span>
+    <span id="empty-capture">점검할 웹 탭에서 <strong>Pentest Map Chrome 캡처</strong> 확장을 열고 이 탭 캡처를 시작하세요. 시작한 뒤 페이지를 새로고침하면 이미 로드했던 청크도 다시 관찰할 수 있습니다.</span>
+  </div>
   <section id="workspace" hidden>
     <nav aria-label="Chrome 지도 보기" class="views" id="views">
       <button type="button" data-view="routes" aria-pressed="true">경로 지도</button>
@@ -81,26 +86,35 @@
     </div>
     <div id="strings" class="view card" hidden>
       <div class="panel-heading"><h2>JS 문자열</h2><span id="string-count"></span></div>
-      <div class="filters">
-        <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">
-        <button id="clear-string-asset" type="button" hidden>모든 파일 보기</button>
+      <p id="saved-strings-info" hidden>문자열을 보려면 위 메뉴에서 JS 원문이 있는 캡처 세션을 선택하세요.</p>
+      <div id="live-strings">
+        <div class="filters">
+          <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">
+          <button id="clear-string-asset" type="button" hidden>모든 파일 보기</button>
+        </div>
+        <div class="scroll" id="string-scroll" aria-label="JS 문자열 목록">
+          <div id="string-list"></div>
+          <div id="string-end" aria-hidden="true"></div>
+        </div>
+        <p id="string-empty" hidden>조건에 맞는 문자열이 없습니다.</p>
+        <section id="occurrences" hidden>
+          <h3>등장 위치</h3>
+          <p id="occurrence-type"></p>
+          <div id="occurrence-list"></div>
+          <button type="button" id="occurrences-more" hidden>다음 위치 보기</button>
+        </section>
       </div>
-      <div class="scroll" id="string-scroll" aria-label="JS 문자열 목록">
-        <div id="string-list"></div>
-        <div id="string-end" aria-hidden="true"></div>
-      </div>
-      <p id="string-empty" hidden>조건에 맞는 문자열이 없습니다.</p>
-      <section id="occurrences" hidden>
-        <h3>등장 위치</h3>
-        <p id="occurrence-type"></p>
-        <div id="occurrence-list"></div>
-        <button type="button" id="occurrences-more" hidden>다음 위치 보기</button>
-      </section>
     </div>
     <div id="analysis" class="view card" hidden>
-      <h2>JS 청크</h2><div id="asset-list"></div>
-      <h2>동적 주소 미해결</h2><div id="unresolved-list"></div>
-      <h2>민감정보 노출 후보</h2><div id="sensitive-list"></div>
+      <div id="saved-analysis-info" hidden>
+        <h2>분석 범위</h2>
+        <p>경로 지도에서 경로를 누르면 저장된 JS 위치를 볼 수 있어요. 개별 청크의 분석 상태는 캡처 세션에서 확인하세요.</p>
+      </div>
+      <div id="live-analysis">
+        <h2>JS 청크</h2><div id="asset-list"></div>
+        <h2>동적 주소 미해결</h2><div id="unresolved-list"></div>
+        <h2>민감정보 노출 후보</h2><div id="sensitive-list"></div>
+      </div>
     </div>
     <section class="card" id="source-preview" hidden>
       <div class="panel-heading"><h2 id="source-title">코드 위치</h2><button type="button" id="source-close">닫기</button></div>

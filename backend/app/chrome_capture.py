@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -39,7 +39,7 @@ PROTECTED_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 class Start(BaseModel):
     origin: str = Field(max_length=2048)
     project: str = Field(default=DEFAULT_PROJECT, max_length=32)
-    resume: bool = False
+    resume: bool | Literal["auto"] = False
     resume_session: UUID | None = None
 
 
@@ -82,7 +82,7 @@ class Record(BaseModel):
 
 
 class Stop(BaseModel):
-    reason: Literal["user", "detached", "outside_scope", "error"] = "user"
+    reason: Literal["user", "paused", "detached", "outside_scope", "error"] = "user"
     dropped: int = Field(default=0, ge=0, le=1_000_000)
 
 
@@ -122,6 +122,7 @@ class Capture:
     archive_revision: int = -1
     archive_error: bool = False
     scheduled: bool = False
+    deleted: bool = False
     priority: set = field(default_factory=set)
     analysis_version: int = 0
 
@@ -275,6 +276,8 @@ def router(token, config):
 
     def archive(session, snapshot):
         with session.archive_lock:
+            if session.deleted:
+                return
             revision = snapshot["version"]
             if revision > session.archive_revision:
                 try:
@@ -288,6 +291,10 @@ def router(token, config):
     def drain(session):
         try:
             while True:
+                with session.lock:
+                    if session.deleted:
+                        session.scheduled = False
+                        return
                 with analysis_gate:
                     snapshot = session.snapshot(budget=1)
                     archive(session, snapshot)
@@ -303,7 +310,7 @@ def router(token, config):
 
     def schedule(session, background):
         with session.lock:
-            if session.scheduled:
+            if session.scheduled or session.deleted:
                 return
             session.scheduled = True
         background.add_task(drain, session)
@@ -322,19 +329,19 @@ def router(token, config):
         with session.lock:
             check_generation(session, generation)
             if row.id in session.records:
-                return {"accepted": True}
+                return {"accepted": True, "record_count": len(session.records), "omitted": session.omitted}
             if session.state != "active":
                 raise HTTPException(409, "종료된 Chrome 캡처입니다.")
             if len(session.records) >= MAX_RECORDS or session.size + size > MAX_SESSION_BYTES:
                 session.omitted += 1
                 session.touched = monotonic()
-                return {"accepted": False}
+                return {"accepted": False, "record_count": len(session.records), "omitted": session.omitted}
             store_call(store.observe, session.scope, row, session.project)
             session.records[row.id] = row
             session.size += size
             session.revision += 1
             session.touched = monotonic()
-        return {"accepted": True}
+            return {"accepted": True, "record_count": len(session.records), "omitted": session.omitted}
 
     def close_capture(session, item, generation):
         with session.lock:
@@ -342,6 +349,9 @@ def router(token, config):
             if session.state == "active":
                 session.state = item.reason
                 session.omitted += item.dropped
+                session.touched = monotonic()
+            elif session.state == "paused" and item.reason == "user":
+                session.state = "user"
                 session.touched = monotonic()
             return session.summary()
 
@@ -399,6 +409,35 @@ def router(token, config):
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
 
+    @api.delete(PROJECTS + "/{project}", status_code=204)
+    def delete_project(project: str):
+        with sessions_lock:
+            prune()
+            linked = [session for session in sessions.values() if session.project == project]
+            for session in linked:
+                with session.lock:
+                    if session.state == "active":
+                        raise HTTPException(409, "프로젝트의 캡처를 종료한 뒤 삭제하세요.")
+            if not store_call(store.delete_project, project):
+                raise HTTPException(404, "Chrome 프로젝트를 찾을 수 없습니다.")
+            for session in linked:
+                with session.lock:
+                    session.deleted = True
+                del sessions[session.id]
+        return Response(status_code=204)
+
+    @api.post(CAPTURE_PREFIX + "connect")
+    def connect(owner: str = Depends(extension)):
+        with sessions_lock:
+            prune()
+            projects = store_call(store.projects)
+            paused = []
+            for session in reversed(sessions.values()):
+                with session.lock:
+                    if session.owner == owner and session.state == "paused":
+                        paused.append(session.summary())
+        return {"projects": projects, "paused": paused}
+
     @api.post(CAPTURE_PREFIX + "start")
     async def start(request: Request, owner: str = Depends(extension)):
         item, _ = await payload(request, Start, 4096)
@@ -413,25 +452,25 @@ def router(token, config):
                 raise ValueError
         except ValueError:
             raise HTTPException(422, "수집할 HTTP 사이트의 출처를 확인하세요.") from None
-        available = await run_in_threadpool(store_call, store.projects)
-        if item.project not in {project["id"] for project in available}:
-            raise HTTPException(404, "Chrome 지도에서 프로젝트를 확인하세요.")
         return await run_in_threadpool(open_capture, item, scope, owner)
 
     def open_capture(item, scope, owner):
         with sessions_lock:
             prune()
+            if item.project not in {project["id"] for project in store_call(store.projects)}:
+                raise HTTPException(404, "Chrome 지도에서 프로젝트를 확인하세요.")
             if item.resume:
                 for session in reversed(sessions.values()):
                     if (session.project, session.scope, session.owner) != (item.project, scope, owner):
                         continue
                     with session.lock:
-                        if session.state == "detached" or (session.state == "active" and session.id == item.resume_session):
+                        if session.state in {"detached", "paused"} or (session.state == "active" and session.id == item.resume_session):
                             session.state = "active"
                             session.generation += 1
                             session.touched = monotonic()
                             return session.summary()
-                raise HTTPException(409, "이 프로젝트와 사이트에서 재개할 캡처가 없습니다. 새 캡처를 시작하세요.")
+                if item.resume is True:
+                    raise HTTPException(409, "이 프로젝트와 사이트에서 재개할 캡처가 없습니다. 새 캡처를 시작하세요.")
             if len(sessions) >= 4:
                 stopped = [s for s in sessions.values() if s.state != "active"]
                 if not stopped:

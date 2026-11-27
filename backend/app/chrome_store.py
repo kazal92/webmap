@@ -159,12 +159,18 @@ class ChromeStore:
                 else:
                     os.close(fd)
                 with closing(sqlite3.connect(self.path)) as setup, setup:
-                    setup.executescript(SCHEMA)
+                    setup.execute("PRAGMA foreign_keys=OFF")
                     setup.execute("BEGIN IMMEDIATE")
-                    has_sites = setup.execute("SELECT 1 FROM chrome_sites LIMIT 1").fetchone()
-                    name = "기존 Chrome 지도" if has_sites else "기본 프로젝트"
-                    setup.execute("INSERT OR IGNORE INTO chrome_projects VALUES (?,?)", (DEFAULT_PROJECT, name))
-                    if not any(row[1] == "project" for row in setup.execute("PRAGMA table_info(chrome_sites)")):
+                    initialized = setup.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chrome_projects'").fetchone()
+                    for statement in SCHEMA.split(";"):
+                        if statement.strip():
+                            setup.execute(statement)
+                    legacy = not any(row[1] == "project" for row in setup.execute("PRAGMA table_info(chrome_sites)"))
+                    if not initialized or legacy:
+                        has_sites = setup.execute("SELECT 1 FROM chrome_sites LIMIT 1").fetchone()
+                        name = "기존 Chrome 지도" if has_sites else "기본 프로젝트"
+                        setup.execute("INSERT OR IGNORE INTO chrome_projects VALUES (?,?)", (DEFAULT_PROJECT, name))
+                    if legacy:
                         setup.execute("CREATE TABLE chrome_sites_new " + SITE_COLUMNS)
                         setup.execute("INSERT INTO chrome_sites_new SELECT id,origin,revision,? FROM chrome_sites", (DEFAULT_PROJECT,))
                         setup.execute("DROP TABLE chrome_sites")
@@ -193,6 +199,20 @@ class ChromeStore:
             if not changed:
                 raise ValueError("같은 이름의 프로젝트가 있습니다.")
         return {"id": pid, "name": name}
+
+    def delete_project(self, project):
+        with self.database(write=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM chrome_projects WHERE id=?", (project,)).fetchone():
+                return False
+            sites = "SELECT id FROM chrome_sites WHERE project=?"
+            routes = "SELECT id FROM chrome_routes WHERE site IN (" + sites + ")"
+            for table in ("chrome_reviews", "chrome_locations", "chrome_statuses", "chrome_sources"):
+                db.execute(f"DELETE FROM {table} WHERE route IN ({routes})", (project,))
+            db.execute(f"DELETE FROM chrome_routes WHERE site IN ({sites})", (project,))
+            db.execute("DELETE FROM chrome_sites WHERE project=?", (project,))
+            db.execute("DELETE FROM chrome_projects WHERE id=?", (project,))
+        return True
 
     def observe(self, scope, row, project=DEFAULT_PROJECT):
         path = observed_route_path(row)
@@ -224,7 +244,10 @@ class ChromeStore:
         site = archive_site_id(scope, project)
         with self.database(write=True) as db:
             before = db.total_changes
-            db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin,project) VALUES (?,?,?)", (site, scope, project))
+            db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin,project) SELECT ?,?,id FROM chrome_projects WHERE id=?",
+                       (site, scope, project))
+            if not db.execute("SELECT 1 FROM chrome_sites WHERE id=?", (site,)).fetchone():
+                return
             targets = defaultdict(set)
             for route in db.execute("SELECT id,path FROM chrome_routes WHERE site=?", (site,)):
                 targets[route["path"]].add(route["id"])

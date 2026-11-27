@@ -128,8 +128,10 @@ fetch(runtimeAddress);
         out = record("/out", document="http://localhost:4112/")
         assert submit(out).status_code == 403
         assert submit(post, EXTENSION | {"Origin": "chrome-extension://" + "b" * 32}).status_code == 404
-        for item in (js, post, get, redirect, unsupported, post):
-            assert submit(item).raise_for_status().json() == {"accepted": True}
+        for count, item in enumerate((js, post, get, redirect, unsupported, post), 1):
+            assert submit(item).raise_for_status().json() == {
+                "accepted": True, "record_count": min(count, 5), "omitted": 0,
+            }
         assert client.get(SESSIONS).json()[0]["record_count"] == 5
 
         inventory = client.get(base + "/map").raise_for_status().json()
@@ -365,3 +367,100 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         assert web.post(CAPTURE + sid + "/stop", headers=header, json={"reason": "user"}).is_success
         assert web.post(CAPTURE + "start", headers=EXTENSION, json=opts | {"resume": True}).status_code == 409
     assert ChromeStore(dbfile).detail(site, legacy)["review"]["note"] == "기존 메모"
+
+
+def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\ndiscover_gori=true\n")
+    project_api = "/api/v1/chrome/projects"
+    action = {"X-Webmap-Action": "review"}
+    base = "http://127.0.0.1:8765"
+
+    def client():
+        return TestClient(create_app(config, automatic=False), base_url=base, client=("127.0.0.1", 50000))
+
+    def prepare(web, project, note):
+        opened = web.post(CAPTURE + "start", headers=EXTENSION,
+                          json={"origin": SITE, "project": project}).raise_for_status().json()
+        sid = opened["id"]
+        row = {
+            "id": str(uuid4()), "url": SITE + "/api/items", "document": SITE + "/", "at": 1,
+            "method": "GET", "status": 200, "request_body": {"state": "none"},
+            "response_body": {"state": "none"}, "initiator": [{"url": SCRIPT, "line": 1, "column": 1}],
+        }
+        web.post(CAPTURE + sid + "/record", headers=EXTENSION, json=row).raise_for_status()
+        site = SITES + "/" + opened["site"]
+        route = site + "/routes/" + web.get(site + "/map").json()["routes"][0]["id"]
+        review = {"state": "NEEDS_REVIEW", "note": note, "version": 0}
+        web.patch(route, headers=action, json=review).raise_for_status()
+        return sid, route
+
+    with client() as web:
+        other = web.post(project_api, headers=ACTION, json={"name": "두 번째 프로젝트"}).raise_for_status().json()["id"]
+        first_session, first_route = prepare(web, "legacy", "첫 프로젝트 메모")
+        other_session, other_route = prepare(web, other, "두 번째 프로젝트 메모")
+        legacy = project_api + "/legacy"
+        assert web.delete(legacy).status_code == 403
+        assert web.delete(legacy, headers=action | {"Origin": "https://foreign.invalid"}).status_code == 403
+        assert web.delete(legacy, headers=action | {"Origin": base}).status_code == 409
+        assert web.get(first_route).is_success
+        web.post(CAPTURE + first_session + "/stop", headers=EXTENSION, json={}).raise_for_status()
+        assert web.delete(legacy, headers=action | {"Origin": base}).status_code == 204
+        assert web.get(first_route).status_code == 404
+        assert web.get(SESSIONS + "/" + first_session + "/map").status_code == 404
+        assert web.get(other_route).json()["review"]["note"] == "두 번째 프로젝트 메모"
+        archive = ChromeStore(tmp_path / "chrome-map.sqlite3")
+        reference = {"origin": SITE, "path": "/api/late-result", "kind": "CALL", "method": "GET",
+                     "url": SCRIPT, "line": 1, "column": 1}
+        archive.save_analysis(SITE, [reference], [], "legacy")
+        assert len(web.get(SITES).json()) == 1
+        assert web.post(CAPTURE + "start", headers=EXTENSION,
+                        json={"origin": SITE, "project": "legacy"}).status_code == 404
+
+    with client() as restarted:
+        assert [item["id"] for item in restarted.get(project_api).json()] == [other]
+        assert restarted.get(other_route).json()["review"]["note"] == "두 번째 프로젝트 메모"
+        assert restarted.get(SESSIONS + "/" + other_session + "/map").status_code == 404
+        assert restarted.delete(project_api + "/" + other, headers=action).status_code == 204
+
+    with client() as restarted:
+        assert restarted.get(project_api).json() == []
+        assert restarted.get(SITES).json() == []
+        assert restarted.post(project_api, headers=ACTION, json={"name": "새 프로젝트"}).status_code == 201
+
+
+def test_capture_connection_pause_and_automatic_resume(tmp_path):
+    config = tmp_path / "capture.toml"
+    config.write_text('[server]\ndiscover_gori=true\nbrowser_token="7"\n')
+    headers = EXTENSION | {"X-Webmap-Browser-Key": "7"}
+    other_owner = headers | {"Origin": "chrome-extension://" + "b" * 32}
+    start = {"project": "legacy", "origin": SITE, "resume": "auto"}
+    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as web:
+        def post(path, data=None, auth=headers):
+            return web.post(CAPTURE + path, headers=auth, json=data or {})
+
+        assert post("connect", auth=EXTENSION).status_code == 403
+        assert post("connect", auth=headers | {"Origin": SITE}).status_code == 403
+        assert post("connect").json() == {"projects": [{"id": "legacy", "name": "기본 프로젝트"}], "paused": []}
+        assert web.get(SESSIONS).json() == []
+        first = post("start", start).raise_for_status().json()
+        sid = first["id"]
+        row = {"id": str(uuid4()), "url": SITE + "/api/before", "document": SITE + "/", "at": 1, "method": "GET",
+               "request_body": {"state": "none"}, "response_body": {"state": "none"}}
+        assert post(sid + "/record", row).json()["record_count"] == 1
+        assert post(sid + "/stop", {"reason": "paused", "dropped": 1}).json()["state"] == "paused"
+        late = row | {"id": str(uuid4()), "url": SITE + "/api/during-pause"}
+        assert post(sid + "/record", late).status_code == 409
+        assert post("connect", auth=other_owner).json()["paused"] == []
+        assert [item["id"] for item in post("connect").json()["paused"]] == [sid]
+        assert post("start", start | {"origin": "http://localhost:4112"}).json()["id"] != sid
+        resumed = post("start", start).raise_for_status().json()
+        assert (resumed["id"], resumed["generation"], resumed["record_count"]) == (sid, 2, 1)
+        assert post(sid + "/stop", {"reason": "user"}).status_code == 409
+        generation = headers | {"X-Webmap-Capture-Generation": "2"}
+        assert post(sid + "/stop", {"reason": "paused"}, generation).json()["state"] == "paused"
+        ended = post(sid + "/stop", {"reason": "user"}, generation).raise_for_status().json()
+        assert (ended["state"], ended["omitted"]) == ("user", 1)
+        next_capture = post("start", start).raise_for_status().json()
+        assert next_capture["id"] != sid and next_capture["site"] == first["site"]

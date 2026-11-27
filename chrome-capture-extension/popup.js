@@ -1,9 +1,12 @@
 const el = id => document.getElementById(id);
 let tab;
-let current;
-let sessions = [];
-let configuredServer = "";
-let refreshVersion = 0;
+let current = {};
+let origin;
+let connection;
+let connectionError = "";
+let captureError = "";
+let busy = "";
+let statusPort;
 
 async function call(message) {
   const result = await chrome.runtime.sendMessage(message);
@@ -11,95 +14,168 @@ async function call(message) {
   return result.value;
 }
 
-function serverAddress() {
-  const server = el("server").value.trim();
-  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(server)) throw new Error("로컬 서버 주소를 확인하세요.");
-  return server;
+function note(id, message, tone = "") {
+  const node = el(id);
+  if (node.textContent !== message) node.textContent = message;
+  node.dataset.tone = tone;
 }
 
-async function refreshProjects(version) {
-  const server = serverAddress();
-  const stored = await chrome.storage.local.get(["server","project","resumeSession"]);
-  const previousProject = configuredServer === server ? el("project").value :
-    stored.server === server ? stored.project : "";
-  const [projects, captured] = await Promise.all(["projects","sessions"].map(async endpoint => {
-    const response = await fetch(server + "/api/v1/chrome/" + endpoint,{signal:AbortSignal.timeout(4000)});
-    if (!response.ok) throw new Error("Chrome 지도의 프로젝트를 불러오지 못했습니다 · HTTP " + response.status);
-    return response.json();
-  }));
-  if (version !== refreshVersion || server !== el("server").value.trim()) return;
-  sessions = captured.filter(session => session.state === "detached" ||
-    (session.state === "active" && stored.resumeSession?.server === server && session.id === stored.resumeSession.id));
-  el("project").replaceChildren(...projects.map(project => new Option(project.name,project.id)));
-  const choice = current?.active?.project || previousProject;
-  if (projects.some(project => project.id === choice)) el("project").value = choice;
-  configuredServer = server;
+function configured() {
+  return connection?.server === el("server").value.trim() && connection.key === el("key").value.trim();
+}
+
+function pausedCapture() {
+  return configured() ? connection.paused.find(item =>
+    item.project === el("project").value && item.origin === origin) : null;
 }
 
 function render() {
+  const {active, previous, starting} = current;
+  const connected = configured();
   const project = el("project").value;
-  const ready = configuredServer === el("server").value.trim() && project && current?.origin && !current.active;
-  el("scope").textContent = current?.active?.origin || current?.origin || "HTTP 웹 탭을 선택하세요.";
-  el("start").disabled = !ready;
-  el("resume").disabled = !ready || !sessions.some(s => s.project === project && new URL(s.origin).origin === current.origin);
-  el("stop").disabled = !current?.active;
-  el("project").disabled = Boolean(current?.active);
-  el("status").textContent = current?.active ? (current.active.error || "캡처 중 · 새로고침 후 탐색하세요.")
-    : (current?.previous?.error || (current?.previous?.reason === "detached" ? "연결 해제 · 기존 기록을 이어서 캡처할 수 있습니다."
-      : current?.previous ? "캡처 종료" : ""));
+  const paused = pausedCapture();
+  const locked = Boolean(active || starting || busy);
+  el("server").disabled = el("key").disabled = el("connect").disabled = locked;
+  el("connect").textContent = busy === "connect" ? "연결 확인 중…" : "연결";
+  el("project-controls").hidden = !connected;
+  el("project").disabled = locked || !project;
+  el("scope").textContent = active?.origin || origin || "HTTP 웹 탭을 선택하세요.";
+  el("start").textContent = paused ? "캡처 재개" : "캡처 시작";
+  el("start").disabled = !connected || !project || !origin || origin === connection.server || locked;
+  el("pause").disabled = !active || Boolean(busy || starting || active.stopping || (active.closing && active.closing !== "paused"));
+  el("stop").disabled = !(active || paused) || Boolean(busy || starting || active?.stopping);
+  el("open").disabled = !connected;
+  note("connection-status", connectionError || (busy === "connect" ? "서버 주소와 등록 키 확인 중…" :
+    connected ? (project ? "연결됨" : "연결됨 · Chrome 지도에서 프로젝트를 만들어 주세요.") : "연결 대기"),
+    connectionError ? "error" : connected ? "ok" : "");
+
+  const recent = connected && previous?.server === connection.server && previous?.project === project &&
+    (previous.origin === origin || previous.reason === "outside_scope" && previous.tab === tab?.id) ? previous : null;
+  const report = active || paused || recent;
+  const message = busy === "start" || starting ? "캡처 시작 중…" :
+    active?.stopping || busy === "stop" ? "전송 중인 기록 정리 중…" :
+    active?.closing ? "세션 상태 전송 실패 · 종료를 눌러 다시 시도하세요." :
+    active ? "캡처 중" : paused ? "일시 중지 · 같은 세션에서 재개할 수 있어요." :
+    recent?.reason === "detached" ? "Chrome 연결 해제 · 캡처 시작을 누르면 이어서 기록합니다." :
+    recent?.reason === "outside_scope" ? "캡처 종료 · 수집 출처 밖으로 이동했습니다." :
+    recent?.reason === "user" ? "캡처 종료" : "캡처 대기";
+  const stats = report ? [
+    "서버에 저장 " + (report.saved ?? report.record_count) + "건",
+    ...(active ? ["전송 중 " + active.pending + "건"] : []),
+    ...((report.dropped ?? report.omitted) ? ["누락 " + (report.dropped ?? report.omitted) + "건"] : []),
+  ] : [];
+  const error = captureError || active?.error || recent?.error;
+  note("status", [message, ...stats, error].filter(Boolean).join(" · "), error ? "error" : active && !active.closing ? "ok" : "");
+}
+
+function updateStatus(snapshot) {
+  current = snapshot;
+  render();
 }
 
 async function refresh() {
-  const version = ++refreshVersion;
   const status = await call({type:"status", tab:tab?.id});
-  if (version !== refreshVersion) return;
-  current = status;
-  try {
-    await refreshProjects(version);
-  } catch (error) {
-    if (version !== refreshVersion) return;
-    configuredServer = "";
-    el("project").replaceChildren();
-    render();
-    el("status").textContent = error.message;
-    return;
-  }
-  if (version === refreshVersion) render();
+  origin = status.origin;
+  updateStatus(status);
 }
 
-async function perform(button, action) {
-  if (button) button.disabled = true;
+function watchStatus() {
+  const port = chrome.runtime.connect({name:"capture-status"});
+  statusPort = port;
+  port.onMessage.addListener(updateStatus);
+  port.onDisconnect.addListener(() => {
+    if (statusPort !== port) return;
+    statusPort = null;
+    setTimeout(watchStatus, 500);
+  });
+}
+
+async function connect() {
+  if (busy) return;
+  const selectedProject = el("project").value;
+  const server = el("server").value.trim();
+  const key = el("key").value.trim();
+  busy = "connect";
+  connectionError = "";
+  connection = undefined;
+  render();
   try {
-    await action();
+    const {project} = await chrome.storage.local.get("project");
+    const {projects, paused} = await call({type:"connect", server, key});
+    connection = {server, key, paused};
+    const select = el("project");
+    select.replaceChildren(...projects.map(project => new Option(project.name, project.id)));
+    const preferred = current.active?.project || selectedProject || project;
+    if (projects.some(item => item.id === preferred)) select.value = preferred;
+  } catch (error) {
+    connectionError = error.message;
+  } finally {
+    busy = "";
+    render();
+  }
+}
+
+async function perform(action, request) {
+  if (busy) return;
+  busy = action;
+  captureError = "";
+  render();
+  try {
+    const result = await call(request);
+    if (result && connection) {
+      connection.paused = connection.paused.filter(item => item.id !== result.id);
+      if (result.state === "paused") connection.paused.unshift(result);
+    }
     await refresh();
   } catch (error) {
-    await refresh().catch(() => {});
-    el("status").textContent = error.message;
+    captureError = error.message;
+  } finally {
+    busy = "";
+    render();
   }
 }
 
-function begin(resume) {
-  const button = el(resume ? "resume" : "start");
-  return perform(button, () => call({
-    type:"start", tab:tab.id, origin:current.origin, project:el("project").value, resume,
-    server:serverAddress(), key:el("key").value.trim(),
-  }));
+el("connect").onclick = connect;
+el("start").onclick = () => perform("start", {
+  type:"start", tab:tab?.id, origin, project:el("project").value, server:connection?.server,
+});
+el("pause").onclick = () => perform("pause", {type:"pause"});
+el("stop").onclick = () => perform("stop", current.active ? {type:"stop"} :
+  {type:"end-paused", server:connection?.server, id:pausedCapture()?.id});
+el("project").onchange = () => {
+  captureError = "";
+  void chrome.storage.local.set({project:el("project").value});
+  render();
+};
+for (const field of ["server","key"]) {
+  el(field).oninput = () => {
+    connectionError = "";
+    captureError = "";
+    render();
+  };
 }
-
-el("start").onclick = () => begin(false);
-el("resume").onclick = () => begin(true);
-el("project").onchange = render;
-el("server").oninput = render;
-el("projects-reload").onclick = () => void refresh();
-el("stop").onclick = () => perform(el("stop"), () => call({type:"stop"}));
-el("open").onclick = () => perform(null, () => {
-  const server = current?.active?.server || serverAddress();
+el("open").onclick = () => {
+  if (!configured()) return;
   const project = el("project").value;
-  return chrome.tabs.create({url:server + "/chrome-map" + (project ? "?project=" + encodeURIComponent(project) : "")});
+  void chrome.tabs.create({url:connection.server + "/chrome-map" + (project ? "?project=" + encodeURIComponent(project) : "")});
+};
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (tabId === tab?.id && (change.url || change.status === "complete")) void refresh().catch(() => {});
 });
 
-perform(null, async () => {
+async function initialize() {
   [tab] = await chrome.tabs.query({active:true,currentWindow:true});
-  const {server} = await chrome.storage.local.get("server");
+  const [{server}, stored] = await Promise.all([chrome.storage.local.get("server"), chrome.storage.session.get("connection")]);
   if (server) el("server").value = server;
+  await refresh();
+  watchStatus();
+  if (stored.connection && stored.connection.server === server) {
+    el("key").value = stored.connection.key;
+    await connect();
+  }
+}
+
+void initialize().catch(error => {
+  connectionError = error.message;
+  render();
 });

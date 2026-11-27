@@ -6,21 +6,30 @@
 body{font:14px system-ui;width:320px;margin:0;padding:16px;color:#182129}
 h1{font-size:17px;margin:0 0 12px}
 label{display:block;margin:10px 0}
-input{display:block;width:100%;box-sizing:border-box;padding:6px;margin-top:4px}
+input,select{display:block;width:100%;box-sizing:border-box;padding:6px;margin-top:4px}
 output{font-weight:600;overflow-wrap:anywhere}
 button{padding:6px 9px;margin:3px 3px 3px 0}
+.controls{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px}
+.status{padding:8px 9px;background:#f1f4f6;min-height:1.3em;overflow-wrap:anywhere}
+.status[data-tone=ok]{color:#17604d;background:#eaf5ef}
+.status[data-tone=error]{color:#9a313b;background:#fbeff0}
 #status{margin-bottom:0}
 </style>
 <h1>Chrome 요청 캡처</h1>
 <label>로컬 서버 <input id="server" value="http://127.0.0.1:8765"></label>
 <label>등록 키 <input id="key" type="password" placeholder="서버에 키가 없으면 빈칸"></label>
-<label>프로젝트 <select id="project"></select></label>
-<button id="projects-reload" type="button">프로젝트 새로고침</button>
+<button id="connect" type="button">연결</button>
+<p id="connection-status" class="status" role="status">연결 대기</p>
+<div id="project-controls" hidden>
+  <label>프로젝트 <select id="project"></select></label>
+</div>
 <p>수집 출처 <output id="scope">확인 중</output></p>
-<button id="start" disabled>이 탭 캡처 시작</button>
-<button id="resume" disabled>이어서 캡처</button>
-<button id="stop" disabled>종료</button>
-<button id="open">지도 열기</button>
-<p id="status" role="status"></p>
+<div class="controls">
+  <button id="start" type="button" disabled>캡처 시작</button>
+  <button id="pause" type="button" disabled>일시 중지</button>
+  <button id="stop" type="button" disabled>종료</button>
+  <button id="open" type="button" disabled>지도 열기</button>
+</div>
+<p id="status" class="status" role="status">캡처 대기</p>
 <script src="popup.js"></script>
 </html>

@@ -245,3 +245,27 @@ def test_launcher_options_persist_without_exposing_browser_key(tmp_path, monkeyp
         assert options(config, 8877)["browser_token"] == ""
         assert c.get(path).json()["browser_key_set"] is False
         assert config.read_text(encoding="utf-8") == original
+
+
+def test_launcher_loopback_hosts_and_override_options(tmp_path, monkeypatch):
+    from app import launcher
+    from app.settings import listen_port, local_bind_host
+
+    assert local_bind_host("localhost") == "127.0.0.1"
+    assert local_bind_host("::1") == "::1"
+    assert listen_port("47206") == 47206
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\ndiscover_gori=true\n")
+    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:47206",
+                    client=("::1", 50000)) as client:
+        assert client.get("/chrome-map", headers={"Host": "[::1]:47206"}).status_code == 200
+        assert client.get("/chrome-map", headers={"Host": "[::1]evil.invalid:47206"}).status_code == 400
+    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:47206",
+                    client=("192.0.2.1", 50000)) as client:
+        assert client.get("/chrome-map").status_code == 403
+
+    observed = []
+    monkeypatch.setattr(launcher, "launch", lambda *args: observed.append(args) or 0)
+    monkeypatch.setattr("sys.argv", ["start.py", "--host", "::1", "--port", "47206", "--no-browser"])
+    assert launcher.main() == 0
+    assert observed == [(False, "::1", 47206)]

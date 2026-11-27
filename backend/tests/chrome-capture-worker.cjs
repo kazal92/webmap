@@ -14,19 +14,20 @@ function harness() {
     URL, TextEncoder, TextDecoder, AbortSignal, crypto, setTimeout, clearTimeout,
     fetch:async (url,options) => {
       sent.push({type:url.split("/").at(-1), data:JSON.parse(options.body)});
-      return {ok:true,json:async () => ({accepted:true})};
+      const record_count = sent.filter(item => item.type === "record").length;
+      return {ok:true,json:async () => ({accepted:true, record_count, omitted:0, state:"user"})};
     },
     chrome:{
       debugger:{
         onEvent:{addListener(fn){listener=fn;}}, onDetach:{addListener(){}},
         sendCommand:async () => ({body:"response",base64Encoded:false}), detach:async () => {},
       },
-      runtime:{onMessage:{addListener(){}}},
+      runtime:{onMessage:{addListener(){}}, onConnect:{addListener(){}}},
     },
   });
   vm.runInContext(worker,ctx);
   vm.runInContext(`active={id:"test", tab:7, scope:"${site}", main:"root",
-    server:"http://127.0.0.1:7412",key:"",requests:new Map(),wire:new Map(),pending:new Set(),dropped:0}`,ctx);
+    server:"http://127.0.0.1:7412",key:"",requests:new Map(),wire:new Map(),pending:new Set(),dropped:0,saved:0,omitted:0}`,ctx);
   const emit = (kind, data) => listener({tabId:7}, "Network." + kind, data);
   function request(id, url, extra = {}) {
     emit("requestWillBeSent",{requestId:id, wallTime:1000, type:"Fetch", documentURL:site+"/",

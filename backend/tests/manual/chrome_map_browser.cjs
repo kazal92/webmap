@@ -86,14 +86,30 @@ async function connect(url) {
       assert(await evaluate(dashboard,"document.querySelector('#saved-positions').textContent.includes('.js:')"));
       assert(await evaluate(dashboard,"document.querySelector('#saved-statuses').textContent.includes('200')"));
       assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden"));
-      console.log(JSON.stringify({restarted:true, savedMap:true, reviewNoteRestored:true, codeLocationRestored:true}));
+      await uiClick(dashboard,"[data-view=strings]");
+      assert(await evaluate(dashboard,"!document.querySelector('#strings').hidden && !document.querySelector('#saved-strings-info').hidden"));
+      await uiClick(dashboard,"[data-view=analysis]");
+      assert(await evaluate(dashboard,"!document.querySelector('#analysis').hidden && !document.querySelector('#saved-analysis-info').hidden"));
+      await evaluate(dashboard,"document.querySelector('#project-name').value='삭제 시험 프로젝트';document.querySelector('#project-form').requestSubmit()");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#projects').selectedOptions[0]?.text==='삭제 시험 프로젝트'"),"삭제할 시험 프로젝트 준비");
+      await evaluate(dashboard,"window.confirm=(message)=>{window.fixtureConfirm=message;return false;}");
+      await uiClick(dashboard,"#project-delete");
+      assert(await evaluate(dashboard,"window.fixtureConfirm.includes('삭제 시험 프로젝트') && window.fixtureConfirm.includes('검토 메모')"));
+      assert((await read(base + "/api/v1/chrome/projects")).some(project => project.name === "삭제 시험 프로젝트"));
+      await evaluate(dashboard,"window.confirm=()=>true");
+      await uiClick(dashboard,"#project-delete");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#project-feedback').textContent.includes('삭제했어요')"),"프로젝트 삭제 반영");
+      assert(!(await read(base + "/api/v1/chrome/projects")).some(project => project.name === "삭제 시험 프로젝트"));
+      assert.equal((await read(archive))[0].project,saved[0].project);
+      console.log(JSON.stringify({restarted:true, savedMap:true, reviewNoteRestored:true, codeLocationRestored:true,
+        savedTabsVisible:true, projectDeleteWithConfirmation:true}));
       return;
     }
     const worker = await waitFor(async () => (await cdp("Target.getTargets"))
       .targetInfos.find(t => t.type === "service_worker" && /^chrome-extension:\/\/[a-p]{32}\/worker\.js$/.test(t.url)), "캡처 확장");
     const ext = worker.url.slice(0, -"/worker.js".length);
     let browserPage = await target(site + "/");
-    const popup = await target(ext + "/popup.html");
+    let popup = await target(ext + "/popup.html");
     const dashboard = await target(base + "/chrome-map");
     await waitFor(() => evaluate(dashboard,"!!document.querySelector('#projects')?.options.length"),"프로젝트 목록");
     await evaluate(dashboard,"document.querySelector('#project-name').value='상품몰 재점검';document.querySelector('#project-form').requestSubmit()");
@@ -101,7 +117,7 @@ async function connect(url) {
       .find(item => item.name === "상품몰 재점검"),"프로젝트 생성");
     await waitFor(() => evaluate(browserPage,"!!document.querySelector('#detail')"), "Next.js 버튼");
     try {
-      await waitFor(() => evaluate(popup,"!!globalThis.chrome?.runtime && typeof current !== 'undefined' && !!current"), "확장 팝업 초기화");
+      await waitFor(() => evaluate(popup,"!!globalThis.chrome?.runtime && typeof statusPort !== 'undefined' && !!statusPort"), "확장 팝업 초기화");
     } catch (error) {
       const page = await evaluate(popup,"({url:location.href,title:document.title,text:document.body?.innerText.slice(0,200)})");
       throw new Error(error.message + " · " + JSON.stringify(page));
@@ -110,6 +126,14 @@ async function connect(url) {
       + JSON.stringify(site + "/") + ").tabId)");
     await evaluate(popup,"document.querySelector('#server').value=" + JSON.stringify(base));
     await evaluate(popup,"tab = {id:" + tab + "}; refresh()");
+    assert(await evaluate(popup,"document.querySelector('#project-controls').hidden && document.querySelector('#start').disabled"));
+    await evaluate(popup,"document.querySelector('#key').value='wrong-fixture-key'");
+    await uiClick(popup,"#connect");
+    await waitFor(() => evaluate(popup,"document.querySelector('#connection-status').dataset.tone==='error' && document.querySelector('#project-controls').hidden"),"잘못된 등록 키 거절");
+    await evaluate(popup,"document.querySelector('#key').value=''");
+    await uiClick(popup,"#connect");
+    await waitFor(() => evaluate(popup,"document.querySelector('#connection-status').textContent==='연결됨' && !document.querySelector('#project-controls').hidden"),"빈 등록 키로 연결과 프로젝트 표시");
+    assert.deepEqual(await read(api), []);
     await evaluate(popup,"document.querySelector('#project').value=" + JSON.stringify(selectedProject.id) + "; render()");
     assert(await evaluate(popup,"!document.querySelector('#start').disabled"),"수집 시작 버튼 활성화");
     await uiClick(popup,"#start");
@@ -133,6 +157,20 @@ async function connect(url) {
     }, "초기 청크와 JS 전용 경로");
     await uiClick(browserPage,"#detail");
     await waitFor(async () => (await read(capture + "/map")).routes.some(route => route.method === "GET" && route.path === "/api/items/42/detail" && route.records.length), "연결 해제 전 요청");
+    const count = (await read(api)).find(session => session.id === start.id).record_count;
+    await waitFor(() => evaluate(popup,"document.querySelector('#status').textContent.includes('서버에 저장 " + count + "건')"),"클릭 없이 서버 수집 건수 갱신");
+    await uiClick(popup,"#pause");
+    const paused = await waitFor(async () => (await read(api)).find(session => session.id === start.id && session.state === "paused"),"일시 중지");
+    await evaluate(browserPage,"fetch('/api/items/popup-paused').then(response=>response.text())");
+    assert.equal((await read(api)).find(session => session.id === start.id).record_count,paused.record_count);
+    await cdp("Target.closeTarget",{targetId:popup.targetId});
+    popup = await target(ext + "/popup.html");
+    await waitFor(() => evaluate(popup,"typeof statusPort !== 'undefined' && !!statusPort && document.querySelector('#connection-status').textContent==='연결됨'"),"팝업을 다시 열어 연결 복원");
+    await evaluate(popup,"tab = {id:" + tab + "}; refresh()");
+    await waitFor(() => evaluate(popup,"document.querySelector('#start').textContent==='캡처 재개' && document.querySelector('#status').textContent.includes('일시 중지') && !document.querySelector('#stop').disabled"),"일시 중지 상태 복원");
+    await uiClick(popup,"#start");
+    await waitFor(async () => (await read(api)).some(session => session.id === start.id && session.state === "active" && session.generation === 2),"일시 중지한 세션 재개");
+    await waitFor(() => evaluate(popup,"document.querySelector('#status').textContent.includes('캡처 중')"),"재개 상태 표시");
     await cdp("Target.closeTarget",{targetId:browserPage.targetId});
     await waitFor(async () => (await read(api)).some(session => session.id === start.id && session.state === "detached"), "Chrome 연결 해제");
     const resumedUrl = site + "/?trial=resume";
@@ -141,14 +179,11 @@ async function connect(url) {
     tab = await evaluate(popup,"chrome.debugger.getTargets().then(ts => ts.find(t => t.url === "
       + JSON.stringify(resumedUrl) + ").tabId)");
     await evaluate(popup,"tab = {id:" + tab + "}; refresh()");
-    await waitFor(async () => {
-      await evaluate(popup,"refresh()");
-      return evaluate(popup,"!document.querySelector('#resume').disabled");
-    },"이어 캡처 버튼 활성화");
-    await uiClick(popup,"#resume");
+    await waitFor(() => evaluate(popup,"!document.querySelector('#start').disabled"),"캡처 시작 버튼 활성화");
+    await uiClick(popup,"#start");
     await waitFor(async () => {
       const active = await evaluate(popup,"!!current?.active && !document.querySelector('#stop').disabled");
-      return active && (await read(api)).some(session => session.id === start.id && session.state === "active" && session.generation === 2);
+      return active && (await read(api)).some(session => session.id === start.id && session.state === "active" && session.generation === 3);
     },"같은 세션으로 캡처 재개");
     await uiClick(browserPage,"#save");
     await uiClick(browserPage,"#redirect");
@@ -218,6 +253,7 @@ async function connect(url) {
     assert(await evaluate(dashboard,"!document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
     await uiClick(dashboard,"#show-js-routes");
     assert(await evaluate(dashboard,"[...document.querySelectorAll('[data-method=unknown]')].some(el => el.parentElement.textContent.includes('/api/items/export'))"));
+    assert(await evaluate(dashboard,"[...document.querySelectorAll('[data-method=unknown]')].some(el => el.textContent==='미확인' && el.parentElement.textContent.includes('/api/items/export') && el.parentElement.querySelector('.source-dot')?.title==='문자열 참조')"));
     await uiClick(dashboard,"#show-js-routes");
     await uiClick(dashboard,'[data-branch="/api/items"]');
     const beforeTree = (await read(api)).find(session => session.id === start.id).record_count;
@@ -257,6 +293,7 @@ async function connect(url) {
     assert.equal(streaming,200);
     await uiClick(popup,"#stop");
     const stopped = await waitFor(async () => (await read(api)).find(s => s.id === start.id && s.state === "user"),"캡처 종료");
+    await waitFor(() => evaluate(popup,"document.querySelector('#status').textContent.includes('캡처 종료') && document.querySelector('#stop').disabled"),"종료 상태 표시");
     const afterStop = await read(capture + "/map");
     const stream = afterStop.routes.find(r => r.path === "/api/stream-proof");
     assert.equal(stream.records.length,1);
@@ -265,7 +302,10 @@ async function connect(url) {
     assert.equal(interrupted.interrupted,true);
     assert.equal(interrupted.response_body.state,"interrupted");
     await uiClick(dashboard,"[data-view=routes]");
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree')?.textContent.includes('/api/stream-proof')"),"중단된 요청 지도");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree')?.textContent.includes('/api/stream-proof')"),"중단된 요청 지도").catch(async error => {
+      const state = await evaluate(dashboard,"({status:document.querySelector('#status').textContent,session:sessionId,loading:refreshRunning,revision:mapRevision,view:currentView,hasStream:sessionData.routes.some(route=>route.path==='/api/stream-proof')})");
+      throw new Error(error.message + " · " + JSON.stringify({dashboard:state,capture:stopped}));
+    });
     await evaluate(dashboard,"[...document.querySelectorAll('[data-route]')].find(el => el.textContent.startsWith('GET /api/stream-proof')).click()");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#response-raw').textContent.includes('캡처 종료로 본문 미완료')"),"미완료 응답 상태 표시");
     await uiClick(browserPage,"#after");
@@ -275,12 +315,15 @@ async function connect(url) {
     await evaluate(popup,"refresh()");
     await uiClick(popup,"#start");
     const outsideSession = await waitFor(async () => (await read(api)).find(s => s.state === "active"), "범위 시험 시작");
+    assert.notEqual(outsideSession.id, start.id);
+    assert.equal(outsideSession.site, start.site);
     await browserPage("Page.navigate",{url:other});
     const final = await waitFor(async () => (await read(api)).find(s => s.id === outsideSession.id && s.state === "outside_scope"), "범위 밖 탐색 종료");
     assert.equal(final.record_count,0);
     console.log(JSON.stringify({
       Chrome:version.Browser, analyzedChunks:map.assets.filter(a => a.status === "OK").length,
       delayedChunk:true, queuedChunks:33, httpDuringAnalysis:true, sameSessionResume:true, project:selectedProject.name,
+      connectionKeyVerified:true, liveSavedCount:true, pauseAndResume:true, continuedSavedProject:true,
       observedOnlyTree:true, collapsePreserved:true,
       getPost:true, redirect:true, cache:true, wire304AndBrowser200:true, encodedPath:true,
       interruptedAfterStop:true, requestResponse:true, initiator:true, template:true,

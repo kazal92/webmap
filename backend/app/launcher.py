@@ -14,13 +14,13 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
 from .launcher_config import instance_key, options
-from .settings import config_location, server_port
+from .settings import config_location, listen_port, local_bind_host, server_port
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def port_socket():
-    listener = socket.socket()
+def port_socket(host="127.0.0.1"):
+    listener = socket.socket(socket.AF_INET6 if host == "::1" else socket.AF_INET)
     if os.name != "nt":
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     return listener
@@ -49,15 +49,15 @@ def runtime_python():
     return local
 
 
-def prepare_config(config, port):
+def prepare_config(config, port, host="127.0.0.1"):
     config.parent.mkdir(parents=True, exist_ok=True)
     if config.exists():
         return server_port(config, port)
-    with port_socket() as listener:
+    with port_socket(host) as listener:
         try:
-            listener.bind(("127.0.0.1", port))
+            listener.bind((host, port))
         except OSError:
-            listener.bind(("127.0.0.1", 0))
+            listener.bind((host, 0))
             port = listener.getsockname()[1]
     try:
         with config.open("x", encoding="utf-8") as handle:
@@ -67,17 +67,20 @@ def prepare_config(config, port):
     return server_port(config, port)
 
 
-def launch(open_browser):
+def launch(open_browser, host="127.0.0.1", port=None):
+    bind_host = local_bind_host(host)
+    port = listen_port(port) if port is not None else None
     config, default = config_location()
-    prepare_config(config, default)
+    prepare_config(config, default, bind_host)
     setting = options(config, default)
-    port = setting["port"]
-    base = f"http://127.0.0.1:{port}"
+    port = setting["port"] if port is None else port
+    url_host = "[::1]" if bind_host == "::1" else host
+    base = f"http://{url_host}:{port}"
     url = base + "/start"
     opener = build_opener(ProxyHandler({}))
-    with port_socket() as listener:
+    with port_socket(bind_host) as listener:
         try:
-            listener.bind(("127.0.0.1", port))
+            listener.bind((bind_host, port))
         except OSError:
             try:
                 with opener.open(base + "/api/v1/launcher/status", timeout=2) as reply:
@@ -85,7 +88,7 @@ def launch(open_browser):
             except (OSError, ValueError, KeyError):
                 same_instance = False
             if not same_instance:
-                raise ValueError(f"포트 {port}는 사용 중입니다. 이전 실행 창을 닫거나 설정의 포트를 바꾸세요.") from None
+                raise ValueError(f"{base}에 연결할 수 없습니다. 포트 {port}를 사용하는 프로그램을 확인하거나 --port를 바꾸세요.") from None
             print(f"Pentest Map {url}", flush=True)
             if open_browser:
                 webbrowser.open(url)
@@ -93,7 +96,8 @@ def launch(open_browser):
     python = runtime_python()
     if not shutil.which(setting["gori_executable"] or "gori"):
         print("Gori를 찾지 못했습니다. 시작 화면의 설정에서 Gori 실행 파일 경로를 확인하세요.", flush=True)
-    env = os.environ | {"WEBMAP_CONFIG": str(config.resolve()), "WEBMAP_SELECT_SCOPE": "1"}
+    env = os.environ | {"WEBMAP_CONFIG": str(config.resolve()), "WEBMAP_SELECT_SCOPE": "1",
+                        "WEBMAP_LISTEN_HOST": bind_host, "WEBMAP_LISTEN_PORT": str(port)}
     server = subprocess.Popen([str(python), "-B", "-m", "backend.app"], cwd=ROOT, env=env)
     try:
         until = monotonic() + 25
@@ -122,10 +126,12 @@ def launch(open_browser):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1", help="로컬 수신 주소 (127.0.0.1, localhost, ::1)")
+    parser.add_argument("--port", type=int, help="이번 실행에서 사용할 포트")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
-        return launch(not args.no_browser)
+        return launch(not args.no_browser, args.host, args.port)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1

@@ -7,7 +7,7 @@ const projectsApi = "/api/v1/chrome/projects";
 const pageSize = 80;
 const collator = new Intl.Collator("ko", {numeric:true});
 const labels = {
-  active:"캡처 중", user:"캡처 종료", detached:"Chrome 연결 해제",
+  active:"캡처 중", paused:"일시 중지", user:"캡처 종료", detached:"Chrome 연결 해제",
   outside_scope:"다른 출처로 이동해 종료", error:"캡처 연결 오류", saved:"저장된 지도",
   HTTP:"HTTP 관찰", CALL:"JS 호출식", STRING:"문자열 참조",
   COMMENT:"주석", NAVIGATION:"화면 이동", DYNAMIC:"동적 주소 미해결",
@@ -45,6 +45,7 @@ let stringGeneration = 0;
 let positionGeneration = 0;
 let previewGeneration = 0;
 let refreshRunning = false;
+let deletingProject = false;
 let stringTimer;
 let reviewContext = null;
 const reviewDrafts = new Map();
@@ -66,8 +67,8 @@ function button(parent, label, fn, css) {
 }
 
 async function load(path, data, method = "POST") {
-  const response = await fetch(path, data === undefined ? undefined : {
-    method, headers:{"Content-Type":"application/json","X-Webmap-Action":method === "PATCH" ? "review" : "sync"},
+  const response = await fetch(path, data === undefined && method !== "DELETE" ? undefined : {
+    method, headers:{"Content-Type":"application/json","X-Webmap-Action":method === "POST" ? "sync" : "review"},
     body:JSON.stringify(data),
   });
   if (!response.ok) {
@@ -76,7 +77,7 @@ async function load(path, data, method = "POST") {
     error.status = response.status;
     throw error;
   }
-  return response.json();
+  return response.status === 204 ? null : response.json();
 }
 
 function sessionURL(sid = sessionId) {
@@ -203,7 +204,7 @@ function setBranches(open) {
 function renderTree() {
   const query = el("route-query").value.trim().toLocaleLowerCase();
   const routes = sessionData.routes.filter(route => routeVisible(route) &&
-    ((route.method || "메서드 미확인") + " " + route.path).toLocaleLowerCase().includes(query));
+    ((route.method || "미확인") + " " + route.path).toLocaleLowerCase().includes(query));
   el("route-count").textContent = routes.length + "개";
   const root = {branches:new Map(), routes:[]};
   for (const route of routes) {
@@ -246,11 +247,20 @@ function renderTree() {
       } else {
         const node = button(line, undefined, () => pickRoute(route.id), "path-button");
         node.dataset.route = route.id;
-        const badge = add(node,"span",route.method || "메서드 미확인","method-badge");
+        const badge = add(node,"span",route.method || "미확인","method-badge");
         badge.dataset.method = route.method || "unknown";
         node.append(" " + route.path);
         if (!route.sources.includes("HTTP")) {
-          for (const source of route.sources) add(node, "span", labels[source], "tag");
+          for (const source of route.sources) {
+            if (source === "STRING") {
+              const dot = add(node,"span",undefined,"source-dot");
+              dot.title = labels.STRING;
+              dot.setAttribute("role","img");
+              dot.setAttribute("aria-label",labels.STRING);
+            } else {
+              add(node,"span",labels[source],"tag");
+            }
+          }
         }
       }
     }
@@ -395,7 +405,7 @@ async function renderDetail() {
   const route = selectedRoute();
   const detail = el("route-detail");
   detail.hidden = !route;
-  el("route-title").textContent = route ? (route.method || "메서드 미확인") + " " + route.path : "경로를 선택하세요";
+  el("route-title").textContent = route ? (route.method || "미확인") + " " + route.path : "경로를 선택하세요";
   if (!route) {
     reviewContext = null;
     return;
@@ -519,7 +529,7 @@ function resetStrings() {
 }
 
 async function renderStrings() {
-  if (stringLoading || currentView !== "strings" || !sessionId) return;
+  if (stringLoading || currentView !== "strings" || !sessionId || savedView()) return;
   const sid = sessionId;
   const generation = ++stringGeneration;
   stringLoading = true;
@@ -568,7 +578,7 @@ function setView(view) {
   }
   closePreview();
   if (view === "strings" && sessionId) void renderStrings().catch(statusError);
-  if (view === "analysis") renderAnalysis();
+  if (view === "analysis" && !savedView()) renderAnalysis();
 }
 
 function changeSession(id) {
@@ -584,8 +594,11 @@ function changeSession(id) {
   stringAsset = null;
   resetStrings();
   el("workspace").hidden = true;
-  if (savedView() && currentView !== "routes") setView("routes");
-  for (const view of ["strings","analysis"]) el("views").querySelector('[data-view="' + view + '"]').hidden = savedView();
+  const archived = savedView();
+  el("live-strings").hidden = archived;
+  el("live-analysis").hidden = archived;
+  el("saved-strings-info").hidden = !archived;
+  el("saved-analysis-info").hidden = !archived;
 }
 
 async function refresh() {
@@ -596,10 +609,11 @@ async function refresh() {
     const [live, saved, projectList] = await Promise.all([load(api),reload(savedApi),reload(projectsApi)]);
     const projects = projectList.items ?? projectList;
     const sites = saved.items ?? saved;
-    if (projects.length) {
-      if (!projects.some(project => project.id === projectId)) projectId = projects[0].id;
+    if (!projectList.error) {
+      if (!projects.some(project => project.id === projectId)) projectId = projects[0]?.id || "";
       updateOptions("projects",projects.map(project => [project.id,project.name]),projectId);
     }
+    el("project-delete").disabled = deletingProject || !el("projects").value;
     const sessions = [...live, ...sites.map(site => ({
       id:"saved:" + site.id, site:site.id, project:site.project, origin:site.origin, state:"saved", revision:site.revision,
     }))].filter(item => (item.project || "legacy") === projectId);
@@ -609,6 +623,8 @@ async function refresh() {
     updateOptions("sessions",sessions.map(s => [s.id,s.origin + " · " + labels[s.state]]),sessionId);
     el("sessions").disabled = !sessions.length;
     el("empty").hidden = Boolean(selection);
+    el("empty-project").hidden = !!projectId;
+    el("empty-capture").hidden = !projectId;
     const captureStatus = selection
       ? labels[selection.state] + (savedView() ? " · 경로와 검토 근거" : " · 수집 " + selection.record_count + "건")
         + (selection.omitted ? " · 누락 " + selection.omitted + "건" : "")
@@ -625,7 +641,7 @@ async function refresh() {
     mapRevision = revision;
     el("workspace").hidden = false;
     renderTree();
-    if (currentView === "analysis") renderAnalysis();
+    if (currentView === "analysis" && !savedView()) renderAnalysis();
     if (currentView === "strings" && (stringOffset === 0 || nearStringEnd())) void renderStrings().catch(statusError);
     else if (currentView === "routes") void renderDetail().catch(statusError);
   } catch (error) {
@@ -652,9 +668,31 @@ el("project-form").addEventListener("submit",async event => {
   try {
     const created = await load(projectsApi,{name:input.value});
     input.value = "";
+    el("project-feedback").textContent = created.name + " 프로젝트를 만들었어요.";
     chooseProject(created.id);
   } catch (error) {
-    statusError(error);
+    el("project-feedback").textContent = error.message;
+  }
+});
+
+el("project-delete").addEventListener("click",async () => {
+  const project = el("projects").selectedOptions[0];
+  if (!project || deletingProject) return;
+  if (!window.confirm(project.text + " 프로젝트의 저장 지도, 검토 메모, 캡처 세션을 삭제할까요?")) return;
+  deletingProject = true;
+  el("project-delete").disabled = true;
+  try {
+    await load(projectsApi + "/" + encodeURIComponent(project.value),undefined,"DELETE");
+    el("project-feedback").textContent = project.text + " 프로젝트를 삭제했어요.";
+    if (projectId === project.value) {
+      const next = [...el("projects").options].find(item => item.value !== project.value);
+      chooseProject(next?.value || "");
+    }
+  } catch (error) {
+    el("project-feedback").textContent = error.message;
+  } finally {
+    deletingProject = false;
+    void refresh();
   }
 });
 

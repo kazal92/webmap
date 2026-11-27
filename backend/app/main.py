@@ -1,13 +1,13 @@
 import asyncio
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .browser import router as browser_router
 from .chrome_capture import CAPTURE_PREFIX, router as chrome_router
@@ -24,6 +24,8 @@ from .sync import Sync, digest, route_observation
 from .system_map import router as system_map_router
 from .url_filter import bind_target, parse_target
 
+LOCAL_HOST_HEADER = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
+WRITE_METHODS = {"POST", "PATCH", "DELETE"}
 
 class ProjectScope(BaseModel):
     origins: list[str] = Field(default_factory=list, max_length=256)
@@ -109,16 +111,16 @@ def create_app(config=None, *, automatic=True):
             return  # 전용 토큰과 Origin은 수신 라우터에서 검사한다.
         if request.method == "POST" and request.url.path.startswith(CAPTURE_PREFIX):
             return  # Chrome 전용 수집 라우터에서 확장 Origin과 등록 키를 검사한다.
-        if request.method in {"POST", "PATCH"} and request.headers.get(
+        if request.method in WRITE_METHODS and request.headers.get(
             "origin"
         ) not in (
             None,
             str(request.base_url).rstrip("/"),
         ):
             raise HTTPException(403)
-        expected = "review" if request.method == "PATCH" else "sync"
+        expected = "review" if request.method in {"PATCH", "DELETE"} else "sync"
         if (
-            request.method in {"POST", "PATCH"}
+            request.method in WRITE_METHODS
             and request.headers.get("x-webmap-action") != expected
         ):
             raise HTTPException(403)
@@ -130,12 +132,10 @@ def create_app(config=None, *, automatic=True):
         redoc_url=None,
         openapi_url=None,
     )
-    app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
-    )
-
     @app.middleware("http")
     async def local_api_cache(request, call_next):
+        if not LOCAL_HOST_HEADER.fullmatch(request.headers.get("host", "")):
+            return PlainTextResponse("Invalid host header", status_code=400)
         if selection and not projects and request.url.path == "/map":
             return RedirectResponse("/start")
         response = await call_next(request)
