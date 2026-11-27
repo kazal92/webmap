@@ -17,7 +17,8 @@
     <div class="detail-controls">
       <label for="projects">프로젝트 <select id="projects"></select></label>
       <button id="project-delete" type="button" disabled>프로젝트 삭제</button>
-      <label for="sessions">지도 선택 <select id="sessions"></select></label>
+      <label id="site-choice" hidden>사이트 <select id="sites"></select></label>
+      <span id="site-label" hidden></span>
     </div>
   </div>
   <form id="project-form" class="detail-controls">
@@ -33,20 +34,25 @@
   <section id="workspace" hidden>
     <nav aria-label="Chrome 지도 보기" class="views" id="views">
       <button type="button" data-view="routes" aria-pressed="true">경로 지도</button>
+      <button type="button" data-view="scripts" aria-pressed="false">JS 트리</button>
       <button type="button" data-view="strings" aria-pressed="false">JS 문자열</button>
-      <button type="button" data-view="analysis" aria-pressed="false">분석 범위</button>
     </nav>
     <div id="routes" class="view split">
-      <aside class="card">
+      <aside class="card" id="route-panel">
         <div class="panel-heading"><h2>경로</h2><span id="route-count"></span></div>
+        <div class="detail-controls path-views" aria-label="경로 보기">
+          <button id="path-tree-view" type="button" aria-pressed="true">트리</button>
+          <button id="path-graph-view" type="button" aria-pressed="false">그래프</button>
+        </div>
         <input id="route-query" type="search" placeholder="경로 또는 Method 검색" aria-label="경로 또는 Method 검색">
         <div class="detail-controls tree-controls">
-          <label><input id="show-js-routes" type="checkbox"> JS 참조도 보기</label>
           <button id="tree-expand" type="button">모두 펼치기</button>
           <button id="tree-collapse" type="button">모두 접기</button>
         </div>
         <div id="route-tree" class="scroll"></div>
+        <div id="route-graph" class="scroll" aria-label="경로 그래프" hidden></div>
       </aside>
+      <div id="route-divider" role="separator" aria-label="경로 패널 너비" aria-orientation="vertical" aria-controls="route-panel" aria-valuemin="22" aria-valuemax="66" aria-valuenow="34" tabindex="0"></div>
       <article class="card detail">
         <h2 id="route-title">경로를 선택하세요</h2>
         <div id="route-detail" hidden>
@@ -60,10 +66,8 @@
             <p id="saved-statuses"></p>
             <ul id="saved-positions"></ul>
           </section>
-          <div id="exchange" class="exchange">
-            <section><h3>요청</h3><pre id="request-raw"></pre></section>
-            <section><h3>응답</h3><pre id="response-raw"></pre></section>
-          </div>
+          <p id="exchange-empty" hidden></p>
+          <div id="exchange" class="exchange"></div>
           <section id="evidence" hidden>
             <h3>JS 근거</h3>
             <div id="evidence-list"></div>
@@ -84,13 +88,38 @@
         </div>
       </article>
     </div>
+    <div id="scripts" class="view js-split" hidden>
+      <aside class="card">
+        <h2>JS 파일 경로</h2>
+        <input id="js-query" type="search" placeholder="JS 경로 검색" aria-label="JS 경로 검색">
+        <div id="js-tree" class="scroll"></div>
+      </aside>
+      <article class="card detail">
+        <h2 id="js-title">JS 파일을 선택하세요</h2>
+        <p id="js-status"></p>
+        <div id="js-detail" hidden>
+          <div class="detail-controls">
+            <label>JS 요청 기록 <select id="js-requests"></select></label>
+            <button id="js-open-strings" type="button">문자열 보기</button>
+          </div>
+          <p id="js-location" hidden></p>
+          <div id="js-exchange" class="exchange"></div>
+          <h3>코드에서 발견된 경로</h3>
+          <div id="js-references"></div>
+          <details id="js-candidates" hidden>
+            <summary>민감정보 노출 후보</summary>
+            <div id="js-sensitive"></div>
+          </details>
+        </div>
+      </article>
+    </div>
     <div id="strings" class="view card" hidden>
       <div class="panel-heading"><h2>JS 문자열</h2><span id="string-count"></span></div>
-      <p id="saved-strings-info" hidden>문자열을 보려면 위 메뉴에서 JS 원문이 있는 캡처 세션을 선택하세요.</p>
+      <p id="saved-strings-info" hidden>보관 중인 JS 원문이 없습니다. 이 사이트를 캡처하면 문자열을 볼 수 있어요.</p>
       <div id="live-strings">
         <div class="filters">
           <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">
-          <button id="clear-string-asset" type="button" hidden>모든 파일 보기</button>
+          <select id="string-asset" aria-label="JS 파일"><option value="">모든 파일</option></select>
         </div>
         <div class="scroll" id="string-scroll" aria-label="JS 문자열 목록">
           <div id="string-list"></div>
@@ -105,23 +134,25 @@
         </section>
       </div>
     </div>
-    <div id="analysis" class="view card" hidden>
-      <div id="saved-analysis-info" hidden>
-        <h2>분석 범위</h2>
-        <p>경로 지도에서 경로를 누르면 저장된 JS 위치를 볼 수 있어요. 개별 청크의 분석 상태는 캡처 세션에서 확인하세요.</p>
-      </div>
-      <div id="live-analysis">
-        <h2>JS 청크</h2><div id="asset-list"></div>
-        <h2>동적 주소 미해결</h2><div id="unresolved-list"></div>
-        <h2>민감정보 노출 후보</h2><div id="sensitive-list"></div>
-      </div>
-    </div>
     <section class="card" id="source-preview" hidden>
       <div class="panel-heading"><h2 id="source-title">코드 위치</h2><button type="button" id="source-close">닫기</button></div>
       <pre id="source-code"></pre>
     </section>
   </section>
 </main>
+<template id="exchange-template">
+  <section>
+    <div class="panel-heading"><h3>요청</h3><button data-part="request-copy" type="button" disabled>복사</button></div>
+    <p data-part="request-meta" class="exchange-meta"></p>
+    <pre data-part="request-raw"></pre>
+  </section>
+  <section>
+    <div class="panel-heading"><h3>응답</h3><button data-part="response-copy" type="button" disabled>복사</button></div>
+    <p data-part="response-meta" class="exchange-meta"></p>
+    <pre data-part="response-raw"></pre>
+  </section>
+  <p data-part="copy-status" class="copy-status" role="status"></p>
+</template>
 <script src="/chrome-map.js"></script>
 </body>
 </html>

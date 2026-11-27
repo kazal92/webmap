@@ -21,18 +21,29 @@ button[aria-pressed=true]{background:var(--accent);color:var(--white);border-col
 #empty{border:1px dashed #a7bcb4;padding:18px;border-radius:8px}
 .views{margin:16px 0 12px}
 .card{min-width:0;background:var(--white);border:1px solid var(--line);border-radius:10px;padding:14px}
-.split{display:grid;grid-template-columns:minmax(270px,.8fr) minmax(0,1.9fr);gap:12px;align-items:start}
+.split{display:grid;grid-template-columns:minmax(0,var(--route-width,34%)) 12px minmax(0,1fr);align-items:start}
+.js-split{display:grid;grid-template-columns:minmax(0,var(--route-width,34%)) minmax(0,1fr);gap:12px;align-items:start}
+#route-divider{align-self:stretch;cursor:col-resize;touch-action:none;min-height:48px;position:relative}
+#route-divider::after{content:"";position:absolute;left:5px;top:0;bottom:0;width:2px;background:var(--line);border-radius:2px}
+#route-divider:hover::after,#route-divider:focus::after{background:var(--accent)}
+body.resizing-routes{cursor:col-resize;user-select:none}
 .exchange{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
 .exchange section{min-width:0}
+.exchange-meta,.copy-status,#exchange-empty,#js-status,#js-location{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.copy-status{grid-column:1/-1;margin:0}
+.copy-status:empty{display:none}
+.source-mark{background:#ffdf65;color:inherit}
 pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;font:13px/1.45 ui-monospace,monospace}
 .scroll{overflow:auto;max-height:61vh}
-#route-query{width:100%;margin-bottom:9px}
-#route-tree ul{list-style:none;margin:0;padding-left:10px}
-#route-tree>ul{padding-left:0}
-#route-tree li{padding-left:8px;border-left:1px solid var(--line);margin-bottom:3px}
-#route-tree>ul>li{border:0;padding-left:0}
+#route-query,#js-query{width:100%;margin-bottom:9px}
+:is(#route-tree,#js-tree) ul{list-style:none;margin:0;padding-left:10px}
+:is(#route-tree,#js-tree)>ul{padding-left:0}
+:is(#route-tree,#js-tree) li{padding-left:8px;border-left:1px solid var(--line);margin-bottom:3px}
+:is(#route-tree,#js-tree)>ul>li{border:0;padding-left:0}
+#js-tree summary{cursor:pointer;overflow-wrap:anywhere}
 .segment{font-weight:650;color:var(--muted);border-color:transparent;padding:3px 6px;background:transparent;text-align:left;overflow-wrap:anywhere}
 .tree-controls{margin-bottom:8px}
+.path-views{margin-bottom:8px}
 .tree-controls button{font-size:13px}
 .method-badge{display:inline-block;line-height:1.35;border:1px solid currentColor;border-radius:4px;padding:2px 5px;margin-right:3px;font:700 12px/1.3 ui-monospace,monospace;color:#54497a;background:#f0ebff}
 .method-badge[data-method="GET"]{color:#11614b;background:#e8f6ec}
@@ -43,7 +54,6 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 .path-button{width:100%;text-align:left;overflow-wrap:anywhere;background:#f9fbfa;border:1px solid transparent;padding:5px}
 .path-button[aria-current=true]{background:var(--soft);border-color:var(--accent)}
 .tag{display:inline-block;border-radius:3px;background:var(--blue-soft);color:var(--blue);padding:1px 4px;margin-left:4px;font-size:12px}
-.source-dot{display:inline-block;width:8px;height:8px;margin-left:7px;border-radius:50%;background:#a76608;vertical-align:middle}
 .row{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;padding:7px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .row button{overflow-wrap:anywhere;max-width:100%;text-align:left}
 .filters{margin-bottom:10px}
@@ -53,12 +63,27 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 #project-delete{color:#8e383d;border-color:#d6bdc0}
 #project-feedback:empty{display:none}
 #string-scroll{border:1px solid var(--line);min-height:8em}
+#string-asset,#sites{min-width:0;max-width:min(100%,320px)}
+#route-graph{padding:8px;border:1px solid var(--line);border-radius:6px;background:#f4f8f6}
+.graph-branch{display:flex;align-items:center;width:max-content}
+.graph-children{display:flex;flex-direction:column;list-style:none;padding:0 0 0 20px;margin:0;position:relative}
+.graph-children::before{content:"";position:absolute;top:50%;left:0;width:12px;border-top:1px solid #809a90}
+.graph-children>li{position:relative;display:flex;align-items:center;padding:5px 0 5px 10px}
+.graph-children>li::before{content:"";position:absolute;top:0;bottom:0;left:-8px;border-left:1px solid #809a90}
+.graph-children>li:first-child::before{top:50%}
+.graph-children>li:last-child::before{bottom:50%}
+.graph-children>li::after{content:"";position:absolute;left:-8px;top:50%;width:18px;border-top:1px solid #809a90}
+.graph-node{width:max-content;max-width:15rem;position:relative;border:1px solid #a8c1b8;border-radius:6px;padding:5px 8px;overflow-wrap:anywhere;background:var(--white);z-index:1}
+.graph-children>li>.graph-branch>.graph-node::before{content:"";position:absolute;top:calc(50% - 3px);left:-5px;border-left:4px solid #809a90;border-top:3px solid transparent;border-bottom:3px solid transparent}
+.graph-node.group{background:var(--blue-soft);color:var(--blue)}
+.graph-node[data-route]{text-align:left;color:var(--ink);background:#ecf8f1}
+.graph-node[aria-current=true]{outline:2px solid var(--accent);outline-offset:-2px}
 #string-end{height:1px}
 .string-line{display:block;min-width:100%;width:max-content;padding:2px 8px;text-align:left;border:0;border-radius:0;background:transparent;white-space:pre;font:13px/1.5 ui-monospace,monospace}
 .string-line:hover,.string-line[aria-current="true"]{background:var(--soft)}
-#evidence,#occurrences,#source-preview,#analysis h2:not(:first-child),#route-review{margin-top:16px}
+#evidence,#occurrences,#source-preview,#js-candidates,#route-review{margin-top:16px}
 #route-review label{display:block;margin:6px 0}
 #route-review textarea{display:block;width:100%;margin-bottom:8px;resize:vertical}
 #review-path{color:var(--muted);overflow-wrap:anywhere}
 [hidden]{display:none!important}
-@media(max-width:760px){.split,.exchange{grid-template-columns:1fr}.split aside .scroll{max-height:35vh}}
+@media(max-width:760px){.split,.js-split,.exchange{grid-template-columns:1fr}.split{gap:12px}#route-divider{display:none}:is(.split,.js-split) aside .scroll{max-height:35vh}}

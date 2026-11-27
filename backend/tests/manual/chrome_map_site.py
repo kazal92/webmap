@@ -64,7 +64,7 @@ export default function Shop() {
     <h1>상품 탐색 시험</h1>
     <button id="detail" onClick={() => import('./detail').then(mod => mod.openDetail(42))}>상세 보기</button>
     <button id="save" onClick={() => fetch('/api/items/42/detail', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label:'LOCAL_FIXTURE_POST'})
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label:'LOCAL_FIXTURE_POST 상품'})
     })}>저장</button>
     <button id="preview" onClick={() => fetch('/api/items/preview')}>미실행 미리보기</button>
     <button id="encoded" onClick={() => fetch('/api/items/상품 목록')}>한글 경로</button>
@@ -76,6 +76,7 @@ export default function Shop() {
     (app / "detail.js").write_text("""
 export function openDetail(id) {
   window.catalogMenu = ['/api/items/export', '/api/items/export'];
+  window.catalogReference = '/api/items/42/detail';
   window.catalogConfig = {apiKey:'SYNTHETIC_PRIVATE_314159'};
   return fetch(`/api/items/${id}/detail?view=full`);
 }

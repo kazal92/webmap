@@ -4,6 +4,7 @@ import hmac
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -17,8 +18,8 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .chrome_analysis import (
-    analyze_asset, catalog, find_references, parse_asset, request_fields, resource_type,
-    source_map_for,
+    analyze_asset, catalog, find_references, parse_asset, record_summary, request_fields,
+    resource_type, script_key, source_map_for,
 )
 from .chrome_store import DEFAULT_PROJECT, ChromeStore, ReviewConflict, archive_route, archive_site_id
 from .javascript import sha
@@ -164,7 +165,7 @@ class Capture:
             if resource_type(row) != "script":
                 continue
             body = row.response_body
-            key = (row.url, body.state, body.text)
+            key = script_key(row)
             if key in seen:
                 continue
             seen.add(key)
@@ -174,6 +175,17 @@ class Capture:
             }))
         return latest | {"assets": current_assets, "routes": self.route_index(rows, latest["references"]),
                          "revision": revision, "version": version}
+
+    def scripts(self):
+        with self.lock:
+            rows = tuple(self.records.values())
+        representatives = {}
+        scripts = []
+        for row in rows:
+            if resource_type(row) == "script":
+                asset = representatives.setdefault(script_key(row), str(row.id))
+                scripts.append({**record_summary(row), "asset": asset, "method": row.method})
+        return scripts
 
     def snapshot(self, *, budget=None):
         with self.analysis_lock:
@@ -193,7 +205,7 @@ class Capture:
                 if resource_type(row) == "map" and body.state == "available":
                     maps.setdefault(url, {})[body.text] = row
                 elif resource_type(row) == "script":
-                    key = (url, body.state, body.text)
+                    key = script_key(row)
                     _, documents = scripts.setdefault(key, (row, set()))
                     documents.add(urlsplit(row.document)._replace(query="", fragment="").geturl())
 
@@ -531,6 +543,7 @@ def router(token, config):
         analysis = session.current()
         return {
             "routes": list(analysis["routes"].values()), "assets": analysis["assets"],
+            "scripts": session.scripts(),
             "sensitive": analysis["sensitive"],
             "unresolved": [entry for entry in analysis["references"] if entry["kind"] == "DYNAMIC"],
         }
@@ -538,7 +551,11 @@ def router(token, config):
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}")
     def detail(sid: UUID, rid: UUID):
         row = record_for(existing(sid), rid)
-        return row.model_dump(mode="json") | {"fields": request_fields(row)}
+        try:
+            phrase = HTTPStatus(row.status).phrase
+        except ValueError:
+            phrase = ""
+        return row.model_dump(mode="json") | {"fields": request_fields(row), "status_phrase": phrase}
 
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}/references")
     def request_refs(sid: UUID, rid: UUID):
@@ -546,6 +563,14 @@ def router(token, config):
         row = record_for(session, rid)
         session.prefer(row)
         return find_references(row, session.current()["references"])
+
+    @api.get(VIEW_PREFIX + "/{sid}/scripts/{rid}/references")
+    def script_refs(sid: UUID, rid: UUID):
+        session = existing(sid)
+        if resource_type(record_for(session, rid)) != "script":
+            raise HTTPException(404)
+        analysis = session.current()
+        return [entry for entry in analysis["references"] if entry["asset"] == str(rid)]
 
     @api.get(VIEW_PREFIX + "/{sid}/routes/{route_id}/references")
     def route_refs(sid: UUID, route_id: str):
@@ -558,9 +583,7 @@ def router(token, config):
                 if entry["origin"] == session.scope and entry["path"] == route["path"]
                 and (entry["method"] is None or entry["method"] == route["method"])]
 
-    @api.post(VIEW_PREFIX + "/{sid}/strings")
-    def string_list(sid: UUID, search: StringQuery):
-        groups = existing(sid).current()["strings"]
+    def string_page(groups, search):
         found = []
         total = 0
         for group in groups:
@@ -583,6 +606,30 @@ def router(token, config):
                 found.append({**group, "positions": positions[:1], "count": len(positions)})
             total += 1
         return {"total": total, "items": found}
+
+    @api.post(VIEW_PREFIX + "/{sid}/strings")
+    def string_list(sid: UUID, search: StringQuery):
+        return string_page(existing(sid).current()["strings"], search)
+
+    @api.post(SAVED_PREFIX + "/{site}/strings")
+    def site_strings(site: str, search: StringQuery):
+        with sessions_lock:
+            prune()
+            linked = [session for session in sessions.values()
+                      if archive_site_id(session.scope, session.project) == site]
+        groups = {}
+        for session in linked:
+            for group in session.current()["strings"]:
+                if search.selected and group["id"] != search.selected:
+                    continue
+                if search.query.casefold() not in group["value"].casefold():
+                    continue
+                positions = [{**position, "session": str(session.id)} for position in group["positions"]
+                             if not search.asset or position["asset"] == str(search.asset)]
+                if positions:
+                    merged = groups.setdefault(group["id"], {**group, "positions": []})
+                    merged["positions"].extend(positions)
+        return string_page(groups.values(), search)
 
     @api.get(SAVED_PREFIX)
     def saved_sites():

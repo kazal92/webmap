@@ -104,7 +104,8 @@ def test_local_capture_and_js_reverse_search(tmp_path):
         def submit(row, headers=EXTENSION):
             return client.post(CAPTURE + sid + "/record", json=row, headers=headers)
 
-        source = r"""const notes = ['/api/items/export', '/api/items/export', '상품 목록', '\ud800'];
+        source = r"""const notes = ['🧪', '/api/items/export', '/api/items/export', '상품 목록', '\ud800'];
+const escaped = "local\x20chunk";
 const apiKey = 'SYNTHETIC_PRIVATE_314159';
 const client = axios.create({baseURL: '/api'});
 function detail(id) {
@@ -135,6 +136,7 @@ fetch(runtimeAddress);
         assert client.get(SESSIONS).json()[0]["record_count"] == 5
 
         inventory = client.get(base + "/map").raise_for_status().json()
+        assert {item["id"] for item in inventory["scripts"]} == {js["id"], unsupported["id"]}
         routes = {(item["method"], item["path"]): item for item in inventory["routes"]}
         assert routes["GET", "/api/items/preview"]["sources"] == ["CALL", "STRING"]
         assert not routes["GET", "/api/items/preview"]["records"]
@@ -169,9 +171,25 @@ fetch(runtimeAddress);
         group = filtered.raise_for_status().json()["items"][0]
         assert group["count"] == 2 and group["value"] == "/api/items/export"
         positions = client.post(base + "/strings", headers=ACTION, json={"selected": group["id"]}).json()
-        assert len(positions["items"][0]["positions"]) == 2
+        locations = positions["items"][0]["positions"]
+        assert len(locations) == 2 and locations[0]["range"] != locations[1]["range"]
 
-        source_map = record("/detail-chunk.js.map", text='{"version":3,"sources":["detail.ts"],"names":[],"mappings":"AAAA;AAAA;AAAA;AAAA;AAAA"}')
+        def raw_source(position):
+            left, right = position["range"]
+            return source.encode("utf-16-le")[2 * left:2 * right].decode("utf-16-le")
+
+        assert [raw_source(item) for item in locations] == ["/api/items/export"] * 2
+        escaped = client.post(base + "/strings", headers=ACTION, json={"query": "local chunk"}).json()["items"][0]
+        assert raw_source(escaped["positions"][0]) == r"local\x20chunk"
+        repeated = js | {"id": str(uuid4())}
+        assert submit(repeated).is_success
+        scripts = client.get(base + "/map").json()["scripts"]
+        assert next(item["asset"] for item in scripts if item["id"] == repeated["id"]) == js["id"]
+        script_refs = client.get(base + "/scripts/" + js["id"] + "/references").raise_for_status().json()
+        assert any(item["kind"] == "STRING" and item["path"] == "/api/items/export" for item in script_refs)
+        assert client.get(base + "/scripts/" + post["id"] + "/references").status_code == 404
+
+        source_map = record("/detail-chunk.js.map", text='{"version":3,"sources":["detail.ts"],"names":[],"mappings":"AAAA;AAAA;AAAA;AAAA;AAAA;AAAA"}')
         assert submit(source_map).is_success
         assert any(asset.get("map_status") == "CAPTURED_MAP" for asset in client.get(base + "/map").json()["assets"])
         assert next(item for item in refs(get) if item["match"] == "TEMPLATE")["original"]["file"] == "detail.ts"
@@ -464,3 +482,37 @@ def test_capture_connection_pause_and_automatic_resume(tmp_path):
         assert (ended["state"], ended["omitted"]) == ("user", 1)
         next_capture = post("start", start).raise_for_status().json()
         assert next_capture["id"] != sid and next_capture["site"] == first["site"]
+
+
+def test_site_strings_merge_sessions_and_keep_file_project_site_boundaries(tmp_path):
+    config = tmp_path / "capture.toml"
+    config.write_text("[server]\ndiscover_gori=true\n")
+    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as web:
+        def capture(origin, project="legacy"):
+            opened = web.post(CAPTURE + "start", headers=EXTENSION,
+                              json={"origin": origin, "project": project}).raise_for_status().json()
+            file_id = str(uuid4())
+            row = {"id": file_id, "url": origin + "/chunk.js", "document": origin + "/", "at": 1,
+                   "method": "GET", "resource": "Script", "status": 200, "request_body": {"state": "none"},
+                   "response_body": {"state": "available", "text": 'const a = "/fixture/shared";'}}
+            web.post(CAPTURE + opened["id"] + "/record", headers=EXTENSION, json=row).raise_for_status()
+            return opened, file_id
+
+        other = web.post("/api/v1/chrome/projects", headers=ACTION,
+                         json={"name": "별도 프로젝트"}).raise_for_status().json()["id"]
+        first, first_asset = capture(SITE)
+        second, second_asset = capture(SITE)
+        capture(SITE, other)
+        capture("http://localhost:4112")
+        search = SITES + "/" + first["site"] + "/strings"
+        assert web.post(search, json={}).status_code == 403
+        page = web.post(search, headers=ACTION, json={"query": "/fixture/shared"}).raise_for_status().json()
+        assert page["total"] == 1 and page["items"][0]["count"] == 2
+        selected = {"selected": page["items"][0]["id"]}
+        locations = web.post(search, headers=ACTION, json=selected).json()["items"][0]["positions"]
+        assert {(row["session"], row["asset"]) for row in locations} == {
+            (first["id"], first_asset), (second["id"], second_asset),
+        }
+        page = web.post(search, headers=ACTION, json=selected | {"asset": second_asset}).raise_for_status().json()
+        assert page["total"] == 1 and page["items"][0]["positions"][0]["session"] == second["id"]

@@ -120,7 +120,9 @@ function addString(path, value, dynamic=false) {
     stringsLimited=true;
     return;
   }
-  strings.push({value,dynamic,function:functionRef(path.getFunctionParent()),...location(path.node)});
+  const {start,end} = path.node;
+  const range = end - start > 2 ? [start + 1,end - 1] : [start,end];
+  strings.push({value,dynamic,range,function:functionRef(path.getFunctionParent()),...location(path.node)});
 }
 traverse(ast,{
   StringLiteral(path) { addString(path,path.node.value); },

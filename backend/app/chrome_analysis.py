@@ -174,7 +174,7 @@ def analyze_asset(row, documents, parsed):
         pos = position(item)
         strings.append({
             "value": value, "kind": "URL" if addresses else "TEXT", "dynamic": item["dynamic"],
-            "position": pos,
+            "position": {**pos, "range": item["range"]},
         })
         for address in sorted(addresses):
             if is_static_path(address[1]) or address[1].endswith((".js", ".mjs", ".cjs")):
@@ -249,6 +249,18 @@ def observed_route_path(row):
     return path
 
 
+def record_summary(row):
+    return {
+        "id": str(row.id), "status": row.status, "wire_status": row.wire_status,
+        "url": row.url, "failed": row.failed, "interrupted": row.interrupted, "at": row.at,
+    }
+
+
+def script_key(row):
+    body = row.response_body
+    return row.url, body.state, body.text
+
+
 def catalog(rows, references, scope):
     routes = {}
     for row in rows:
@@ -259,10 +271,7 @@ def catalog(rows, references, scope):
         group = routes.setdefault(key, {
             "path": path, "method": row.method, "records": [], "sources": set(),
         })
-        group["records"].append({
-            "id": str(row.id), "status": row.status, "wire_status": row.wire_status,
-            "url": row.url, "failed": row.failed, "interrupted": row.interrupted, "at": row.at,
-        })
+        group["records"].append(record_summary(row))
         group["sources"].add("HTTP")
     scope_refs = [ref for ref in references if ref["origin"] == scope and ref["path"]
                   and DYNAMIC not in ref["path"] and not is_static_path(ref["path"])]
