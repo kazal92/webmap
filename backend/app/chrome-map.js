@@ -31,6 +31,15 @@ let projectGeneration = 0;
 let projectId = new URLSearchParams(location.search).get("project") || localStorage.getItem("chrome-map-project") || "legacy";
 let currentView = "routes";
 let graphView = false;
+let routeGraph;
+let graphStorageKey = "";
+let graphSignature = "";
+let graphPositions = new Map();
+let movedGraphNodes = new Map();
+let graphFullscreenFallback = false;
+const graphDetailStorageKey = "chrome-map-graph-detail";
+const graphDetailMargin = 12;
+let graphDetailPlacement = readGraphDetailPlacement();
 let mapRevision = -1;
 let archiveRevision = null;
 let sessionData = {routes:[],assets:[],scripts:[],sensitive:[]};
@@ -189,6 +198,7 @@ function pickRoute(id) {
     closePreview();
     el("evidence-list").replaceChildren();
   }
+  if (graphView && currentView === "routes") setGraphDetail(true);
   updateSelection();
   void renderDetail().catch(statusError);
 }
@@ -196,10 +206,38 @@ function pickRoute(id) {
 function updateSelection() {
   el("route-panel").querySelectorAll("[data-route]").forEach(node =>
     node.setAttribute("aria-current", String(node.dataset.route === routeId)));
+  if (routeGraph && graphView) {
+    routeGraph.nodes(":selected").unselect();
+    routeGraph.nodes().filter(node => node.data("routeId") === routeId).select();
+  }
+}
+
+function isObservedRoute(route) {
+  return route.sources.includes("HTTP");
 }
 
 function routeVisible(route) {
-  return route.sources.includes("HTTP");
+  return isObservedRoute(route) || el("show-js-routes").checked;
+}
+
+function routeButton(parent, route, css) {
+  const node = button(parent,undefined,() => pickRoute(route.id),css);
+  node.dataset.route = route.id;
+  const badge = add(node,"span",route.method || "미확인","method-badge");
+  badge.dataset.method = route.method || "unknown";
+  node.append(" " + route.path);
+  if (isObservedRoute(route)) return;
+  node.dataset.jsOnly = "";
+  for (const source of route.sources) {
+    if (source === "STRING") {
+      const dot = add(node,"span",undefined,"source-dot");
+      dot.title = labels.STRING;
+      dot.setAttribute("role","img");
+      dot.setAttribute("aria-label",labels.STRING);
+    } else {
+      add(node,"span",labels[source],"tag");
+    }
+  }
 }
 
 function treeMode() {
@@ -221,28 +259,243 @@ function sortedChildren(branch) {
   ].sort((a,b) => collator.compare(a.name,b.name) || collator.compare(a.route?.method || "",b.route?.method || ""));
 }
 
-function renderGraph(root, hasRoutes) {
-  const output = document.createDocumentFragment();
-  function writeGraph(parent, name, branch) {
-    add(parent,"span",name,"graph-node group");
-    const list = add(parent,"ul",undefined,"graph-children");
+function graphData(root, hasRoutes) {
+  const nodes = [], edges = [];
+  function writeGraph(branch, id, label, parts) {
+    const level = parts.length;
+    nodes.push({id,label,level,kind:"group"});
     for (const item of sortedChildren(branch)) {
-      const row = add(add(list,"li"),"div",undefined,"graph-branch");
+      const target = JSON.stringify(item.child ? ["group",...parts,item.name] : ["route",item.route.path,item.route.method]);
+      edges.push({id:"edge:" + target,source:id,target});
       if (item.child) {
-        writeGraph(row,"/" + item.name,item.child);
-        continue;
+        writeGraph(item.child,target,"/" + item.name,[...parts,item.name]);
+      } else {
+        const route = item.route;
+        nodes.push({id:target,label:(route.method || "미확인") + " " + route.path,level:level + 1,
+          kind:isObservedRoute(route) ? "http" : "js",routeId:route.id});
       }
-      const route = item.route;
-      const node = button(row,undefined,() => pickRoute(route.id),"graph-node");
-      node.dataset.route = route.id;
-      const badge = add(node,"span",route.method || "미확인","method-badge");
-      badge.dataset.method = route.method || "unknown";
-      node.append(" " + route.path);
     }
   }
-  if (hasRoutes) writeGraph(add(output,"div",undefined,"graph-branch"),siteOrigin,root);
-  else add(output,"p","표시할 경로가 없습니다.");
-  el("route-graph").replaceChildren(output);
+  if (hasRoutes) writeGraph(root,"site",siteOrigin,[]);
+  return {nodes,edges};
+}
+
+const graphStyles = [
+  {selector:"node",style:{label:"data(label)",width:192,height:38,shape:"round-rectangle",
+    "background-color":"#eaf6ef","border-color":"#468168","border-width":1,color:"#1b272e",
+    "text-valign":"center","text-halign":"center","text-wrap":"ellipsis","text-max-width":178,"font-size":13}},
+  {selector:'node[kind="group"]',style:{"background-color":"#e9f0fa","border-color":"#6784ac"}},
+  {selector:'node[kind="js"]',style:{"background-color":"#fff1d1","border-color":"#a76608","border-style":"dashed"}},
+  {selector:"node:selected",style:{"border-color":"#116d54","border-width":3}},
+  {selector:"edge",style:{width:1.6,"line-color":"#779397","target-arrow-color":"#779397",
+    "target-arrow-shape":"triangle","curve-style":"bezier"}},
+];
+
+function loadGraphPositions(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || "[]");
+    return new Map(saved.filter(([id,position]) => typeof id === "string" &&
+      Number.isFinite(position?.x) && Number.isFinite(position?.y)));
+  } catch {
+    return new Map();
+  }
+}
+
+function fitGraph() {
+  if (!routeGraph?.nodes().length) return;
+  routeGraph.resize();
+  routeGraph.fit(32);
+  if (routeGraph.zoom() > 1.25) {
+    routeGraph.zoom(1.25);
+    routeGraph.center();
+  }
+}
+
+function renderGraph(root, hasRoutes) {
+  const ready = typeof cytoscape === "function" && typeof sitemapGraphPositions === "function";
+  el("graph-message").textContent = ready ? "표시할 경로가 없습니다." : "그래프 라이브러리를 불러올 수 없습니다. npm --prefix backend ci 실행 후 다시 열어 주세요.";
+  el("graph-message").hidden = ready && hasRoutes;
+  el("graph-legend").hidden = !el("show-js-routes").checked;
+  for (const id of ["graph-zoom-in","graph-zoom-out","graph-fit","graph-reset"]) el(id).disabled = !ready || !hasRoutes;
+  if (!ready) return;
+  const key = "chrome-map-graph-layout:" + projectId + ":" + siteId;
+  if (key !== graphStorageKey) {
+    routeGraph?.destroy();
+    routeGraph = cytoscape({container:el("route-graph"),style:graphStyles,selectionType:"single",
+      layout:{name:"preset",fit:false},minZoom:.005,maxZoom:2.5,boxSelectionEnabled:false});
+    graphStorageKey = key;
+    graphSignature = "";
+    movedGraphNodes = loadGraphPositions(key);
+    routeGraph.on("tap","node[routeId]",event => pickRoute(event.target.data("routeId")));
+    routeGraph.on("dragfree","node",event => {
+      const {x,y} = event.target.position();
+      movedGraphNodes.set(event.target.id(),{x,y});
+      localStorage.setItem(key,JSON.stringify([...movedGraphNodes]));
+    });
+  }
+
+  const data = graphData(root,hasRoutes);
+  const signature = JSON.stringify(data);
+  if (signature === graphSignature) return;
+  graphSignature = signature;
+  graphPositions = sitemapGraphPositions(data);
+  const wasEmpty = !routeGraph.nodes().length;
+  const ids = new Set([...data.nodes,...data.edges].map(item => item.id));
+  routeGraph.batch(() => {
+    routeGraph.remove(routeGraph.elements().filter(element => !ids.has(element.id())));
+    const occupied = routeGraph.nodes().map(node => node.position());
+    for (const node of data.nodes) {
+      const existing = routeGraph.getElementById(node.id);
+      if (existing.length) {
+        existing.data(node);
+        continue;
+      }
+      const pinned = movedGraphNodes.get(node.id);
+      const position = {...(pinned || graphPositions.get(node.id))};
+      if (!pinned) {
+        while (occupied.some(other => Math.abs(other.x - position.x) < 190 && Math.abs(other.y - position.y) < 40)) {
+          position.y += 64;
+        }
+      }
+      occupied.push(position);
+      routeGraph.add({group:"nodes",data:node,position,selectable:Boolean(node.routeId)});
+    }
+    for (const edge of data.edges) {
+      if (!routeGraph.getElementById(edge.id).length) routeGraph.add({group:"edges",data:edge,selectable:false});
+    }
+  });
+  if (wasEmpty && data.nodes.length) fitGraph();
+}
+
+function readGraphDetailPlacement() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(graphDetailStorageKey));
+    if (saved && [saved.x,saved.y,saved.width,saved.height].every(Number.isFinite)) return saved;
+  } catch {}
+  return null;
+}
+
+function graphDetailLimits() {
+  const right = Math.max(graphDetailMargin + 1,document.documentElement.clientWidth - graphDetailMargin);
+  const bottom = Math.max(graphDetailMargin + 1,innerHeight - graphDetailMargin);
+  return {right,bottom,width:right - graphDetailMargin,height:bottom - graphDetailMargin};
+}
+
+function fitGraphDetail(placement) {
+  const limits = graphDetailLimits();
+  const width = Math.min(limits.width,Math.max(280,placement?.width ?? 592));
+  const height = Math.min(limits.height,Math.max(200,placement?.height ?? Math.min(580,limits.height * .88)));
+  const preferredTop = Math.max(graphDetailMargin,el("routes").getBoundingClientRect().top + 8);
+  return {width,height,
+    x:Math.max(graphDetailMargin,Math.min(limits.right - width,placement?.x ?? limits.right - width)),
+    y:Math.max(graphDetailMargin,Math.min(limits.bottom - height,placement?.y ?? preferredTop))};
+}
+
+function positionGraphDetail() {
+  const panel = el("route-inspector");
+  if (!graphView || currentView !== "routes" || panel.hidden) return;
+  for (const [name,value] of Object.entries(fitGraphDetail(graphDetailPlacement))) {
+    panel.style.setProperty("--inspector-" + name,value + "px");
+  }
+}
+
+function setGraphDetail(open) {
+  el("route-inspector").hidden = graphView && !open;
+  el("graph-detail-close").hidden = !graphView;
+  el("graph-detail-resize").hidden = !graphView;
+  const header = el("graph-detail-header");
+  if (graphView) {
+    header.tabIndex = 0;
+    header.title = "드래그 또는 방향키로 상세창 이동";
+  } else {
+    header.removeAttribute("tabindex");
+    header.removeAttribute("title");
+  }
+  positionGraphDetail();
+}
+
+function changeGraphDetail(start, dx, dy, resize) {
+  if (resize) {
+    const {right,bottom} = graphDetailLimits();
+    graphDetailPlacement = {...start,width:Math.min(right - start.x,Math.max(280,start.width + dx)),
+      height:Math.min(bottom - start.y,Math.max(200,start.height + dy))};
+  } else {
+    graphDetailPlacement = fitGraphDetail({...start,x:start.x + dx,y:start.y + dy});
+  }
+  positionGraphDetail();
+}
+
+function saveGraphDetail() {
+  localStorage.setItem(graphDetailStorageKey,JSON.stringify(graphDetailPlacement));
+}
+
+function graphDetailHandle(id, resize) {
+  const handle = el(id);
+  let gesture;
+  handle.addEventListener("pointerdown",event => {
+    if (!graphView || !event.isPrimary || event.button !== 0 || !resize && event.target.closest("button")) return;
+    event.preventDefault();
+    handle.focus({preventScroll:true});
+    gesture = {id:event.pointerId,x:event.clientX,y:event.clientY,start:fitGraphDetail(graphDetailPlacement),moved:false};
+    handle.setPointerCapture(event.pointerId);
+  });
+  handle.addEventListener("pointermove",event => {
+    if (!gesture || gesture.id !== event.pointerId) return;
+    const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
+    if (dx === 0 && dy === 0 && !gesture.moved) return;
+    gesture.moved = true;
+    changeGraphDetail(gesture.start,dx,dy,resize);
+  });
+  handle.addEventListener("lostpointercapture",event => {
+    if (!gesture || gesture.id !== event.pointerId) return;
+    if (gesture.moved) saveGraphDetail();
+    gesture = null;
+  });
+  handle.addEventListener("keydown",event => {
+    if (!graphView || event.target !== handle) return;
+    const steps = {ArrowLeft:[-16,0],ArrowRight:[16,0],ArrowUp:[0,-16],ArrowDown:[0,16]};
+    const step = steps[event.key];
+    if (!step) return;
+    event.preventDefault();
+    changeGraphDetail(fitGraphDetail(graphDetailPlacement),...step,resize);
+    saveGraphDetail();
+  });
+}
+
+function syncGraphMode() {
+  document.body.classList.toggle("route-graph-wide",graphView && currentView === "routes");
+}
+
+function syncGraphFullscreen() {
+  const workspace = el("workspace");
+  const active = document.fullscreenElement === workspace || graphFullscreenFallback;
+  workspace.classList.toggle("graph-fullscreen-fallback",graphFullscreenFallback);
+  document.body.classList.toggle("graph-fullscreen-fallback",graphFullscreenFallback);
+  el("graph-fullscreen").textContent = active ? "전체화면 닫기" : "전체화면";
+  el("graph-fullscreen").setAttribute("aria-pressed",String(active));
+  requestAnimationFrame(positionGraphDetail);
+}
+
+async function leaveGraphFullscreen() {
+  graphFullscreenFallback = false;
+  if (document.fullscreenElement === el("workspace")) await document.exitFullscreen();
+  syncGraphFullscreen();
+}
+
+async function toggleGraphFullscreen() {
+  const workspace = el("workspace");
+  if (document.fullscreenElement === workspace || graphFullscreenFallback) {
+    await leaveGraphFullscreen();
+    return;
+  }
+  if (workspace.requestFullscreen) {
+    try {
+      await workspace.requestFullscreen();
+      return;
+    } catch {}
+  }
+  graphFullscreenFallback = true;
+  syncGraphFullscreen();
 }
 
 function renderTree() {
@@ -261,8 +514,10 @@ function renderTree() {
     branch.routes.push(route);
   }
   if (graphView) {
-    renderGraph(root,Boolean(routes.length));
-    updateSelection();
+    if (currentView === "routes") {
+      renderGraph(root,Boolean(routes.length));
+      updateSelection();
+    }
     return;
   }
   const output = document.createDocumentFragment();
@@ -289,11 +544,7 @@ function renderTree() {
         writeTree(contents, child, path);
         updateBranch();
       } else {
-        const node = button(line, undefined, () => pickRoute(route.id), "path-button");
-        node.dataset.route = route.id;
-        const badge = add(node,"span",route.method || "미확인","method-badge");
-        badge.dataset.method = route.method || "unknown";
-        node.append(" " + route.path);
+        routeButton(line,route,"path-button");
       }
     }
   }
@@ -309,7 +560,15 @@ function setPathView(graph) {
   el("path-graph-view").setAttribute("aria-pressed",String(graph));
   el("route-tree").hidden = graph;
   el("route-graph").hidden = !graph;
+  el("graph-controls").hidden = !graph;
+  if (!graph) {
+    el("graph-message").hidden = true;
+    void leaveGraphFullscreen().catch(statusError);
+  }
   el("tree-expand").hidden = el("tree-collapse").hidden = graph;
+  el("routes").classList.toggle("graph-mode",graph);
+  setGraphDetail(false);
+  syncGraphMode();
   renderTree();
 }
 
@@ -532,6 +791,7 @@ async function renderDetail() {
   el("route-title").textContent = route ? (route.method || "미확인") + " " + route.path : "경로를 선택하세요";
   if (!route) {
     reviewContext = null;
+    if (graphView) setGraphDetail(false);
     return;
   }
   if (!route.records.some(row => row.id === recordId)) recordId = route.records[0]?.id || "";
@@ -710,7 +970,7 @@ function renderJsReferences(entries, captured) {
   host.replaceChildren();
   if (!entries.length) add(host,"p","이 파일에서 확인한 경로가 없습니다.");
   const observed = new Map();
-  for (const route of sessionData.routes.filter(routeVisible)) {
+  for (const route of sessionData.routes.filter(isObservedRoute)) {
     if (!observed.has(route.path)) observed.set(route.path,[]);
     observed.get(route.path).push(route);
   }
@@ -857,13 +1117,19 @@ function setView(view) {
     node.setAttribute("aria-pressed", String(node.dataset.view === view));
     el(node.dataset.view).hidden = node.dataset.view !== view;
   }
+  syncGraphMode();
+  positionGraphDetail();
+  if (view !== "routes") void leaveGraphFullscreen().catch(statusError);
   closePreview();
   if (view === "strings" && stringOffset === 0) void renderStrings().catch(statusError);
   if (view === "scripts") {
     renderJsTree();
     void renderJsDetail().catch(statusError);
   }
-  if (view === "routes") void renderDetail().catch(statusError);
+  if (view === "routes") {
+    if (graphView) renderTree();
+    void renderDetail().catch(statusError);
+  }
 }
 
 function changeSite(id, origin = "") {
@@ -875,6 +1141,7 @@ function changeSite(id, origin = "") {
   mapRevision = -1;
   archiveRevision = null;
   routeId = "";
+  setGraphDetail(false);
   recordId = "";
   latestDetail = null;
   jsPath = jsRecord = "";
@@ -1071,7 +1338,38 @@ el("sites").addEventListener("change", () => {
 });
 el("path-tree-view").addEventListener("click",() => setPathView(false));
 el("path-graph-view").addEventListener("click",() => setPathView(true));
+el("graph-detail-close").addEventListener("click",() => setGraphDetail(false));
+graphDetailHandle("graph-detail-header",false);
+graphDetailHandle("graph-detail-resize",true);
+window.addEventListener("resize",positionGraphDetail);
+for (const [id,factor] of [["graph-zoom-out",.8],["graph-zoom-in",1.25]]) {
+  el(id).addEventListener("click",() => {
+    if (!routeGraph) return;
+    routeGraph.zoom({level:routeGraph.zoom() * factor,
+      renderedPosition:{x:routeGraph.width() / 2,y:routeGraph.height() / 2}});
+  });
+}
+el("graph-fit").addEventListener("click",fitGraph);
+el("graph-reset").addEventListener("click",() => {
+  if (!routeGraph) return;
+  movedGraphNodes.clear();
+  localStorage.removeItem(graphStorageKey);
+  routeGraph.nodes().positions(node => graphPositions.get(node.id()));
+  fitGraph();
+});
+el("graph-fullscreen").addEventListener("click",() => void toggleGraphFullscreen().catch(statusError));
+document.addEventListener("fullscreenchange",syncGraphFullscreen);
+document.addEventListener("keydown",event => {
+  if (event.key === "Escape" && graphFullscreenFallback) void leaveGraphFullscreen().catch(statusError);
+});
+new ResizeObserver(() => {
+  if (graphView && currentView === "routes") routeGraph?.resize();
+}).observe(el("route-graph"));
 el("route-query").addEventListener("input",renderTree);
+el("show-js-routes").addEventListener("change",() => {
+  renderTree();
+  void renderDetail().catch(statusError);
+});
 el("js-query").addEventListener("input",renderJsTree);
 el("js-requests").addEventListener("change",() => {
   jsRecord = el("js-requests").value;

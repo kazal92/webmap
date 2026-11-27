@@ -330,12 +330,107 @@ async function connect(url) {
     await waitFor(() => evaluate(dashboard,"document.querySelector('#review-result').textContent.includes('저장했습니다')"),"실시간 지도에서 메모 저장");
     await waitFor(() => evaluate(dashboard,"!document.querySelector('#evidence').hidden && document.querySelector('#evidence-list').textContent.includes('템플릿 일치') && document.querySelector('#evidence-list').textContent.includes('실제 요청 시작 위치')"),"JS 근거 기본 펼침");
     assert(await evaluate(dashboard,"!document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
+    await uiClick(dashboard,"#show-js-routes");
+    assert(await evaluate(dashboard,"[...document.querySelectorAll('#route-tree [data-js-only]')].some(node => node.textContent.includes('/api/items/export') && node.querySelector('[data-method=unknown]')?.textContent==='미확인' && node.querySelector('.source-dot')?.title==='문자열 참조')"));
+    await selectRoute(dashboard,"미확인 /api/items/export");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-title').textContent.includes('/api/items/export') && document.querySelector('#evidence-list').textContent.includes('문자열 참조')"),"JS에서 발견한 경로의 상세 근거");
+    assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden"));
+    await uiClick(dashboard,"#show-js-routes");
+    assert(await evaluate(dashboard,"document.querySelector('#route-detail').hidden && !document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
     await uiClick(dashboard,"#path-graph-view");
-    const graph = await evaluate(dashboard,"document.querySelector('#route-graph').innerText");
-    assert(graph.includes("POST /api/items/42/detail") && graph.includes("GET /api/items/42/detail") && !graph.includes("/api/items/export"));
-    await evaluate(dashboard,"[...document.querySelectorAll('#route-graph [data-route]')].find(el => el.textContent.startsWith('POST /api/items/42/detail')).click()");
-    assert(await evaluate(dashboard,"document.querySelector('#route-title').textContent.startsWith('POST /api/items/42/detail')"));
-    assert.equal(await evaluate(dashboard,"document.querySelector('#route-graph').innerText"),graph);
+    const graphLabels = () => evaluate(dashboard,"routeGraph.nodes().map(node=>node.data('label')).sort()");
+    const routeNode = "routeGraph.nodes().find(node=>node.data('label')==='POST /api/items/42/detail')";
+    const graph = await graphLabels();
+    assert(graph.includes("POST /api/items/42/detail") && graph.includes("GET /api/items/42/detail") && !graph.some(label=>label.includes("/api/items/export")));
+    assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && routeGraph.width()>innerWidth*.91 && routeGraph.height()>=345"));
+    await dashboard("Page.bringToFront");
+    await evaluate(dashboard,"document.querySelector('#route-graph').scrollIntoView({block:'center'});new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+    await evaluate(dashboard,"window.graphTouches=[];routeGraph.on('tap mousedown', event=>graphTouches.push({type:event.type,label:event.target.data?.('label'),position:event.renderedPosition}));void 0");
+    async function graphMouse(type, point, pressed = false) {
+      return dashboard("Input.dispatchMouseEvent",{type,...point,button:type==="mouseMoved" ? "none" : "left",
+        buttons:pressed ? 1 : 0,clickCount:type==="mouseMoved" ? 0 : 1});
+    }
+    const graphPoint = () => evaluate(dashboard,"(()=>{const p=" + routeNode + ".renderedPosition();const canvas=routeGraph.container();const rect=canvas.getBoundingClientRect();return {x:rect.left+canvas.clientLeft+p.x,y:rect.top+canvas.clientTop+p.y};})()");
+    const inspectorRect = () => evaluate(dashboard,"document.querySelector('#route-inspector').getBoundingClientRect().toJSON()");
+    const inspectorInside = () => evaluate(dashboard,"(()=>{const bounds=document.querySelector('#route-inspector').getBoundingClientRect();const close=document.querySelector('#graph-detail-close').getBoundingClientRect();return bounds.left>=0 && bounds.right<=document.documentElement.clientWidth && bounds.top>=0 && bounds.bottom<=innerHeight && close.width>0 && close.right<=bounds.right && close.bottom<=bounds.bottom;})()");
+    async function dragInspector(selector,dx,dy) {
+      const start = await evaluate(dashboard,"(()=>{const bounds=document.querySelector("+JSON.stringify(selector)+").getBoundingClientRect();return {x:bounds.left+Math.min(bounds.width/2,24),y:bounds.top+bounds.height/2};})()");
+      await graphMouse("mousePressed",start,true);
+      await graphMouse("mouseMoved",{x:start.x+dx/2,y:start.y+dy/2},true);
+      const end = {x:start.x+dx,y:start.y+dy};
+      await graphMouse("mouseMoved",end,true);
+      await graphMouse("mouseReleased",end);
+    }
+    const point = await graphPoint();
+    await graphMouse("mousePressed",point,true);
+    await graphMouse("mouseReleased",point);
+    await waitFor(() => evaluate(dashboard,"!document.querySelector('#route-inspector').hidden && document.querySelector('#route-title').textContent.startsWith('POST /api/items/42/detail')"),"그래프 박스를 눌렀을 때 상세 열림").catch(async error => {
+      const details = await evaluate(dashboard,"({screen:[innerWidth,innerHeight], events:graphTouches, element:document.elementFromPoint("+point.x+","+point.y+")?.outerHTML.slice(0,180)})");
+      throw new Error(error.message + " · " + JSON.stringify({point,details}));
+    });
+    assert.deepEqual(await graphLabels(),graph);
+    const initialInspector = await inspectorRect();
+    await dragInspector("#graph-detail-header",-64,0);
+    const movedInspector = await inspectorRect();
+    assert(movedInspector.x < initialInspector.x-45 && movedInspector.width === initialInspector.width);
+    await dragInspector("#graph-detail-resize",-54,-40);
+    const resizedInspector = await inspectorRect();
+    assert(resizedInspector.width < movedInspector.width-40 && resizedInspector.height < movedInspector.height-25);
+    assert(await inspectorInside());
+    await uiClick(dashboard,"#graph-detail-close");
+    assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && routeGraph.width()>innerWidth*.91"));
+    await uiClick(dashboard,"#show-js-routes");
+    assert(await evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('kind')==='js' && node.data('label').includes('/api/items/export'))"));
+    await uiClick(dashboard,"#show-js-routes");
+    assert.deepEqual(await graphLabels(),graph);
+    const edgePoint = () => evaluate(dashboard,routeNode + ".connectedEdges().first().targetEndpoint()");
+    const beforeEdge = await edgePoint();
+    const beforeDrag = await evaluate(dashboard,routeNode + ".position()");
+    const dragFrom = await graphPoint();
+    const dragTo = {x:dragFrom.x-56,y:dragFrom.y+58};
+    await graphMouse("mousePressed",dragFrom,true);
+    await graphMouse("mouseMoved",{x:dragFrom.x-22,y:dragFrom.y+20},true);
+    await graphMouse("mouseMoved",dragTo,true);
+    await graphMouse("mouseReleased",dragTo);
+    const moved = await waitFor(() => evaluate(dashboard,"(()=>{const node=" + routeNode + "; const saved=new Map(JSON.parse(localStorage.getItem(graphStorageKey)||'[]')); return saved.get(node.id());})()"),"박스를 드래그한 위치 저장");
+    assert(Math.hypot(moved.x-beforeDrag.x,moved.y-beforeDrag.y)>30);
+    assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden"));
+    const afterEdge = await edgePoint();
+    assert(Math.hypot(beforeEdge.x-afterEdge.x,beforeEdge.y-afterEdge.y)>20);
+    await evaluate(browserPage,"fetch('/api/items/graph-update').then(response=>response.text())");
+    await waitFor(() => evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('label')==='GET /api/items/graph-update')"),"새 HTTP 경로가 그래프에 추가");
+    assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
+    const oldPan = await evaluate(dashboard,"routeGraph.pan()");
+    const empty = await evaluate(dashboard,"(()=>{const rect=routeGraph.container().getBoundingClientRect();return {x:rect.left+12,y:rect.top+12};})()");
+    await graphMouse("mousePressed",empty,true);
+    await graphMouse("mouseMoved",{x:empty.x+17,y:empty.y+12},true);
+    await graphMouse("mouseMoved",{x:empty.x+35,y:empty.y+21},true);
+    await graphMouse("mouseReleased",{x:empty.x+35,y:empty.y+21});
+    assert.notDeepEqual(await evaluate(dashboard,"routeGraph.pan()"),oldPan);
+    const zoom = await evaluate(dashboard,"routeGraph.zoom()");
+    await uiClick(dashboard,"#graph-zoom-in");
+    assert(await evaluate(dashboard,"routeGraph.zoom()>" + zoom));
+    await uiClick(dashboard,"#graph-fit");
+    await uiClick(dashboard,"#graph-fullscreen");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#graph-fullscreen').getAttribute('aria-pressed')==='true' && (document.fullscreenElement?.id==='workspace' || document.querySelector('#workspace').classList.contains('graph-fullscreen-fallback'))"),"경로 그래프 전체화면 진입");
+    await evaluate(dashboard,"void " + routeNode + ".emit('tap')");
+    assert(await inspectorInside());
+    await uiClick(dashboard,"#graph-fullscreen");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#graph-fullscreen').getAttribute('aria-pressed')==='false'"),"경로 그래프 전체화면 닫기");
+    await dashboard("Page.reload");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree')?.textContent.includes('GET /api/items/graph-update')"),"새로고침 후 경로 표시");
+    await uiClick(dashboard,"#path-graph-view");
+    assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
+    await evaluate(dashboard,"void " + routeNode + ".emit('tap')");
+    assert.deepEqual(await inspectorRect(),resizedInspector);
+    await dashboard("Emulation.setDeviceMetricsOverride",{width:470,height:400,deviceScaleFactor:1,mobile:false});
+    await waitFor(inspectorInside,"좁은 화면에서 상세창과 닫기 버튼이 화면 안에 유지");
+    await dashboard("Emulation.clearDeviceMetricsOverride");
+    await waitFor(async () => (await inspectorRect()).width === resizedInspector.width,"화면 확대 후 저장된 상세창 크기 복원");
+    await uiClick(dashboard,"#graph-detail-close");
+    await uiClick(dashboard,"#graph-reset");
+    assert.notDeepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
+    assert(await evaluate(dashboard,"localStorage.getItem(graphStorageKey)===null"));
     await uiClick(dashboard,"#path-tree-view");
     await selectRoute(dashboard,"GET /api/items/42/detail");
     await uiClick(dashboard,'[data-branch="/api/items"]');
@@ -466,7 +561,7 @@ async function connect(url) {
       delayedChunk:true, queuedChunks:33, httpDuringAnalysis:true, sameSessionResume:true, project:selectedProject.name,
       connectionKeyVerified:true, liveSavedCount:true, pauseAndResume:true, continuedSavedProject:true,
       siteMapMerged:true, configurablePanelWidths:true, routeGraphSelection:true, stringFileFilter:true, copiedHttpMessages:true,
-      jsTreeRecords:true, observedRouteFromJs:true, exactStringHighlights:true,
+      jsTreeRecords:true, observedRouteFromJs:true, exactStringHighlights:true, jsReferenceFilter:true,
       observedOnlyTree:true, collapsePreserved:true,
       getPost:true, redirect:true, cache:true, wire304AndBrowser200:true, encodedPath:true,
       interruptedAfterStop:true, requestResponse:true, initiator:true, template:true,

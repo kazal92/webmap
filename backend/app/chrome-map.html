@@ -46,15 +46,28 @@
         </div>
         <input id="route-query" type="search" placeholder="경로 또는 Method 검색" aria-label="경로 또는 Method 검색">
         <div class="detail-controls tree-controls">
+          <label><input id="show-js-routes" type="checkbox"> JS 참조도 보기</label>
           <button id="tree-expand" type="button">모두 펼치기</button>
           <button id="tree-collapse" type="button">모두 접기</button>
         </div>
         <div id="route-tree" class="scroll"></div>
-        <div id="route-graph" class="scroll" aria-label="경로 그래프" hidden></div>
+        <div id="graph-controls" class="detail-controls graph-controls" aria-label="그래프 조작" hidden>
+          <button id="graph-zoom-out" type="button" aria-label="축소">−</button>
+          <button id="graph-zoom-in" type="button" aria-label="확대">+</button>
+          <button id="graph-fit" type="button">전체 맞춤</button>
+          <button id="graph-reset" type="button">배치 초기화</button>
+          <button id="graph-fullscreen" type="button" aria-pressed="false">전체화면</button>
+          <span id="graph-legend" class="graph-legend" hidden>노란색 · JS 참조만</span>
+        </div>
+        <p id="graph-message" role="status" hidden></p>
+        <div id="route-graph" aria-label="경로 그래프" hidden></div>
       </aside>
       <div id="route-divider" role="separator" aria-label="경로 패널 너비" aria-orientation="vertical" aria-controls="route-panel" aria-valuemin="22" aria-valuemax="66" aria-valuenow="34" tabindex="0"></div>
-      <article class="card detail">
-        <h2 id="route-title">경로를 선택하세요</h2>
+      <article class="card detail" id="route-inspector">
+        <div id="graph-detail-header">
+          <h2 id="route-title">경로를 선택하세요</h2>
+          <button id="graph-detail-close" type="button" aria-label="경로 상세 닫기" hidden>상세 닫기</button>
+        </div>
         <div id="route-detail" hidden>
           <div class="detail-controls" id="live-controls">
             <label>HTTP 기록 <select id="requests"></select></label>
@@ -86,6 +99,7 @@
             <p id="review-result" role="status"></p>
           </form>
         </div>
+        <button id="graph-detail-resize" type="button" aria-label="상세창 크기 조절" title="드래그 또는 방향키로 크기 조절" hidden></button>
       </article>
     </div>
     <div id="scripts" class="view js-split" hidden>
@@ -153,6 +167,8 @@
   </section>
   <p data-part="copy-status" class="copy-status" role="status"></p>
 </template>
-<script src="/chrome-map.js"></script>
+<script src="/map/cytoscape.js" defer></script>
+<script src="/map/sitemap.js" defer></script>
+<script src="/chrome-map.js" defer></script>
 </body>
 </html>
