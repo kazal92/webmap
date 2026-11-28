@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -161,13 +163,19 @@ export async function GET(request, {params}) {
     return next_cli, env
 
 
-def stop(process):
+def stop(process, *, process_group=False):
     if process.poll() is None:
-        process.terminate()
+        if process_group:
+            os.killpg(process.pid, signal.SIGINT)
+        else:
+            process.terminate()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        process.kill()
+        if process_group:
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
         process.wait()
 
 
@@ -203,19 +211,23 @@ def run(folder, args):
     base = f"http://127.0.0.1:{app_port}"
     site = f"http://127.0.0.1:{site_port}"
     config = folder / "chat.toml"
-    config.write_text(f"[server]\nport={app_port}\ndiscover_gori=true\n")
+    config.write_text("[server]\nport=8765\n[[projects]]\nid='old-unconfigured-project'\n")
 
     with ExitStack() as stack:
-        def launch(name, cmd, *, cwd=folder, child_env=env):
+        def launch(name, cmd, *, child_env=env, process_group=False):
             log = folder / (name + ".log")
             with log.open("w") as output:
-                proc = subprocess.Popen(cmd, cwd=cwd, env=child_env, stdout=output, stderr=subprocess.STDOUT)
-            stack.callback(stop, proc)
+                proc = subprocess.Popen(cmd, cwd=folder, env=child_env, stdout=output, stderr=subprocess.STDOUT,
+                                        start_new_session=process_group)
+            stack.callback(stop, proc, process_group=process_group)
             return proc, log
 
-        app_cmd = [sys.executable, "-m", "backend.app"]
-        app_env = {**env, "WEBMAP_CONFIG": str(config), "WEBMAP_CHROME_PROJECTS": str(folder / "projects")}
-        webapp = launch("dashboard", app_cmd, cwd=ROOT, child_env=app_env)
+        app_cmd = [sys.executable, str(ROOT / "start.py"), "--no-browser", "--port", str(app_port)]
+        app_path = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if not shutil.which("gori", path=entry))
+        assert shutil.which("gori", path=app_path) is None
+        app_env = {**env, "PATH": app_path, "WEBMAP_CONFIG": str(config),
+                   "WEBMAP_CHROME_PROJECTS": str(folder / "projects")}
+        webapp = launch("dashboard", app_cmd, child_env=app_env, process_group=True)
         next_server = launch("next", ["node", str(next_cli), "start", "--hostname", "127.0.0.1", "--port", str(site_port)])
         other = launch("outside", [sys.executable, "-m", "http.server", str(other_port), "--bind", "127.0.0.1"])
         extension = ROOT / "chrome-capture-extension"
@@ -227,6 +239,8 @@ def run(folder, args):
                                     f"--disable-extensions-except={extension}",
                                     f"--load-extension={extension}", "about:blank"])
         wait_for(base + "/chrome-map", *webapp)
+        reused = subprocess.run(app_cmd, cwd=folder, env=app_env, check=True, capture_output=True, text=True, timeout=10)
+        assert base + "/chrome-map" in reused.stdout
         wait_for(site, *next_server)
         wait_for(f"http://127.0.0.1:{other_port}/", *other)
         debug = chrome_debug_url(profile, *chrome)
@@ -242,8 +256,8 @@ def run(folder, args):
                               ("SYNTHETIC_PRIVATE_314159",)).fetchone()
             assert db.execute("SELECT 1 FROM chrome_records WHERE instr(message, ?) > 0 LIMIT 1",
                               ("ARCHIVED_HTTP_LABEL",)).fetchone()
-        stop(webapp[0])
-        restarted = launch("dashboard-restart", app_cmd, cwd=ROOT, child_env=app_env)
+        stop(webapp[0], process_group=True)
+        restarted = launch("dashboard-restart", app_cmd, child_env=app_env, process_group=True)
         wait_for(base + "/chrome-map", *restarted)
         subprocess.run(["node", str(HERE / "chrome_map_browser.cjs"), base, site, debug,
                         f"http://127.0.0.1:{other_port}/", "restore"], check=True, timeout=50)

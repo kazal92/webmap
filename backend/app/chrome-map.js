@@ -4,6 +4,7 @@ const el = id => document.getElementById(id);
 const api = "/api/v1/chrome/sessions";
 const savedApi = "/api/v1/chrome/sites";
 const projectsApi = "/api/v1/chrome/projects";
+const settingsApi = "/api/v1/chrome/settings";
 const pageSize = 80;
 const collator = new Intl.Collator("ko", {numeric:true});
 const labels = {
@@ -34,7 +35,6 @@ let routeGraph;
 let graphStorageKey = "";
 let graphSignature = "";
 let graphLayoutData;
-let graphScope = "";
 let graphTraceActive = false;
 let graphLayoutContext = null;
 let graphNarrowed = false;
@@ -211,7 +211,7 @@ function renderPosition(parent, item, title, select = showPosition) {
 function selectedRoute() {
   const graph = currentView === "graph";
   return sessionData.routes.find(route => route.id === routeId && routeVisible(route) &&
-    (!graph || matchesRoute(route,searchQuery("graph-query"),graphScope)));
+    (!graph || matchesRoute(route,searchQuery("graph-query"))));
 }
 
 function pickRoute(id) {
@@ -267,9 +267,8 @@ function searchQuery(id) {
   return el(id).value.trim().toLocaleLowerCase();
 }
 
-function matchesRoute(route, query, scope = "") {
-  return (!scope || route.path === scope || route.path.startsWith(scope + "/")) &&
-    (!query || ((route.method || "미확인") + " " + route.path).toLocaleLowerCase().includes(query));
+function matchesRoute(route, query) {
+  return !query || ((route.method || "미확인") + " " + route.path).toLocaleLowerCase().includes(query);
 }
 
 function routeButton(parent, route, css) {
@@ -315,10 +314,10 @@ function sortedChildren(branch) {
   ].sort((a,b) => collator.compare(a.name,b.name) || collator.compare(a.route?.method || "",b.route?.method || ""));
 }
 
-function routeHierarchy(routes, levels = 0) {
+function routeHierarchy(routes) {
   const root = {branches:new Map(),routes:[]};
   for (const route of routes) {
-    const parts = route.path.split("/").slice(levels + 1,25);
+    const parts = route.path.split("/").slice(1,25);
     let branch = root;
     for (const part of parts.slice(0,-1)) {
       if (!branch.branches.has(part)) branch.branches.set(part,{branches:new Map(),routes:[]});
@@ -329,13 +328,12 @@ function routeHierarchy(routes, levels = 0) {
   return root;
 }
 
-function graphData(routes, scope) {
+function graphData(routes) {
   const nodes = [], edges = [];
-  const scopeParts = scope ? scope.split("/").slice(1) : [];
-  const root = routeHierarchy(routes,scopeParts.length);
+  const root = routeHierarchy(routes);
   function writeGraph(branch, id, label, parts) {
-    const level = parts.length - scopeParts.length;
-    nodes.push({id,label,level,kind:"group",scope:parts.length ? "/" + parts.join("/") : ""});
+    const level = parts.length;
+    nodes.push({id,label,level,kind:"group",filterPath:parts.length ? "/" + parts.join("/") : ""});
     for (const item of sortedChildren(branch)) {
       const target = JSON.stringify(item.child ? ["group",...parts,item.name] : ["route",item.route.path,item.route.method]);
       edges.push({id:JSON.stringify(["edge",id,target]),source:id,target});
@@ -348,10 +346,7 @@ function graphData(routes, scope) {
       }
     }
   }
-  if (routes.length) {
-    const rootId = scope ? JSON.stringify(["group",...scopeParts]) : "site";
-    writeGraph(root,rootId,scope || siteOrigin,scopeParts);
-  }
+  if (routes.length) writeGraph(root,"site",siteOrigin,[]);
   return {nodes,edges};
 }
 
@@ -452,39 +447,34 @@ function sortGraph(direction) {
   fitGraph();
 }
 
-function renderGraphScope() {
-  const host = el("graph-scope");
-  host.replaceChildren();
-  const segments = graphScope ? graphScope.split("/").slice(1) : [];
-  if (segments.length || searchQuery("graph-query")) button(host,"전체",() => setGraphScope(""));
-  else add(host,"span","전체").setAttribute("aria-current","page");
-  let scope = "";
-  for (const [index,segment] of segments.entries()) {
-    scope += "/" + segment;
-    const target = scope;
-    add(host,"span","›").setAttribute("aria-hidden","true");
-    if (index === segments.length - 1) add(host,"span","/" + segment).setAttribute("aria-current","page");
-    else button(host,"/" + segment,() => setGraphScope(target));
+function sitemapGraphPositions({nodes,edges}, direction = "horizontal") {
+  const vertical = direction === "vertical";
+  const children = new Map(nodes.map(node => [node.id,[]]));
+  const parents = new Set();
+  for (const {source,target} of edges) {
+    children.get(source).push(target);
+    parents.add(target);
   }
-}
+  const siblings = new Map();
+  const spacing = vertical ? 224 : 64;
+  let leaf = 0;
+  function place(id) {
+    const branches = children.get(id).map(place);
+    const offset = branches.length ? (branches[0] + branches.at(-1)) / 2 : leaf++ * spacing;
+    siblings.set(id,offset);
+    return offset;
+  }
+  for (const {id} of nodes) if (!parents.has(id)) place(id);
 
-function setGraphScope(scope) {
-  if (!scope) el("graph-query").value = "";
-  graphScope = scope;
-  clearGraphTrace();
-  setGraphDetail(false);
-  closePreview();
-  renderGraphScope();
-  renderGraph();
-  void renderDetail().catch(statusError);
+  return new Map(nodes.map(({id,level}) => [id,vertical ? {x:siblings.get(id),y:level * 96} : {x:level * 240,y:siblings.get(id)}]));
 }
 
 function renderGraph() {
   const query = searchQuery("graph-query");
   const showJs = el("show-js-routes").checked;
-  const routes = sessionData.routes.filter(route => routeVisible(route) && matchesRoute(route,query,graphScope));
+  const routes = sessionData.routes.filter(route => routeVisible(route) && matchesRoute(route,query));
   const hasRoutes = routes.length > 0;
-  const ready = typeof cytoscape === "function" && typeof sitemapGraphPositions === "function";
+  const ready = typeof cytoscape === "function";
   el("graph-message").textContent = ready ? "표시할 경로가 없습니다." : "그래프 라이브러리를 불러올 수 없습니다. npm --prefix backend ci 실행 후 다시 열어 주세요.";
   el("graph-message").hidden = ready && hasRoutes;
   el("graph-legend").hidden = !showJs;
@@ -502,7 +492,11 @@ function renderGraph() {
     graphDirection = fullGraphDirection;
     movedGraphNodes = loadGraphPositions(graphPositionsKey());
     routeGraph.on("tap","node[routeId]",event => pickRoute(event.target.data("routeId")));
-    routeGraph.on("tap",'node[kind="group"]',event => setGraphScope(event.target.data("scope")));
+    routeGraph.on("tap",'node[kind="group"]',event => {
+      const input = el("graph-query");
+      input.value = event.target.data("filterPath");
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+    });
     routeGraph.on("tap",event => {
       if (event.target !== routeGraph) return;
       clearGraphTrace();
@@ -516,12 +510,12 @@ function renderGraph() {
     });
   }
 
-  const data = graphData(routes,graphScope);
+  const data = graphData(routes);
   const signature = JSON.stringify(data);
-  const context = JSON.stringify([graphScope,query,showJs]);
+  const context = JSON.stringify([query,showJs]);
   const reflow = context !== graphLayoutContext;
   if (!reflow && signature === graphSignature) return;
-  const narrowed = Boolean(graphScope || query);
+  const narrowed = Boolean(query);
   if (graphNarrowed && !narrowed) {
     graphDirection = fullGraphDirection;
     movedGraphNodes = loadGraphPositions(graphPositionsKey());
@@ -1519,7 +1513,6 @@ function setView(view) {
       el(view).append(inspector);
       setGraphDetail(false);
     }
-    if (view === "graph") renderGraphScope();
     renderRouteView();
     if (view === "graph") {
       routeGraph?.resize();
@@ -1539,10 +1532,8 @@ function changeSite(id, origin = "") {
   mapRevision = -1;
   archiveRevision = null;
   routeId = "";
-  graphScope = "";
   graphTraceActive = false;
   el("graph-query").value = "";
-  renderGraphScope();
   setGraphDetail(false);
   recordId = "";
   latestDetail = null;
@@ -1725,14 +1716,16 @@ function chooseProject(id) {
 
 const createProjectDialog = el("project-create-dialog");
 const deleteProjectDialog = el("project-delete-dialog");
+const settingsDialog = el("settings-dialog");
 let projectToDelete = null;
 
-function setProjectDialogBusy(dialog, busy) {
+function setDialogBusy(dialog, busy) {
   dialog.setAttribute("aria-busy",String(busy));
   for (const control of dialog.querySelectorAll("button,input")) control.disabled = busy;
 }
 
-for (const [dialog,cancel] of [[createProjectDialog,"project-create-cancel"],[deleteProjectDialog,"project-delete-cancel"]]) {
+for (const [dialog,cancel] of [[createProjectDialog,"project-create-cancel"],
+  [deleteProjectDialog,"project-delete-cancel"],[settingsDialog,"settings-close"]]) {
   el(cancel).addEventListener("click",() => dialog.close());
   dialog.addEventListener("cancel",event => {
     if (dialog.getAttribute("aria-busy") === "true") event.preventDefault();
@@ -1754,7 +1747,7 @@ el("project-form").addEventListener("submit",async event => {
   if (!createProjectDialog.open || createProjectDialog.getAttribute("aria-busy") === "true") return;
   const name = el("project-name").value;
   el("project-create-error").textContent = "";
-  setProjectDialogBusy(createProjectDialog,true);
+  setDialogBusy(createProjectDialog,true);
   try {
     const created = await load(projectsApi,{name});
     createProjectDialog.close();
@@ -1763,7 +1756,7 @@ el("project-form").addEventListener("submit",async event => {
   } catch (error) {
     el("project-create-error").textContent = error.message;
   } finally {
-    setProjectDialogBusy(createProjectDialog,false);
+    setDialogBusy(createProjectDialog,false);
     if (createProjectDialog.open) el("project-name").focus();
   }
 });
@@ -1787,7 +1780,7 @@ el("project-delete-form").addEventListener("submit",async event => {
   deletingProject = true;
   el("project-delete").disabled = true;
   el("project-delete-error").textContent = "";
-  setProjectDialogBusy(deleteProjectDialog,true);
+  setDialogBusy(deleteProjectDialog,true);
   try {
     await load(projectsApi + "/" + encodeURIComponent(project.id),undefined,"DELETE");
     deleteProjectDialog.close();
@@ -1800,11 +1793,80 @@ el("project-delete-form").addEventListener("submit",async event => {
     el("project-delete-error").textContent = error.message;
   } finally {
     deletingProject = false;
-    setProjectDialogBusy(deleteProjectDialog,false);
+    setDialogBusy(deleteProjectDialog,false);
     if (deleteProjectDialog.open) el("project-delete-cancel").focus();
     void refresh();
   }
 });
+
+function settingsMessage(text, error = false) {
+  const message = el("settings-message");
+  message.textContent = text;
+  message.dataset.error = String(error);
+}
+
+function displayCurrentKey(key = "") {
+  const output = el("settings-current-key");
+  output.textContent = key;
+  output.hidden = !key;
+}
+
+function showSettings(settings) {
+  el("settings-host").textContent = settings.host;
+  el("settings-port").textContent = settings.port;
+  el("settings-config").textContent = settings.config_file;
+  el("settings-file").textContent = settings.settings_file;
+  el("settings-key-state").textContent = settings.browser_key_override ? "환경 변수로 지정됨" :
+    settings.browser_key_set ? "설정됨" : "비어 있음";
+  displayCurrentKey(settings.browser_token);
+  el("settings-info").hidden = false;
+  el("settings-key-controls").hidden = settings.browser_key_override;
+  el("settings-save").hidden = settings.browser_key_override;
+  el("settings-clear").hidden = settings.browser_key_override || !settings.browser_key_set;
+}
+
+el("settings-open").addEventListener("click",async () => {
+  el("settings-form").reset();
+  displayCurrentKey();
+  for (const id of ["settings-info","settings-key-controls","settings-save","settings-clear"]) el(id).hidden = true;
+  settingsMessage("설정 불러오는 중…");
+  settingsDialog.showModal();
+  setDialogBusy(settingsDialog,true);
+  try {
+    showSettings(await load(settingsApi));
+    settingsMessage("");
+  } catch (error) {
+    settingsMessage(error.message,true);
+  } finally {
+    setDialogBusy(settingsDialog,false);
+    el("settings-close").focus();
+  }
+});
+settingsDialog.addEventListener("close",() => {
+  displayCurrentKey();
+  el("settings-key").value = "";
+});
+
+async function updateBrowserKey(key) {
+  if (!settingsDialog.open || settingsDialog.getAttribute("aria-busy") === "true") return;
+  setDialogBusy(settingsDialog,true);
+  settingsMessage("");
+  try {
+    showSettings(await load(settingsApi,{browser_token:key}));
+    el("settings-key").value = "";
+    settingsMessage(key ? "키를 저장했어요. 확장에서 새 키로 연결하세요." : "키를 비웠어요. 확장에서 빈칸으로 연결하세요.");
+  } catch (error) {
+    settingsMessage(error.message,true);
+  } finally {
+    setDialogBusy(settingsDialog,false);
+  }
+}
+
+el("settings-form").addEventListener("submit",event => {
+  event.preventDefault();
+  void updateBrowserKey(el("settings-key").value);
+});
+el("settings-clear").addEventListener("click",() => void updateBrowserKey(""));
 
 el("sites").addEventListener("change", () => {
   const option = el("sites").selectedOptions[0];
@@ -1846,7 +1908,6 @@ new ResizeObserver(() => {
 }).observe(el("route-graph"));
 el("route-query").addEventListener("input",renderTree);
 el("graph-query").addEventListener("input",() => {
-  renderGraphScope();
   renderGraph();
   void renderDetail().catch(statusError);
 });

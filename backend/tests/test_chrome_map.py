@@ -13,7 +13,9 @@ from app.chrome_analysis import find_references, path_template_matches
 from app.chrome_capture import Capture, Record
 from app.chrome_projects import ChromeProjects
 from app.chrome_store import ChromeStore, archive_route, archive_site_id
+from app.launcher_config import options
 from app.main import create_app
+from app.settings import config_location, listen_host
 
 CAPTURE = "/api/v1/chrome/capture/"
 SESSIONS = "/api/v1/chrome/sessions"
@@ -25,6 +27,7 @@ EXTENSION = {
     "X-Webmap-Browser-Key": "",
 }
 ACTION = {"X-Webmap-Action": "sync"}
+SETTINGS = "/api/v1/chrome/settings"
 
 
 @pytest.fixture(autouse=True)
@@ -88,10 +91,112 @@ def test_extension_network_event_capture():
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
+def test_chrome_only_app_keeps_saved_launcher_settings(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text('[server]\nport=8765\nbrowser_token="toml-key"\n[[projects]]\nid="old-project"\n')
+    config.with_suffix(".launcher.json").write_text(json.dumps({
+        "port": 47206, "browser_token": "saved-key", "gori_executable": "/missing/gori", "interval": 30,
+    }))
+    assert options(config, 8765) == {"port": 47206, "browser_token": "saved-key"}
+    url = "http://127.0.0.1:47206"
+    app = create_app(config)
+    with TestClient(app, base_url=url, client=("127.0.0.1", 50000)) as client:
+        home = client.get("/", follow_redirects=False)
+        assert home.status_code == 307
+        assert home.headers["location"] == "/chrome-map"
+        page = client.get(home.headers["location"]).raise_for_status()
+        assert "default-src 'self'" in page.headers["content-security-policy"]
+        assert "/chrome-map/cytoscape.js" in page.text
+        assert client.get("/chrome-map/cytoscape.js").raise_for_status().content
+        assert client.get("/api/v1/launcher/status").json()["mode"] == "chrome"
+        for path in ("/start", "/map", "/browser", "/javascript", "/correlations", "/test-results",
+                     "/api/v1/gori/projects", "/api/v1/projects", "/api/v1/launcher/settings"):
+            assert client.get(path).status_code == 404, path
+        assert client.get("/chrome-map", headers={"Host": "foreign.invalid"}).status_code == 400
+        assert client.post(CAPTURE + "connect", headers=EXTENSION | {"X-Webmap-Browser-Key": "toml-key"}).status_code == 403
+        assert client.post(CAPTURE + "connect", headers=EXTENSION | {"X-Webmap-Browser-Key": "saved-key"}).is_success
+    with TestClient(app, base_url=url, client=("192.0.2.10", 50000)) as other:
+        assert other.get("/chrome-map").status_code == 403
+
+
+def test_lan_dashboard_opens_without_key_and_keeps_origin_checks(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text('[server]\nbrowser_token="local-key"\n')
+    assert config_location()[1] == 8888
+    assert options(config, 8888)["port"] == 8888
+    assert listen_host("0.0.0.0") == "0.0.0.0"
+    assert listen_host("192.0.2.10") == "192.0.2.10"
+    assert listen_host("[::]") == "::"
+    url = "http://192.0.2.10:8888"
+    app = create_app(config, host="0.0.0.0")
+    with TestClient(app, base_url=url, client=("192.0.2.20", 50000)) as web:
+        assert web.get("/").url.path == "/chrome-map"
+        assert web.get("/chrome-map/cytoscape.js").is_success
+        assert web.get("/api/v1/chrome/projects").is_success
+        assert web.get("/chrome-map", headers={"Host": "other.invalid:8888"}).status_code == 400
+        assert web.post(SETTINGS, headers=ACTION | {"Origin": "http://other.invalid"},
+                        json={"browser_token": "test"}).status_code == 403
+        assert web.post(CAPTURE + "connect", headers=EXTENSION, json={}).status_code == 403
+        assert web.get(SETTINGS).json() == {
+            "host": "0.0.0.0", "port": 8888, "config_file": str(config.resolve()),
+            "settings_file": str(config.resolve().with_suffix(".launcher.json")), "browser_key_set": True,
+            "browser_key_override": False,
+        }
+        assert "browser_token" not in web.get(SETTINGS, headers={"Host": "localhost:8888"}).json()
+    with TestClient(app, base_url=url, client=("127.0.0.1", 50000)) as forwarded:
+        assert "browser_token" not in forwarded.get(SETTINGS).json()
+
+
+def test_registration_key_settings_apply_immediately_and_survive_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text('[server]\nport=8888\nbrowser_token="initial-key"\n')
+    saved = config.with_suffix(".launcher.json")
+    saved.write_text('{"port":47206}')
+
+    def key_headers(key):
+        return EXTENSION | {"X-Webmap-Browser-Key": key}
+
+    kwargs = {"base_url": "http://127.0.0.1:47206", "client": ("127.0.0.1", 50000)}
+    with TestClient(create_app(config), **kwargs) as web:
+        current = web.get(SETTINGS)
+        assert current.json()["browser_token"] == "initial-key"
+        assert current.headers["cache-control"] == "no-store"
+        active = web.post(CAPTURE + "start", headers=key_headers("initial-key"),
+                          json={"origin": SITE}).raise_for_status().json()
+        request = {"browser_token": "7"}
+        assert web.post(SETTINGS, json=request).status_code == 403
+        assert web.post(SETTINGS, headers=ACTION, json=request).status_code == 409
+        assert json.loads(saved.read_text()) == {"port": 47206}
+        web.post(CAPTURE + active["id"] + "/stop", headers=key_headers("initial-key"), json={}).raise_for_status()
+        assert web.post(SETTINGS, headers=ACTION, json={"browser_token": " 7"}).status_code == 422
+        reply = web.post(SETTINGS, headers=ACTION, json=request).raise_for_status().json()
+        assert reply["port"] == 47206 and reply["browser_key_set"]
+        assert reply["browser_token"] == "7"
+        assert web.post(CAPTURE + "connect", headers=key_headers("initial-key"), json={}).status_code == 403
+        assert web.post(CAPTURE + "connect", headers=key_headers("7"), json={}).is_success
+        assert json.loads(saved.read_text()) == {"port": 47206, "browser_token": "7"}
+
+    with TestClient(create_app(config), **kwargs) as restarted:
+        assert restarted.post(CAPTURE + "connect", headers=key_headers("7"), json={}).is_success
+        cleared = restarted.post(SETTINGS, headers=ACTION, json={"browser_token": ""}).raise_for_status().json()
+        assert not cleared["browser_key_set"] and cleared["browser_token"] == ""
+        assert restarted.post(CAPTURE + "connect", headers=EXTENSION, json={}).is_success
+    assert options(config, 8888) == {"port": 47206, "browser_token": ""}
+    monkeypatch.setenv("WEBMAP_BROWSER_TOKEN", "environment-key")
+    with TestClient(create_app(config), **kwargs) as overridden:
+        current = overridden.get(SETTINGS).json()
+        assert current["browser_key_override"] and current["browser_token"] == "environment-key"
+        assert overridden.post(SETTINGS, headers=ACTION, json={"browser_token": "7"}).status_code == 409
+        assert overridden.post(CAPTURE + "connect", headers=key_headers("environment-key"), json={}).is_success
+
+
 def test_local_capture_and_js_reverse_search(tmp_path):
     config = tmp_path / "capture.toml"
-    config.write_text("[server]\ndiscover_gori=true\n")
-    app = create_app(config, automatic=False)
+    config.write_text("[server]\n")
+    app = create_app(config)
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         assert client.get("/chrome-map").status_code == 200
         assert client.get("/chrome-map.js").status_code == 200
@@ -225,7 +330,7 @@ fetch(runtimeAddress);
         assert client.post(CAPTURE + sid + "/stop", headers=EXTENSION, json={"reason": "user"}).json()["state"] == "user"
         assert submit(record("/after-stop")).status_code == 409
 
-    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
                     client=("127.0.0.1", 50000)) as restarted:
         assert restarted.get(SESSIONS).json() == []
         assert [site["origin"] for site in restarted.get(SITES).json()] == [SITE]
@@ -233,12 +338,12 @@ fetch(runtimeAddress);
 
 def test_http_js_analysis_and_reviews_resume_after_restart(tmp_path):
     config = tmp_path / "config.toml"
-    config.write_text("[server]\ndiscover_gori=true\n")
+    config.write_text("[server]\n")
     review_action = {"X-Webmap-Action": "review"}
     base_url = "http://127.0.0.1:8765"
 
     def client():
-        return TestClient(create_app(config, automatic=False), base_url=base_url, client=("127.0.0.1", 50000))
+        return TestClient(create_app(config), base_url=base_url, client=("127.0.0.1", 50000))
 
     def start(web, site):
         return web.post(CAPTURE + "start", headers=EXTENSION, json={"origin": site}).raise_for_status().json()
@@ -415,7 +520,7 @@ def test_http_visible_during_analysis_and_33rd_chunk_can_run_next(monkeypatch):
 
 def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_path):
     config = tmp_path / "config.toml"
-    config.write_text("[server]\ndiscover_gori=true\n")
+    config.write_text("[server]\n")
     dbfile = tmp_path / "chrome-map.sqlite3"
     legacy = archive_route(SITE, "/api/items", "GET")["saved_id"]
     site = archive_site_id(SITE)
@@ -443,7 +548,7 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         return web.post(CAPTURE + sid + "/record", headers=auth, json=row)
 
     projects = "/api/v1/chrome/projects"
-    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
                     client=("127.0.0.1", 50000)) as web:
         assert web.get(projects).json() == [{"id": "legacy", "name": "기존 Chrome 지도"}]
         original = SITES + "/" + site + "/routes/" + legacy
@@ -482,13 +587,13 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
 
 def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp_path):
     config = tmp_path / "config.toml"
-    config.write_text("[server]\ndiscover_gori=true\n")
+    config.write_text("[server]\n")
     project_api = "/api/v1/chrome/projects"
     action = {"X-Webmap-Action": "review"}
     base = "http://127.0.0.1:8765"
 
     def client():
-        return TestClient(create_app(config, automatic=False), base_url=base, client=("127.0.0.1", 50000))
+        return TestClient(create_app(config), base_url=base, client=("127.0.0.1", 50000))
 
     def prepare(web, project, note):
         opened = web.post(CAPTURE + "start", headers=EXTENSION,
@@ -578,11 +683,11 @@ def test_interrupted_migration_resumes_and_folder_names_are_portable(tmp_path, m
 
 def test_capture_connection_pause_and_automatic_resume(tmp_path):
     config = tmp_path / "capture.toml"
-    config.write_text('[server]\ndiscover_gori=true\nbrowser_token="7"\n')
+    config.write_text('[server]\nbrowser_token="7"\n')
     headers = EXTENSION | {"X-Webmap-Browser-Key": "7"}
     other_owner = headers | {"Origin": "chrome-extension://" + "b" * 32}
     start = {"project": "legacy", "origin": SITE, "resume": "auto"}
-    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
                     client=("127.0.0.1", 50000)) as web:
         def post(path, data=None, auth=headers):
             return web.post(CAPTURE + path, headers=auth, json=data or {})
@@ -615,8 +720,8 @@ def test_capture_connection_pause_and_automatic_resume(tmp_path):
 
 def test_site_strings_merge_sessions_and_keep_file_project_site_boundaries(tmp_path):
     config = tmp_path / "capture.toml"
-    config.write_text("[server]\ndiscover_gori=true\n")
-    with TestClient(create_app(config, automatic=False), base_url="http://127.0.0.1:8765",
+    config.write_text("[server]\n")
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
                     client=("127.0.0.1", 50000)) as web:
         def capture(origin, project="legacy"):
             opened = web.post(CAPTURE + "start", headers=EXTENSION,

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .chrome_analysis import DYNAMIC, observed_route_path, record_summary, request_fields, resource_type
 from .chrome_http_archive import archived_exchange
-from .javascript import sha
+from .js_parser import sha
 from .sensitive_hints import PRIVATE_KEY, redact_note
 
 LABEL = re.compile(r"[\w.-]{1,64}\Z")

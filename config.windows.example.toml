@@ -1,18 +1,5 @@
 [server]
-port = 8877
-# Chrome 확장 등록 키가 필요하면 이 파일의 로컬 복사본에 32자 이상으로 지정한다.
+port = 8888
+# Chrome 확장 등록 키가 필요하면 이 파일의 로컬 복사본에 지정한다.
+# 서버의 등록 키가 빈 문자열이면 확장 연결 화면에서도 입력란을 비워 둔다.
 # browser_token = "직접-생성한-등록-키"
-
-[[projects]]
-id = "demo"
-# Windows Gori가 사용하는 실제 프로젝트 DB 경로로 변경한다. TOML에서는 /를 써도 된다.
-gori_db = "C:/Users/YOUR_NAME/AppData/Local/Gori/projects/demo.sqlite"
-# 브라우저로 탐색할 사이트의 Origin을 입력한다. 대시보드나 Gori 프록시 주소는 별도다.
-origins = ["https://p0.invalid:443"]
-browser_labels = ["상품 조회", "목록 열기", "상세 보기"]
-sources = ["proxy"]
-generation = 1
-interval = 60
-reconcile = 300
-max_rows = 64000
-scan_js = false

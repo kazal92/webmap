@@ -25,13 +25,15 @@ from .chrome_analysis import (
 )
 from .chrome_projects import DATABASE_NAME, PROJECTS_DIR, ChromeProjects
 from .chrome_store import DEFAULT_PROJECT, ReviewConflict, archive_route, archive_site_id, location_file
-from .javascript import parser, sha
-from .settings import origin
+from .js_parser import parser, sha
+from .launcher_config import options_path, save_browser_token
+from .settings import loopback, origin
 
 CAPTURE_PREFIX = "/api/v1/chrome/capture/"
 VIEW_PREFIX = "/api/v1/chrome/sessions"
 SAVED_PREFIX = "/api/v1/chrome/sites"
 PROJECTS = "/api/v1/chrome/projects"
+SETTINGS = "/api/v1/chrome/settings"
 MAX_RECORDS = 300
 MAX_SESSION_BYTES = 32 * 1024 * 1024
 MAX_UPLOAD = 4 * 1024 * 1024
@@ -49,6 +51,10 @@ class Start(BaseModel):
 
 class ProjectInput(BaseModel):
     name: str = Field(max_length=80)
+
+
+class BrowserKeyInput(BaseModel):
+    browser_token: str
 
 
 class Body(BaseModel):
@@ -313,7 +319,7 @@ async def payload(request, model, limit):
         raise HTTPException(422, "Chrome 캡처 형식이 올바르지 않습니다.") from None
 
 
-def router(token, config):
+def router(token, config, *, host, port, token_override=False):
     api = APIRouter()
     root = Path(os.environ["WEBMAP_CHROME_PROJECTS"]).resolve() if "WEBMAP_CHROME_PROJECTS" in os.environ else PROJECTS_DIR
     store = ChromeProjects(root, Path(config).resolve().with_name(DATABASE_NAME))
@@ -378,8 +384,9 @@ def router(token, config):
         if generation != str(session.generation):
             raise HTTPException(409, "이전 Chrome 수집 연결의 기록입니다.")
 
-    def accept(session, row, size, generation):
+    def accept(session, row, size, generation, key):
         with session.lock:
+            check_key(key)
             check_generation(session, generation)
             if row.id in session.records:
                 return {"accepted": True, "record_count": len(session.records), "omitted": session.omitted}
@@ -400,8 +407,9 @@ def router(token, config):
             session.touched = monotonic()
             return {"accepted": True, "record_count": len(session.records), "omitted": session.omitted}
 
-    def close_capture(session, item, generation):
+    def close_capture(session, item, generation, key):
         with session.lock:
+            check_key(key)
             check_generation(session, generation)
             if session.state == "active":
                 session.state = item.reason
@@ -412,12 +420,15 @@ def router(token, config):
                 session.touched = monotonic()
             return session.summary()
 
+    def check_key(supplied):
+        if supplied is None or not hmac.compare_digest(supplied.encode(), token.encode()):
+            raise HTTPException(403, "Chrome 확장 출처 또는 등록 키를 확인하세요.")
+
     def extension(request: Request):
         sender = request.headers.get("origin", "")
-        supplied = request.headers.get("x-webmap-browser-key")
-        if (not PROTECTED_ORIGIN.fullmatch(sender) or supplied is None
-                or not hmac.compare_digest(supplied.encode(), token.encode())):
+        if not PROTECTED_ORIGIN.fullmatch(sender):
             raise HTTPException(403, "Chrome 확장 출처 또는 등록 키를 확인하세요.")
+        check_key(request.headers.get("x-webmap-browser-key"))
         return sender
 
     def prune():
@@ -455,9 +466,53 @@ def router(token, config):
     def styles():
         return FileResponse(assets_dir / "chrome-map.css", media_type="text/css")
 
+    @api.get("/chrome-map/cytoscape.js")
+    def graph_library():
+        suffix = Path("cytoscape/dist/cytoscape.min.js")
+        candidates = [assets_dir.parent / "node_modules" / suffix, Path.cwd() / "backend/node_modules" / suffix]
+        if modules := os.environ.get("WEBMAP_NODE_MODULES"):
+            candidates.insert(0, Path(modules) / suffix)
+        for path in candidates:
+            if path.is_file():
+                return FileResponse(path, media_type="text/javascript")
+        raise HTTPException(404, "npm --prefix backend ci")
+
     @api.get(PROJECTS)
     def projects():
         return store_call(store.projects)
+
+    @api.get(SETTINGS)
+    def settings(request: Request):
+        current_key = token
+        result = {
+            "host": host, "port": port, "config_file": str(config), "settings_file": str(options_path(config)),
+            "browser_key_set": bool(current_key), "browser_key_override": token_override,
+        }
+        hostname = request.url.hostname
+        if request.client and loopback(request.client.host) and (hostname == "localhost" or loopback(hostname)):
+            result["browser_token"] = current_key
+        return result
+
+    @api.post(SETTINGS)
+    def change_key(body: BrowserKeyInput, request: Request):
+        nonlocal token
+        new_key = body.browser_token
+        if token_override:
+            raise HTTPException(409, "WEBMAP_BROWSER_TOKEN으로 등록 키를 지정한 상태입니다.")
+        if new_key != new_key.strip() or any(not char.isprintable() or ord(char) > 255 for char in new_key):
+            raise HTTPException(422, "등록 키는 앞뒤 공백 없이 HTTP 헤더에 사용할 수 있는 문자로 입력하세요.")
+        with sessions_lock:
+            prune()
+            for session in sessions.values():
+                with session.lock:
+                    if session.state == "active":
+                        raise HTTPException(409, "Chrome 확장에서 진행 중인 캡처를 종료한 뒤 등록 키를 변경하세요.")
+            try:
+                save_browser_token(config, new_key)
+            except (OSError, ValueError, TypeError):
+                raise HTTPException(503, "설정 파일에 등록 키를 저장할 수 없습니다.") from None
+            token = new_key
+            return settings(request)
 
     @api.post(PROJECTS, status_code=201)
     def create_project(project: ProjectInput):
@@ -485,8 +540,9 @@ def router(token, config):
         return Response(status_code=204)
 
     @api.post(CAPTURE_PREFIX + "connect")
-    def connect(owner: str = Depends(extension)):
+    def connect(request: Request, owner: str = Depends(extension)):
         with sessions_lock:
+            check_key(request.headers.get("x-webmap-browser-key"))
             prune()
             projects = store_call(store.projects)
             paused = []
@@ -504,16 +560,17 @@ def router(token, config):
             scope = origin(item.origin)
             if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
                 raise ValueError
-            if parsed.hostname in {"127.0.0.1", "localhost", "::1"} and (
+            if parsed.hostname in {"127.0.0.1", "localhost", "::1", host, request.url.hostname} and (
                 parsed.port or (80 if parsed.scheme == "http" else 443)
             ) == request.url.port:
                 raise ValueError
         except ValueError:
             raise HTTPException(422, "수집할 HTTP 사이트의 출처를 확인하세요.") from None
-        return await run_in_threadpool(open_capture, item, scope, owner)
+        return await run_in_threadpool(open_capture, item, scope, owner, request.headers.get("x-webmap-browser-key"))
 
-    def open_capture(item, scope, owner):
+    def open_capture(item, scope, owner, key):
         with sessions_lock:
+            check_key(key)
             prune()
             if item.project not in {project["id"] for project in store_call(store.projects)}:
                 raise HTTPException(404, "Chrome 지도에서 프로젝트를 확인하세요.")
@@ -558,7 +615,8 @@ def router(token, config):
                 continue
         row.initiator = frames
         generation = request.headers.get("x-webmap-capture-generation", "1")
-        accepted = await run_in_threadpool(accept, session, row, size, generation)
+        accepted = await run_in_threadpool(accept, session, row, size, generation,
+                                           request.headers.get("x-webmap-browser-key"))
         if accepted["accepted"] and (row.initiator or resource_type(row) in {"map", "script"}):
             schedule(session, background)
         return accepted
@@ -568,7 +626,8 @@ def router(token, config):
         session = existing(sid, owner)
         item, _ = await payload(request, Stop, 4096)
         generation = request.headers.get("x-webmap-capture-generation", "1")
-        summary = await run_in_threadpool(close_capture, session, item, generation)
+        summary = await run_in_threadpool(close_capture, session, item, generation,
+                                          request.headers.get("x-webmap-browser-key"))
         schedule(session, background)
         return summary
 

@@ -1,4 +1,4 @@
-"""Python 실행 화면에서 관리하는 로컬 설정."""
+"""Read the local Chrome server settings, including existing launcher overrides."""
 
 import json
 from hashlib import sha256
@@ -16,31 +16,31 @@ def instance_key(config):
     return sha256(str(Path(config).resolve()).encode()).hexdigest()
 
 
-def options(config, default_port):
+def read_overrides(config):
     path = options_path(config)
     try:
-        overrides = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        overrides = {}
+        return {}
+
+
+def options(config, default_port):
+    overrides = read_overrides(config)
     return {
         "port": overrides.get("port", server_port(config, default_port)),
-        "gori_executable": overrides.get("gori_executable", ""),
-        "interval": overrides.get("interval"),
         "browser_token": overrides.get("browser_token", browser_token(config)),
     }
 
 
-def update_options(config, values):
+def save_browser_token(config, token):
     path = options_path(config)
+    overrides = read_overrides(config)
+    overrides["browser_token"] = token
+    handle = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    temporary = Path(handle.name)
     try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        current = {}
-    current.update(values)
-    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:
-        temp = Path(handle.name)
-        json.dump(current, handle, ensure_ascii=False)
-    try:
-        temp.replace(path)
+        with handle:
+            json.dump(overrides, handle, ensure_ascii=False)
+        temporary.replace(path)
     finally:
-        temp.unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)

@@ -138,6 +138,22 @@ async function connect(url) {
         document.querySelector('.map-toolbar #site-label') &&
         document.querySelector('#capture-status').hidden &&
         document.querySelector('#status').textContent===''`));
+      await uiClick(dashboard,"#settings-open");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#settings-dialog').open && !document.querySelector('#settings-save').hidden"),"설정 열기");
+      assert.equal(await evaluate(dashboard,"document.querySelector('#settings-port').textContent"), new URL(base).port);
+      assert.equal(await evaluate(dashboard,"document.querySelector('#settings-host').textContent"), "127.0.0.1");
+      assert.match(await evaluate(dashboard,"document.querySelector('#settings-config').textContent"), /chat\.toml$/);
+      await evaluate(dashboard,"document.querySelector('#settings-key').value='7';document.querySelector('#settings-form').requestSubmit()");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#settings-message').textContent.includes('저장했어요')"),"등록 키 즉시 적용");
+      assert.equal(await evaluate(dashboard,"document.querySelector('#settings-key').value"),"");
+      assert(await evaluate(dashboard,"!document.querySelector('#settings-current-key').hidden && document.querySelector('#settings-current-key').textContent==='7'"));
+      await uiClick(dashboard,"#settings-close");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#settings-current-key').hidden && document.querySelector('#settings-current-key').textContent===''"),"설정창 닫을 때 키 지우기");
+      await uiClick(dashboard,"#settings-open");
+      await waitFor(() => evaluate(dashboard,"!document.querySelector('#settings-current-key').hidden && document.querySelector('#settings-current-key').textContent==='7'"),"설정창에서 현재 키 바로 표시");
+      await uiClick(dashboard,"#settings-clear");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#settings-key-state').textContent==='비어 있음'"),"등록 키 비우기");
+      await uiClick(dashboard,"#settings-close");
       await selectRoute(dashboard,"GET /api/items/{id}/detail");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#route-http-panel').hidden && !document.querySelector('#exchange').hidden && document.querySelector('#request-raw').textContent.startsWith('GET /api/items/%7Bid%7D/detail') && document.querySelector('#response-raw').textContent.includes('HTTP/1.1 200')"),"재시작 후 HTTP 요청과 응답 복원");
       await uiClick(dashboard,"#route-review-tab");
@@ -239,6 +255,7 @@ async function connect(url) {
       console.log(JSON.stringify({restarted:true, savedMap:true, reviewNoteRestored:true, codeLocationRestored:true,
         savedJsSource:true, savedJsReferences:true, savedJsHighlight:true, savedTabsVisible:true, savedHttp:true, savedStrings:true,
         compactProjectToolbar:true, projectCreateDialog:true, projectDeleteWithConfirmation:true,
+        settingsDialog:true, immediateKeyChange:true, currentKeyInSettings:true,
         responsiveSplit:true, separatedSiteViews:true}));
       return;
     }
@@ -507,7 +524,7 @@ async function connect(url) {
     const routeNode = "routeGraph.nodes().find(node=>node.data('label')==='POST /api/items/42/detail')";
     const graph = await graphLabels();
     assert(graph.includes("POST /api/items/42/detail") && graph.includes("GET /api/items/42/detail") && !graph.some(label=>label.includes("/api/items/export")),
-      JSON.stringify({graph,state:await evaluate(dashboard,"({graphErrors,currentView,graphScope,graphLayoutContext,routes:sessionData.routes.length,status:el('status').textContent})")}));
+      JSON.stringify({graph,state:await evaluate(dashboard,"({graphErrors,currentView,graphLayoutContext,routes:sessionData.routes.length,status:el('status').textContent})")}));
     const badges = await evaluate(dashboard,`routeGraph.nodes('[routeId]').filter(node=>['GET','POST'].includes(node.data('method')))
       .map(node=>[node.data('method'),node.style('background-image')])`);
     const badgesByMethod = new Map(badges);
@@ -646,29 +663,32 @@ async function connect(url) {
     assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
     const far = {x:moved.x+2800,y:moved.y+1600};
     await evaluate(dashboard,"void " + routeNode + ".position("+JSON.stringify(far)+").emit('dragfree')");
-    const branch = "routeGraph.nodes().find(node => node.data('scope')==='/api/items')";
+    const setGraphQuery = query => evaluate(dashboard,"(()=>{const graphSearch=document.querySelector('#graph-query');graphSearch.value=" + JSON.stringify(query) + ";graphSearch.dispatchEvent(new Event('input'))})()");
+    const branch = "routeGraph.nodes().find(node => node.data('filterPath')==='/api/items')";
     const branchPoint = await graphPoint(branch);
     await graphMouse("mousePressed",branchPoint,true);
     await graphMouse("mouseReleased",branchPoint);
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#graph-scope [aria-current]').textContent==='/items'"),"파란 경로 그룹 클릭으로 가지 선택");
-    assert(await evaluate(dashboard,"[...document.querySelectorAll('#graph-scope button')].map(node=>node.textContent).join(',')==='전체,/api'"));
-    assert(await evaluate(dashboard,`routeGraph.nodes().filter(node=>Boolean(node.data('routeId'))).every(node=>{
-      const path=node.data('caption');return path==='/api/items'||path.startsWith('/api/items/');
-    }) && routeGraph.nodes().roots().first().data('scope')==='/api/items'`));
-    assert(await evaluate(dashboard,"routeGraph.edges().every(edge=>edge.target().position('x')-edge.source().position('x')===240) && routeGraph.nodes().boundingBox().w<1400 && routeGraph.zoom()>.5"));
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#graph-query').value==='/api/items'"),"파란 경로 그룹 클릭으로 검색창 채우기");
+    assert(await evaluate(dashboard,"!document.querySelector('#graph-scope') && routeGraph.nodes().roots().first().id()==='site' && routeGraph.nodes().filter(node=>Boolean(node.data('routeId'))).length>0 && routeGraph.nodes().filter(node=>Boolean(node.data('routeId'))).every(node=>node.data('caption').includes('/api/items'))"));
+    assert(await evaluate(dashboard,"routeGraph.edges().every(edge=>edge.target().position('x')-edge.source().position('x')===240) && routeGraph.nodes().boundingBox().w<1400"));
     assert.notDeepEqual(await evaluate(dashboard,routeNode + ".position()"),far);
+    const clickedGraph = await evaluate(dashboard,"graphLayoutData");
+    await setGraphQuery("");
+    assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),far);
+    await setGraphQuery("/api/items");
+    assert.deepEqual(await evaluate(dashboard,"graphLayoutData"),clickedGraph);
     await uiClick(dashboard,"#graph-sort-vertical");
     assert(await evaluate(dashboard,"routeGraph.edges().every(edge=>edge.source().position('y')<edge.target().position('y') && edge.style('taxi-direction')==='vertical')"));
-    await uiClick(dashboard,"#graph-scope button:nth-of-type(2)");
-    assert(await evaluate(dashboard,"routeGraph.nodes().roots().first().data('scope')==='/api' && routeGraph.nodes().some(node=>node.data('caption')==='/api/cache-proof')"));
-    await uiClick(dashboard,"#graph-scope button");
+    await setGraphQuery("/api");
+    assert(await evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('caption')==='/api/cache-proof')"));
+    await setGraphQuery("");
     assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),far);
     assert(await evaluate(dashboard,"document.querySelector('#graph-sort-horizontal').getAttribute('aria-pressed')==='true' && routeGraph.nodes().some(node=>node.data('caption')==='/api/cache-proof') && routeGraph.edges().every(edge=>edge.style('taxi-direction')==='horizontal')"));
     await evaluate(dashboard,"void " + routeNode + ".position("+JSON.stringify(moved)+").emit('dragfree')");
-    await evaluate(dashboard,"const graphSearch=document.querySelector('#graph-query');graphSearch.value='graph-update';graphSearch.dispatchEvent(new Event('input'))");
+    await setGraphQuery("graph-update");
     assert(await evaluate(dashboard,"routeGraph.nodes().filter(node=>Boolean(node.data('routeId'))).length===1 && document.querySelector('#route-query').value===''"));
     assert(await evaluate(dashboard,"routeGraph.edges().every(edge=>edge.target().position('x')-edge.source().position('x')===240)"));
-    await uiClick(dashboard,"#graph-scope button");
+    await setGraphQuery("");
     assert.deepEqual(await evaluate(dashboard,routeNode + ".position()"),moved);
     await uiClick(dashboard,"#graph-fullscreen");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#graph-fullscreen').getAttribute('aria-pressed')==='true' && (document.fullscreenElement?.id==='workspace' || document.querySelector('#workspace').classList.contains('graph-fullscreen-fallback'))"),"경로 그래프 전체화면 진입");
@@ -888,7 +908,7 @@ async function connect(url) {
       graphMethodBadges:true, graphDetailMinimizeRestore:true, graphCanvasClickAndPan:true, copiedHttpResponsesParsed:true,
       routeDetailTabs:true, inlineSourcePreview:true, independentResizableTrees:true,
       graphInspectorTabs:true, graphInspectorWidth:true, jsInspectorTabs:true,
-      graphSeparateTab:true, graphScopeReflow:true, graphFullPositionsRestored:true,
+      graphSeparateTab:true, graphGroupUsesSearch:true, graphFullPositionsRestored:true,
       graphRoundedConnections:true, graphSelectedPathHighlight:true,
       siteMapMerged:true, configurablePanelWidths:true, routeGraphSelection:true, stringFileFilter:true, copiedHttpMessages:true,
       jsTreeRecords:true, observedRouteFromJs:true, exactStringHighlights:true, jsReferenceFilter:true,

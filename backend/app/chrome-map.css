@@ -7,6 +7,7 @@ a{color:var(--accent)}
 .brand-context,.project-controls,.project-controls label,.site-controls,.site-controls label{display:flex;align-items:center;gap:7px;min-width:0}
 .brand-context{gap:10px;color:var(--muted);white-space:nowrap}
 .project-controls,.site-controls{flex-wrap:wrap}
+#settings-open{margin-inline-start:auto}
 #projects{min-width:0;max-width:clamp(110px,24vw,270px)}
 .brand{font-weight:750;color:var(--ink);text-decoration:none}
 main{padding:0 var(--map-gutter) 50px}
@@ -105,6 +106,12 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 #project-name{display:block;width:100%;margin:5px 0 12px}
 .dialog-actions{display:flex;justify-content:flex-end;gap:7px;margin-top:14px}
 #project-create-confirm{background:var(--accent);color:var(--white);border-color:var(--accent)}
+.settings-info{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 14px;margin:0 0 16px}
+.settings-info dt,.settings-help{color:var(--muted)}
+.settings-info dd{margin:0;overflow-wrap:anywhere}
+#settings-key{display:block;width:100%;margin-top:5px}
+#settings-save{background:var(--accent);color:var(--white);border-color:var(--accent)}
+#settings-message[data-error="true"]{color:#8e383d}
 #strings{max-width:1440px;margin-inline:auto}
 #string-scroll{border:1px solid var(--line);min-height:8em}
 #string-asset,#sites{min-width:0;max-width:min(100%,320px)}
@@ -113,9 +120,6 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 #graph-query{flex-basis:150px;max-width:360px}
 .graph-js-filter{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 .graph-js-filter input{flex:none;margin:0;padding:0}
-#graph-scope{margin-bottom:8px;gap:6px;overflow-wrap:anywhere}
-#graph-scope button{max-width:100%;text-align:left}
-#graph-scope [aria-current]{font-weight:650}
 #graph #route-inspector{position:fixed;z-index:2;left:var(--inspector-x);top:var(--inspector-y);width:var(--inspector-width);height:var(--inspector-height);display:flex;flex-direction:column;padding:0;overflow:hidden;box-shadow:0 12px 36px #18332d40}
 #graph .inspector-head{flex:none}
 #graph #graph-detail-header{cursor:move;touch-action:none;user-select:none}

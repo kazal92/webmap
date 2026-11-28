@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from urllib.parse import parse_qsl, quote, urldefrag, urljoin, urlsplit
 
-from .javascript import SOURCE_MAP, parser
+from .js_parser import SOURCE_MAP, parser
 from .resources import is_static_path
 from .sensitive_hints import scan
 from .settings import origin

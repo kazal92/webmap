@@ -17,6 +17,7 @@
     <button id="project-create" type="button" aria-haspopup="dialog">생성</button>
     <button id="project-delete" type="button" aria-haspopup="dialog" disabled>삭제</button>
   </div>
+  <button id="settings-open" type="button" aria-haspopup="dialog">설정</button>
 </header>
 <main>
   <p id="project-feedback" role="status"></p>
@@ -185,7 +186,6 @@
           <input id="graph-query" type="search" placeholder="경로 또는 Method 검색" aria-label="그래프 경로 또는 Method 검색">
           <label class="graph-js-filter"><input id="graph-js-routes" type="checkbox"> JS 참조도 보기</label>
         </div>
-        <nav id="graph-scope" class="detail-controls" aria-label="그래프 경로 범위"></nav>
         <div class="detail-controls graph-controls" aria-label="그래프 조작">
           <button id="graph-zoom-out" type="button" aria-label="축소">−</button>
           <button id="graph-zoom-in" type="button" aria-label="확대">+</button>
@@ -235,6 +235,30 @@
     </div>
   </form>
 </dialog>
+<dialog id="settings-dialog" class="project-dialog" aria-labelledby="settings-title">
+  <form id="settings-form">
+    <h2 id="settings-title">서버 설정</h2>
+    <dl id="settings-info" class="settings-info" hidden>
+      <dt>수신 주소</dt><dd id="settings-host"></dd>
+      <dt>실행 포트</dt><dd id="settings-port"></dd>
+      <dt>설정 파일</dt><dd id="settings-config"></dd>
+      <dt>등록 키 저장 위치</dt><dd id="settings-file"></dd>
+      <dt>확장 등록 키</dt>
+      <dd><span id="settings-key-state"></span> <code id="settings-current-key" hidden></code></dd>
+    </dl>
+    <div id="settings-key-controls" hidden>
+      <label for="settings-key">새 확장 등록 키</label>
+      <input id="settings-key" type="password" autocomplete="new-password" required>
+      <p class="settings-help">변경 후 확장에서 새 키로 다시 연결하세요.</p>
+    </div>
+    <p id="settings-message" role="status" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button id="settings-close" type="button" autofocus>닫기</button>
+      <button id="settings-clear" type="button" hidden>키 비우기</button>
+      <button id="settings-save" type="submit" hidden>키 저장</button>
+    </div>
+  </form>
+</dialog>
 <template id="exchange-template">
   <section>
     <div class="panel-heading"><h3>요청</h3><button data-part="request-copy" type="button" disabled>복사</button></div>
@@ -248,8 +272,7 @@
   </section>
   <p data-part="copy-status" class="copy-status" role="status"></p>
 </template>
-<script src="/map/cytoscape.js" defer></script>
-<script src="/map/sitemap.js" defer></script>
+<script src="/chrome-map/cytoscape.js" defer></script>
 <script src="/chrome-map.js" defer></script>
 </body>
 </html>

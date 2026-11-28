@@ -11,5 +11,8 @@ test = ["pytest>=8,<10","httpx>=0.28,<1"]
 testpaths = ["tests"]
 pythonpath = ["."]
 
+[tool.setuptools]
+packages = ["app"]
+
 [tool.setuptools.package-data]
-app = ["index.html", "start.html", "test-results.html", "browser.html", "browser-ui.js", "correlations.html", "correlations.js", "javascript.html", "javascript.js", "js-analysis.cjs", "system-map.html", "system-map.js", "sitemap-ui.js", "map-cards.js", "map-cards.css", "chrome-map.html", "chrome-map.js", "chrome-map.css"]
+app = ["js-analysis.cjs", "chrome-map.html", "chrome-map.js", "chrome-map.css"]
