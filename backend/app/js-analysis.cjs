@@ -83,7 +83,7 @@ function staticBase(config) {
   return prop ? literal(prop).value || "{dynamic}" : null;
 }
 
-const calls=[], edges=[], hints=[], strings=[], seenFunctions=new Map();
+const calls=[], edges=[], strings=[], seenFunctions=new Map();
 let stringsLimited=false;
 const methods=new Set(["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]);
 const lineMap = new Map();
@@ -146,19 +146,11 @@ traverse(ast,{
     if (address.value==null) stringsLimited=true;
     addString(path,address.value,address.dynamic);
   },
-  ImportDeclaration(path) {
-    if (hints.length<500) hints.push({kind:"IMPORT",...location(path.node)});
-  },
   JSXAttribute(path) {
     const node=path.node;
     const value=node.value;
     if (path.parent.name?.name==="a" && node.name.name==="href") {
       add(path,"navigation",null,boundLiteral(path,value?.expression||value));
-    }
-    if (hints.length<500 && /^on[A-Z][A-Za-z]+$/.test(node.name.name || "") && value?.type==="JSXExpressionContainer") {
-      const binding = path.scope.getBinding(value.expression.name || "");
-      const def=binding?.path.isFunctionDeclaration()?binding.path:binding?.path.isVariableDeclarator()?binding.path.get("init"):null;
-      if (def?.isFunction()) hints.push({kind:"JSX_HANDLER",function:functionRef(def),...location(node)});
     }
   },
   CallExpression(path) {
@@ -166,7 +158,6 @@ traverse(ast,{
     if (["location.assign","location.replace","window.location.assign","window.location.replace"].includes(d)) {
       return add(path,"navigation",null,boundLiteral(path,a));
     }
-    if (c.type==="Import" && hints.length<500) hints.push({kind:"DYNAMIC_IMPORT",...location(n)});
     if (d==="fetch" && !path.scope.getBinding("fetch") || d==="window.fetch" || d==="globalThis.fetch") {
       const body=input.strings ? property(b,"body") : null;
       const fields=body?.type === "CallExpression" && dotted(body.callee) === "JSON.stringify" &&
@@ -213,7 +204,7 @@ const comments = (ast.comments || []).flatMap(c => {
   const match=c.value.match(/(?:^|\s)(\/api\/[A-Za-z0-9_./-]+)/);
   return match ? [{library:"comment",method:null,target:match[1],dynamic:false,base:null,function:null,...location(c)}] : [];
 }).slice(0,200);
-const output = {status:"OK", functions:[...seenFunctions.values()], edges, hints, calls:[...calls,...comments],
+const output = {status:"OK", functions:[...seenFunctions.values()], edges, calls:[...calls,...comments],
   ...(input.strings ? {strings,stringsLimited,callsLimited:calls.length>=5000} : {})};
 // 유효한 문자 쌍은 유지하고 JS 문자열의 짝 없는 UTF-16 코드 단위는 문자 그대로 표시한다.
 const stringEncoding = (_key, value) => typeof value === "string" ? value.replace(/[\uD800-\uDFFF]/gu,

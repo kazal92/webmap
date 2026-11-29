@@ -5,7 +5,7 @@ const net = require("node:net");
 const [base, site, debug, other, mode] = process.argv.slice(2);
 const api = base + "/api/v1/chrome/sessions";
 const archive = base + "/api/v1/chrome/sites";
-const reviewNote = "상세 조회 권한 확인 필요";
+const reviewNote = "  상세 조회 ?page=2\nCookie: SYNTHETIC_REVIEW_VALUE  ";
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 
 async function read(url, options) {
@@ -124,6 +124,10 @@ async function connect(url) {
     }
     const selectRoute = (dashboard, path) => evaluate(dashboard,
       "[...document.querySelectorAll('[data-route]')].find(el => el.textContent.startsWith(" + JSON.stringify(path) + ")).click()");
+    async function checkMessageModeOrder(dashboard, id) {
+      const order = await evaluate(dashboard,`Array.from(document.getElementById(${JSON.stringify(id)}).children, node => node.textContent)`);
+      assert.deepEqual(order,["요청","응답","나란히"]);
+    }
     if (mode === "restore") {
       assert.deepEqual(await read(api), []);
       const saved = await read(archive);
@@ -155,16 +159,15 @@ async function connect(url) {
       await waitFor(() => evaluate(dashboard,"document.querySelector('#settings-key-state').textContent==='비어 있음'"),"등록 키 비우기");
       await uiClick(dashboard,"#settings-close");
       await selectRoute(dashboard,"GET /api/items/{id}/detail");
-      await waitFor(() => evaluate(dashboard,"!document.querySelector('#route-http-panel').hidden && !document.querySelector('#exchange').hidden && document.querySelector('#request-raw').textContent.startsWith('GET /api/items/%7Bid%7D/detail') && document.querySelector('#response-raw').textContent.includes('HTTP/1.1 200')"),"재시작 후 HTTP 요청과 응답 복원");
+      await waitFor(() => evaluate(dashboard,"!document.querySelector('#route-http-panel').hidden && !document.querySelector('#exchange').hidden && document.querySelector('#request-raw').textContent.startsWith('GET /api/items/42/detail') && document.querySelector('#response-raw').textContent.includes('HTTP/1.1 200')"),"재시작 후 HTTP 요청과 응답 원문 복원");
       await uiClick(dashboard,"#route-review-tab");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#review-note').value === " + JSON.stringify(reviewNote)),"저장된 메모 복원");
       assert.equal(await evaluate(dashboard,"document.querySelector('#review-state').value"), "NEEDS_REVIEW");
       await uiClick(dashboard,"#route-js-tab");
       assert(await evaluate(dashboard,"!document.querySelector('#route-js-panel').hidden && !document.querySelector('#saved-evidence').hidden"));
-      assert(await evaluate(dashboard,"document.querySelector('#saved-positions').textContent.includes('.js:')"));
       assert(await evaluate(dashboard,"document.querySelector('#saved-statuses').textContent.includes('200')"));
-      await waitFor(() => evaluate(dashboard,"!!document.querySelector('#saved-positions button')"),"재시작 후 Chrome 실행 위치 링크");
-      await uiClick(dashboard,"#saved-positions button");
+      await waitFor(() => evaluate(dashboard,"!!document.querySelector('#evidence-list .runtime-source')"),"재시작 후 Chrome 실행 위치 링크");
+      await uiClick(dashboard,"#evidence-list .runtime-source");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#scripts').hidden && !!document.querySelector('#js-response-raw mark')"),"저장된 JS 원문에서 실행 위치 강조");
       assert(await evaluate(dashboard,"!document.querySelector('#js-http-modes').hidden && document.querySelector('#js-request-raw').textContent.startsWith('GET ') && document.querySelector('#js-response-raw').textContent.startsWith('HTTP/1.1 ') && !document.querySelector('#js-response-copy').disabled"));
       const savedMap = await read(archive + "/" + saved[0].id + "/map");
@@ -172,7 +175,9 @@ async function connect(url) {
       const stored = await read(archive + "/" + saved[0].id + "/records/" + retention.id);
       assert.match(stored.request_body.text,/ARCHIVED_HTTP_LABEL/);
       assert.match(stored.response_body.text,/ARCHIVED_HTTP_LABEL/);
-      assert(!JSON.stringify(stored).includes("LOCAL_ONLY_HTTP_"));
+      assert(stored.url.includes("probe=LOCAL_ONLY_HTTP_QUERY"));
+      assert(Object.values(stored.wire_request_headers || stored.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
+      assert.equal(JSON.parse(stored.request_body.text).email,"local_only_http_person@example.com");
       const savedCode = savedMap.assets.filter(row=>row.status === "OK");
       let detailAsset;
       for (const asset of savedCode) {
@@ -190,6 +195,18 @@ async function connect(url) {
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#js-evidence-panel').hidden && !!document.querySelector('#js-references .row #source-preview') && document.querySelector('#source-code mark')?.textContent==='/api/items/export' && !document.querySelector('#source-open').disabled"),"복원한 문자열 참조를 JS 근거 행의 미리보기에서 강조");
       await uiClick(dashboard,"#source-open");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#js-http-panel').hidden && document.querySelector('#source-preview').hidden && document.querySelector('#js-response-raw mark')?.textContent==='/api/items/export'"),"복원한 문자열 참조를 HTTP 탭의 원문에서 강조");
+      await uiClick(dashboard,"[data-view=routes]");
+      await evaluate(dashboard,"if (!document.querySelector('#show-js-routes').checked) document.querySelector('#show-js-routes').click()");
+      await dashboard("Page.reload");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#show-js-routes')?.checked && document.querySelector('#graph-js-routes')?.checked && [...document.querySelectorAll('[data-route]')].some(el=>el.textContent.startsWith('? /api/items/export'))"),"다시 열어도 JS 참조 표시 유지");
+      await selectRoute(dashboard,"? /api/items/export");
+      await uiClick(dashboard,"#route-js-tab");
+      const routeReference = "[...document.querySelectorAll('#evidence-list .row')].find(row=>row.querySelector('code')?.textContent==='/api/items/export')?.querySelector('button')";
+      await waitFor(() => evaluate(dashboard,"!!(" + routeReference + ")"),"재시작 후 트리의 JS 참조 링크");
+      await evaluate(dashboard,"(" + routeReference + ").click()");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='/api/items/export' && !document.querySelector('#source-open').disabled"),"재시작 후 트리의 JS 참조 미리보기 강조");
+      await uiClick(dashboard,"#source-open");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#js-response-raw mark')?.textContent==='/api/items/export'"),"재시작 후 트리의 JS 참조에서 원문 이동");
       assert.deepEqual(await evaluate(dashboard,"[...document.querySelectorAll('#views button')].map(node=>node.textContent)"),["트리","JS 트리","JS 문자열","그래프"]);
       await uiClick(dashboard,"[data-view=strings]");
       await evaluate(dashboard,"const query=document.querySelector('#string-query');query.value='/api/items/export';query.dispatchEvent(new Event('input'))");
@@ -446,6 +463,7 @@ async function connect(url) {
       !document.querySelector('#response-raw').closest('section').hidden &&
       document.querySelector('[data-message-mode="compare"]').getAttribute('aria-pressed')==='true' &&
       document.querySelector('#route-http-status').textContent==='200 OK'`));
+    await checkMessageModeOrder(dashboard,"route-http-modes");
     assert(await evaluate(dashboard,"getComputedStyle(document.querySelector('#response-raw')).backgroundColor==='rgb(244, 248, 246)' && [...document.querySelector('#requests').options].every(option=>!option.text.includes('/api/items/42/detail'))"));
     await cdp("Browser.setPermission",{permission:{name:"clipboard-read"},setting:"granted",origin:base});
     await dashboard("Page.bringToFront");
@@ -571,6 +589,7 @@ async function connect(url) {
       getComputedStyle(document.querySelector('#route-detail-tabs')).display!=='none' &&
       getComputedStyle(document.querySelector('#response-raw')).backgroundColor==='rgb(244, 248, 246)' &&
       document.querySelector('#route-http-modes [data-message-mode="compare"]').getAttribute('aria-pressed')==='true'`));
+    await checkMessageModeOrder(dashboard,"route-http-modes");
     assert.equal(await copied("request"),postRaw);
     const postResponse = await receiveCopiedResponse(wireMessage(await copied("response")));
     assert.equal(postResponse.status,200);
@@ -584,7 +603,7 @@ async function connect(url) {
     await uiClick(dashboard,"#graph-detail-minimize");
     assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && !document.querySelector('#graph-detail-restore').hidden && document.querySelector('#graph-detail-restore').textContent.includes('POST /api/items/42/detail')"));
     await uiClick(dashboard,"#graph-detail-restore");
-    assert(await evaluate(dashboard,"!document.querySelector('#route-inspector').hidden && document.querySelector('#graph-detail-restore').hidden && document.querySelector('#request-raw').textContent.startsWith('POST ')"));
+    await waitFor(() => evaluate(dashboard,"!document.querySelector('#route-inspector').hidden && document.querySelector('#graph-detail-restore').hidden && document.querySelector('#request-raw').textContent.startsWith('POST ')"),"그래프 상세 복원 후 요청 원문 표시");
     const initialInspector = await inspectorRect();
     await dragInspector("#graph-detail-header",-64,0);
     const movedInspector = await inspectorRect();
@@ -772,10 +791,11 @@ async function connect(url) {
     await waitFor(() => evaluate(dashboard,"document.querySelectorAll('#occurrence-list button').length === 2"),"문자열 중복 위치");
     assert(await evaluate(dashboard,"document.querySelector('#occurrence-type').textContent==='URL·경로' && document.querySelector('#string-list > button').textContent==='/api/items/export'"));
     const stringHeaders = {"Content-Type":"application/json","X-Webmap-Action":"sync"};
-    const exportGroup = (await read(capture + "/strings", {method:"POST",headers:stringHeaders,
+    const stringsUrl = archive + "/" + start.site + "/strings";
+    const exportGroup = (await read(stringsUrl, {method:"POST",headers:stringHeaders,
       body:JSON.stringify({query:"/api/items/export"})})).items[0];
     const fileId = exportGroup.positions[0].asset;
-    const scriptHits = (await read(capture + "/strings",{method:"POST",headers:stringHeaders,
+    const scriptHits = (await read(stringsUrl,{method:"POST",headers:stringHeaders,
       body:JSON.stringify({selected:exportGroup.id,asset:fileId})})).items[0].positions;
     await evaluate(dashboard,"const asset=document.querySelector('#string-asset');asset.value=" + JSON.stringify(fileId) + ";asset.dispatchEvent(new Event('change'))");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#string-list').textContent.includes('/api/items/export') && document.querySelector('#string-query').value==='/api/items/export'"),"파일 필터에서 검색어 유지");
@@ -797,6 +817,7 @@ async function connect(url) {
     assert(await evaluate(dashboard,`!document.querySelector('#js-http-panel').hidden &&
       [...document.querySelectorAll('#js-exchange > section')].every(section=>!section.hidden) &&
       document.querySelector('#js-http-modes [data-message-mode="compare"]').getAttribute('aria-pressed')==='true'`));
+    await checkMessageModeOrder(dashboard,"js-http-modes");
     await uiClick(dashboard,'#js-http-modes [data-message-mode="request"]');
     assert(await evaluate(dashboard,"document.querySelector('#js-response-raw').closest('section').hidden"));
     await uiClick(dashboard,"#js-evidence-tab");
@@ -861,6 +882,8 @@ async function connect(url) {
     assert.match(retention.request_body.text,/ARCHIVED_HTTP_LABEL/);
     assert.match(retention.response_body.text,/ARCHIVED_HTTP_LABEL/);
     assert(Object.values(retention.wire_request_headers || retention.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
+    const stored = await read(archive + "/" + start.site + "/records/" + retention.id);
+    assert.deepEqual(stored,{...retention,archived:true});
 
     const streaming = await evaluate(browserPage,"(async()=>{const r=await fetch('/api/stream-proof');window.fixtureReader=r.body.getReader();await window.fixtureReader.read();return r.status})()");
     assert.equal(streaming,200);

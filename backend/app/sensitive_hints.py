@@ -6,10 +6,6 @@ ASSIGNMENT = re.compile(
     r"""(?i)(?<![\w$])["']?(api[_-]?key|client[_-]?secret|access[_-]?token|password)["']?\s*[:=]\s*(["'])([^"'\r\n]{12,240})\2"""
 )
 PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
-URL_QUERY = re.compile(r"(https?://[^\s?'\"#]+)[?#][^\s'\"]*", re.IGNORECASE)
-NOTE_VALUE = re.compile(
-    r"(?i)\b(api[_-]?key|client[_-]?secret|access[_-]?token|token|password|authorization|cookie)\s*[:=]\s*[^\r\n,;]+"
-)
 
 
 def scan(text):
@@ -29,7 +25,3 @@ def scan(text):
             if len(hints) >= 50:
                 return hints
     return hints
-
-
-def redact_note(note):
-    return NOTE_VALUE.sub(r"\1=[가림]", URL_QUERY.sub(r"\1?[가림]", note))

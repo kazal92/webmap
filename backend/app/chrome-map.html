@@ -40,7 +40,7 @@
         <span id="capture-status" hidden></span>
       </div>
     </div>
-    <div id="routes" class="view split">
+    <div id="routes" class="split">
       <aside class="card" id="route-panel">
         <div class="panel-heading"><h2>경로</h2><span id="route-count"></span></div>
         <input id="route-query" type="search" placeholder="경로 또는 Method 검색" aria-label="경로 또는 Method 검색">
@@ -52,8 +52,8 @@
         <div id="route-tree" class="scroll"></div>
       </aside>
       <div id="route-divider" class="split-divider" role="separator" aria-label="경로 패널 너비" aria-orientation="vertical" aria-controls="route-panel route-inspector" aria-valuemin="16" aria-valuemax="66" aria-valuenow="24" tabindex="0"></div>
-      <article class="card detail" id="route-inspector">
-        <div id="route-detail-head" class="inspector-head">
+      <article class="card" id="route-inspector">
+        <div class="inspector-head">
           <div id="graph-detail-header" class="inspector-heading">
             <h2 id="route-title">경로를 선택하세요</h2>
             <span id="route-http-status" class="http-status" hidden></span>
@@ -74,8 +74,8 @@
         <div id="route-detail" hidden>
           <section id="route-http-panel" class="inspector-pane http-pane" role="tabpanel" aria-labelledby="route-http-tab">
             <div id="route-http-modes" class="detail-controls" role="group" aria-label="HTTP 원문 표시 방식" hidden>
-              <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
               <button type="button" data-message-mode="request" aria-pressed="false">요청</button>
+              <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
               <button type="button" data-message-mode="compare" aria-pressed="true">나란히</button>
             </div>
             <p id="exchange-empty" role="status" hidden></p>
@@ -112,14 +112,14 @@
         <button id="graph-detail-resize" type="button" aria-label="상세창 크기 조절" title="드래그 또는 방향키로 크기 조절" hidden></button>
       </article>
     </div>
-    <div id="scripts" class="view split" hidden>
+    <div id="scripts" class="split" hidden>
       <aside class="card" id="js-tree-panel">
         <h2>JS 파일 경로</h2>
         <input id="js-query" type="search" placeholder="JS 경로 검색" aria-label="JS 경로 검색">
         <div id="js-tree" class="scroll"></div>
       </aside>
       <div id="js-divider" class="split-divider" role="separator" aria-label="JS 트리 패널 너비" aria-orientation="vertical" aria-controls="js-tree-panel js-inspector" aria-valuemin="16" aria-valuemax="66" aria-valuenow="24" tabindex="0"></div>
-      <article class="card detail" id="js-inspector">
+      <article class="card" id="js-inspector">
         <div class="inspector-head">
           <div class="inspector-heading">
             <h2 id="js-title">JS 파일을 선택하세요</h2>
@@ -140,8 +140,8 @@
         <div id="js-detail" hidden>
           <section id="js-http-panel" class="inspector-pane http-pane" role="tabpanel" aria-labelledby="js-http-tab">
             <div id="js-http-modes" class="detail-controls" role="group" aria-label="JS HTTP 원문 표시 방식" hidden>
-              <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
               <button type="button" data-message-mode="request" aria-pressed="false">요청</button>
+              <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
               <button type="button" data-message-mode="compare" aria-pressed="true">나란히</button>
             </div>
             <p id="js-location" hidden></p>
@@ -159,7 +159,7 @@
         </div>
       </article>
     </div>
-    <div id="strings" class="view card" hidden>
+    <div id="strings" class="card" hidden>
       <div class="panel-heading"><h2>JS 문자열</h2><span id="string-count"></span></div>
       <p id="saved-strings-info" hidden>이 사이트에 저장된 JS 문자열이 없습니다. 확보한 소스는 JS 트리에서 열 수 있습니다.</p>
       <div id="live-strings">
@@ -180,7 +180,7 @@
         </section>
       </div>
     </div>
-    <section id="graph" class="view" hidden>
+    <section id="graph" hidden>
       <div id="graph-panel" class="card">
         <div class="filters">
           <input id="graph-query" type="search" placeholder="경로 또는 Method 검색" aria-label="그래프 경로 또는 Method 검색">
@@ -191,7 +191,7 @@
           <button id="graph-zoom-in" type="button" aria-label="확대">+</button>
           <button id="graph-fit" type="button">전체 맞춤</button>
           <button id="graph-sort-horizontal" type="button" aria-pressed="true">좌우 정렬</button>
-          <button id="graph-sort-vertical" type="button" aria-pressed="false">위아래 정렬</button>
+          <button id="graph-sort-vertical" type="button" aria-pressed="false">상하 정렬</button>
           <button id="graph-fullscreen" type="button" aria-pressed="false">전체화면</button>
           <span id="graph-legend" class="graph-legend" hidden>노란색 · JS 참조만</span>
         </div>

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unicodedata import normalize
 from uuid import uuid4
 
-from .chrome_store import DEFAULT_PROJECT, ChromeStore, clean_note
+from .chrome_store import DEFAULT_PROJECT, ChromeStore
 
 PROJECTS_DIR = Path(__file__).resolve().parents[2] / "projects"
 DATABASE_NAME = "chrome-map.sqlite3"
@@ -118,7 +118,7 @@ class ChromeProjects:
         return sorted((project for project, _ in self.stores()), key=lambda project: project["name"])
 
     def create_project(self, name):
-        name = clean_note(name)
+        name = name.strip()
         if not name:
             raise ValueError("프로젝트 이름을 입력하세요.")
         with self.locked():

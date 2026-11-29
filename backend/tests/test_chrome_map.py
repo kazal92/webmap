@@ -203,8 +203,10 @@ def test_local_capture_and_js_reverse_search(tmp_path):
         assert client.post(CAPTURE + "start", json={"origin": SITE}).status_code == 403
         assert client.post(CAPTURE + "start", headers=EXTENSION,
                            json={"origin": "http://127.0.0.1:8765"}).status_code == 422
-        sid = client.post(CAPTURE + "start", headers=EXTENSION, json={"origin": SITE}).raise_for_status().json()["id"]
+        session = client.post(CAPTURE + "start", headers=EXTENSION, json={"origin": SITE}).raise_for_status().json()
+        sid = session["id"]
         base = SESSIONS + "/" + sid
+        strings_url = SITES + "/" + session["site"] + "/strings"
 
         def record(path, method="GET", resource="Fetch", text='{"ok":true}', **fields):
             return {
@@ -254,7 +256,6 @@ fetch(runtimeAddress);
         assert routes["GET", "/api/items/preview"]["sources"] == ["CALL", "STRING"]
         assert not routes["GET", "/api/items/preview"]["records"]
         assert routes[None, "/api/items/export"]["sources"] == ["STRING"]
-        assert len(inventory["unresolved"]) == 2
         assert any(asset["status"] == "PARSE_ERROR" for asset in inventory["assets"])
         assert any(asset.get("map_status") == "MAP_UNAVAILABLE" for asset in inventory["assets"])
         assert inventory["sensitive"][0]["reason"]
@@ -289,12 +290,12 @@ fetch(runtimeAddress);
         assert transmitted["status_phrase"] == "Bad Gateway"
         assert transmitted["wire_response_headers"] == wire_only["wire_response_headers"]
         assert client.get(base + "/map").headers["cache-control"] == "no-store"
-        assert client.post(base + "/strings", json={}).status_code == 403
-        filtered = client.post(base + "/strings", headers=ACTION,
+        assert client.post(strings_url, json={}).status_code == 403
+        filtered = client.post(strings_url, headers=ACTION,
                                json={"query": "/api/items/export", "kind": "URL", "asset": js["id"]})
         group = filtered.raise_for_status().json()["items"][0]
         assert group["count"] == 2 and group["value"] == "/api/items/export"
-        positions = client.post(base + "/strings", headers=ACTION, json={"selected": group["id"]}).json()
+        positions = client.post(strings_url, headers=ACTION, json={"selected": group["id"]}).json()
         locations = positions["items"][0]["positions"]
         assert len(locations) == 2 and locations[0]["range"] != locations[1]["range"]
 
@@ -305,7 +306,7 @@ fetch(runtimeAddress);
         assert [raw_source(item) for item in locations] == ["/api/items/export"] * 2
         assert raw_source(template) == "client.get(`/items/${id}/detail?sort=asc`)"
         assert raw_source(template["callers"][0]) == "detail(id)"
-        escaped = client.post(base + "/strings", headers=ACTION, json={"query": "local chunk"}).json()["items"][0]
+        escaped = client.post(strings_url, headers=ACTION, json={"query": "local chunk"}).json()["items"][0]
         assert raw_source(escaped["positions"][0]) == r"local\x20chunk"
         repeated = js | {"id": str(uuid4())}
         assert submit(repeated).is_success
@@ -313,6 +314,7 @@ fetch(runtimeAddress);
         assert next(item["asset"] for item in scripts if item["id"] == repeated["id"]) == js["id"]
         script_refs = client.get(base + "/scripts/" + js["id"] + "/references").raise_for_status().json()
         assert any(item["kind"] == "STRING" and item["path"] == "/api/items/export" for item in script_refs)
+        assert sum(item["kind"] == "DYNAMIC" for item in script_refs) == 2
         assert client.get(base + "/scripts/" + post["id"] + "/references").status_code == 404
 
         source_map = record("/detail-chunk.js.map", text='{"version":3,"sources":["detail.ts"],"names":[],"mappings":"AAAA;AAAA;AAAA;AAAA;AAAA;AAAA;AAAA;AAAA"}')
@@ -354,7 +356,7 @@ def test_http_js_analysis_and_reviews_resume_after_restart(tmp_path):
         item = {
             "id": item_id or str(uuid4()), "url": origin + path, "document": origin + "/shop", "at": at,
             "resource": resource, "method": method, "status": status,
-            "request_headers": {"Cookie": "session=PRIVATE_COOKIE_12345"},
+            "request_headers": {"Cookie": "session=PRIVATE_COOKIE_12345", "X-Capture-Fixture": "fixture-value"},
             "wire_request_headers": {"Authorization": "Bearer PRIVATE_WIRE_12345"},
             "request_body": {"state": "available", "text": "PRIVATE_REQUEST_12345"},
             "response_body": {"state": "available", "text": text},
@@ -373,22 +375,28 @@ def test_http_js_analysis_and_reviews_resume_after_restart(tmp_path):
         return item
 
     path = "/api/items/{id}/detail"
-    note = "상세 조회 권한 확인 필요"
+    note = "  상세 조회 ?page=2\nCookie: SYNTHETIC_REVIEW_VALUE  "
     with client() as web:
         session = start(web, SITE)
         site = SITES + "/" + session["site"]
-        chunk_path = "/detail-chunk.js?check=PRIVATE_ASSET_QUERY_12345"
+        chunk_file = "detail chunk.js"
+        chunk_path = "/token/detail%20chunk.js?check=PRIVATE_ASSET_QUERY_12345"
         source = """
 function detail(id) { return fetch(`/api/items/${id}/detail`); }
-fetch('/api/items/preview');
+fetch('/api/items/preview?filter=demo');
 const example = 'PRIVATE_JS_LITERAL_12345';
+//# sourceMappingURL=detail-chunk.js.map?v=2
 """
         script = record(web, session, chunk_path, resource="Script", text=source)
+        source_map = record(web, session, "/token/detail-chunk.js.map?v=2", text=json.dumps({
+            "version": 3, "sources": ["src/components/detail.ts"], "names": [],
+            "mappings": "AAAA;AACA;AACA;AACA;AACA",
+        }))
         get = record(web, session, "/api/items/42/detail?check=PRIVATE_QUERY_12345", at=1100, json_body=True,
-                     initiator=[{"url": script["url"], "line": 2, "column": 30}])
+                     initiator=[{"url": script["url"], "line": 2, "column": 30, "function": "fixture.detail"}])
         repeat = record(web, session, chunk_path, resource="Script", text=source, at=1200)
         record(web, session, "/api/items/42/detail", method="POST", status=204)
-        record(web, session, "/api/token/SHORT_PRIVATE?check=PRIVATE_QUERY_12345")
+        plain = record(web, session, "/api/token/SHORT_PRIVATE?check=PRIVATE_QUERY_12345", method="POST")
         # 지도 화면을 먼저 열지 않아도 정상 종료 시 JS 근거를 저장한다.
         web.post(CAPTURE + session["id"] + "/stop", headers=EXTENSION, json={}).raise_for_status()
         entries = {(row["method"], row["path"]): row for row in web.get(site + "/map").json()["routes"]}
@@ -396,53 +404,72 @@ const example = 'PRIVATE_JS_LITERAL_12345';
         get_route = site + "/routes/" + entries["GET", path]["id"]
         post_route = site + "/routes/" + entries["POST", path]["id"]
         assert web.patch(get_route, json={"state": "REVIEWED", "note": note, "version": 0}).status_code == 403
-        invalid = {"state": "REVIEWED", "note": "Cookie: PRIVATE_REVIEW_12345", "version": 0}
-        assert web.patch(get_route, headers=review_action, json=invalid).status_code == 422
         review = {"state": "NEEDS_REVIEW", "note": note, "version": 0}
         assert web.patch(get_route, headers=review_action, json=review).json() == review | {"version": 1}
         assert web.patch(get_route, headers=review_action, json=review).status_code == 409
         assert web.get(post_route).json()["review"]["note"] == ""
-        live = web.get(SESSIONS + "/" + session["id"] + "/records/" + get["id"]).json()
-        assert "PRIVATE_PERSON" in live["request_body"]["text"]
+        live = web.get(SESSIONS + "/" + session["id"] + "/records/" + get["id"]).raise_for_status().json()
+        live_script = web.get(SESSIONS + "/" + session["id"] + "/records/" + script["id"]).raise_for_status().json()
+        live_map = web.get(SESSIONS + "/" + session["id"] + "/records/" + source_map["id"]).raise_for_status().json()
+        live_script_refs = web.get(SESSIONS + "/" + session["id"] + "/scripts/" + script["id"] + "/references").raise_for_status().json()
+        live_record_url = SESSIONS + "/" + session["id"] + "/records/" + get["id"]
+        saved_record_url = site + "/records/" + get["id"]
+        live_refs = web.get(live_record_url + "/references").raise_for_status().json()
+        assert any(row["match"] == "TEMPLATE" for row in live_refs)
+        live_initiator = web.get(live_record_url + "/initiators/0").raise_for_status().json()
+        assert live_initiator["original"]["file"] == "src/components/detail.ts"
         saved_record = web.get(site + "/records/" + get["id"]).raise_for_status().json()
+        assert saved_record == live | {"archived": True}
+        assert start(web, SITE)["id"] != session["id"]
+        assert web.get(site + "/records/" + get["id"]).json() == saved_record
 
     with client() as restarted:
         assert restarted.get(SESSIONS).json() == []
         restored = restarted.get(get_route).json()
         assert restored["review"]["note"] == note
         assert restored["statuses"] == [{"side": "BROWSER", "code": 200}]
-        assert any(item["file"] == "detail-chunk.js" and item["function"] == "detail" for item in restored["locations"])
+        assert any(item["file"] == chunk_file and item["function"] == "detail" and
+                   item["original_file"] == "src/components/detail.ts" for item in restored["locations"])
         runtime = next(item for item in restored["locations"] if item["kind"] == "RUNTIME")
+        assert (runtime["file"], runtime["function"]) == (chunk_file, "fixture.detail")
         assert (runtime["line"], runtime["column"], runtime["script"]["asset"]) == (2, 30, script["id"])
         js_map = restarted.get(site + "/map").json()
         assert {(row["id"], row["asset"], row["url"]) for row in js_map["scripts"]} == {
-            (script["id"], script["id"], SITE + "/detail-chunk.js"),
-            (repeat["id"], script["id"], SITE + "/detail-chunk.js"),
+            (script["id"], script["id"], script["url"]),
+            (repeat["id"], script["id"], repeat["url"]),
         }
         assert len(js_map["assets"]) == 1 and js_map["assets"][0]["status"] == "OK"
         js_url = site + "/scripts/" + script["id"]
         js = restarted.get(js_url).raise_for_status().json()
-        assert js["response_body"]["text"] == source
+        assert {field: js[field] for field in live_script} == live_script
+        assert restarted.get(site + "/records/" + script["id"]).json() == live_script | {"archived": True}
+        assert restarted.get(site + "/records/" + source_map["id"]).json() == live_map | {"archived": True}
+        assert not any(row["path"].endswith(".map") for row in js_map["routes"])
+        assert js["references"] == live_script_refs
+        archived = {"session": session["id"], "archived": True}
+        assert restarted.get(saved_record_url + "/references").json() == [ref | archived for ref in live_refs]
+        assert restarted.get(saved_record_url + "/initiators/0").json() == live_initiator
         call = next(item for item in js["references"] if item["kind"] == "CALL" and item["path"] == "/api/items/preview")
-        assert call["line"] == 3 and source[slice(*call["range"])] == "fetch('/api/items/preview')"
+        assert call["line"] == 3 and source[slice(*call["range"])] == "fetch('/api/items/preview?filter=demo')"
+        assert call["target"] == "/api/items/preview?filter=demo"
+        assert call["url"] == script["url"] and call["original"]["file"] == "src/components/detail.ts"
+        preview_route = entries["GET", "/api/items/preview"]["id"]
+        assert call | archived in restarted.get(site + "/routes/" + preview_route + "/references").json()
         repeated = restarted.get(site + "/scripts/" + repeat["id"]).json()
         assert repeated["id"] == repeat["id"]
         assert repeated["references"] == js["references"]
         assert repeated["response_body"] == js["response_body"]
         assert restarted.get(site + "/records/" + get["id"]).json() == saved_record
-        assert saved_record["request_headers"]["Cookie"] == "[가림]"
-        assert saved_record["wire_request_headers"]["Authorization"] == "[가림]"
-        assert saved_record["response_headers"]["Set-Cookie"] == "[가림]"
-        assert "PRIVATE_QUERY" not in saved_record["url"]
-        assert json.loads(saved_record["request_body"]["text"]) == {"count": 2, "name": "[가림]", "email": "[가림]"}
-        assert json.loads(saved_record["response_body"]["text"]) == {
-            "items": [], "nested": {"token": "[가림]", "이름": "[가림]"}, "debug": "[가림]", "ok": True
-        }
+        plain_saved = restarted.get(site + "/records/" + plain["id"]).raise_for_status().json()
+        assert plain_saved["url"] == plain["url"]
+        assert plain_saved["request_body"] == plain["request_body"]
+        assert plain_saved["response_body"] == plain["response_body"]
         strings = restarted.post(site + "/strings", headers=ACTION, json={"query": "PRIVATE_JS_LITERAL"})
         group = strings.raise_for_status().json()["items"][0]
         assert group["count"] == 1
         occurrence = group["positions"][0]
         assert occurrence["asset"] == script["id"] and occurrence["archived"]
+        assert occurrence["url"] == script["url"]
         assert source[slice(*occurrence["range"])] == "PRIVATE_JS_LITERAL_12345"
         assert restarted.get(SESSIONS + "/" + session["id"] + "/records/" + get["id"]).status_code == 404
         same = start(restarted, SITE)
@@ -455,6 +482,8 @@ const example = 'PRIVATE_JS_LITERAL_12345';
         retained = next(row for row in rows if (row["path"], row["method"]) == (path, "GET"))
         assert len(retained["records"]) == 2
         assert sum(row["id"] == get["id"] for row in retained["records"]) == 1
+        assert next(row for row in retained["records"] if row["id"] == get["id"])["url"] == get["url"]
+        assert restarted.get(site + "/records/" + get["id"]).json() == saved_record
         assert [row["code"] for row in restarted.get(get_route).json()["statuses"]] == [200, 403]
         wrong = SITES + "/" + other["site"] + "/routes/" + entries["GET", path]["id"]
         assert restarted.get(wrong).status_code == 404
@@ -465,9 +494,16 @@ const example = 'PRIVATE_JS_LITERAL_12345';
     with sqlite3.connect(tmp_path / "projects" / "기본 프로젝트" / "chrome-map.sqlite3") as db:
         dump = "\n".join(db.iterdump())
         assert db.execute("SELECT COUNT(*) FROM chrome_script_bodies").fetchone() == (1,)
-    assert "PRIVATE_JS_LITERAL_12345" in dump
-    assert "PRIVATE_" not in dump.replace("PRIVATE_JS_LITERAL_12345", "") and "SHORT_PRIVATE" not in dump
-    assert "private@example.com" not in dump
+        # Simulate the earlier archive format that saved an empty link filename and a grouped frame URL.
+        message = json.loads(db.execute("SELECT message FROM chrome_records WHERE id=?", (get["id"],)).fetchone()[0])
+        message["initiator"][0]["url"] = SITE + "/token/{id}"
+        db.execute("UPDATE chrome_records SET message=? WHERE id=?", (json.dumps(message), get["id"]))
+        db.execute("UPDATE chrome_runtime_links SET file='' WHERE script=?", (script["id"],))
+    with client() as restarted:
+        fallback = restarted.get(saved_record_url + "/initiators/0").raise_for_status().json()
+        assert fallback == {"asset": script["id"], "original": None}
+    for value in ("PRIVATE_JS_LITERAL_12345", "PRIVATE_COOKIE_12345", "PRIVATE_WIRE_12345", "private@example.com"):
+        assert value in dump
     assert "/api/token/{id}" in dump
 
 
@@ -555,7 +591,9 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         assert web.get(original).json()["review"]["note"] == "기존 메모"
         assert dbfile.read_bytes() == initial_bytes
         assert web.get(SITES + "/" + site + "/map").is_success
-        added = web.post(projects, headers=ACTION, json={"name": "별도 재점검"}).raise_for_status().json()
+        project_name = "별도 재점검 ?page=2"
+        added = web.post(projects, headers=ACTION, json={"name": project_name}).raise_for_status().json()
+        assert added["name"] == project_name
         opts = {"project": added["id"], "origin": SITE}
         started = web.post(CAPTURE + "start", headers=EXTENSION, json=opts).raise_for_status().json()
         sid = started["id"]
@@ -578,11 +616,11 @@ def test_existing_archive_migrates_and_same_origin_projects_are_isolated(tmp_pat
         assert web.post(CAPTURE + "start", headers=EXTENSION, json=opts | {"resume": True}).status_code == 409
     assert dbfile.read_bytes() == initial_bytes
     assert {path.parent.name for path in (tmp_path / "projects").glob("*/chrome-map.sqlite3")} == {
-        "기존 Chrome 지도", "별도 재점검"
+        "기존 Chrome 지도", "별도 재점검 _page=2"
     }
     restarted = ChromeProjects(tmp_path / "projects", dbfile)
     assert restarted.site(site).detail(site, legacy)["review"]["note"] == "기존 메모"
-    assert len(restarted.projects()) == 2
+    assert {p["name"] for p in restarted.projects()} == {"기존 Chrome 지도", project_name}
 
 
 def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp_path):
@@ -656,7 +694,9 @@ def test_delete_project_preserves_other_project_and_does_not_restore_default(tmp
 def test_interrupted_migration_resumes_and_folder_names_are_portable(tmp_path, monkeypatch):
     dbfile = tmp_path / "chrome-map.sqlite3"
     old = ChromeStore(dbfile)
-    added = old.create_project("../테스트:2")
+    project_id = uuid4().hex
+    with old.database(write=True) as db:
+        db.execute("INSERT INTO chrome_projects VALUES (?,?)", (project_id, "../테스트:2"))
     original = dbfile.read_bytes()
     root = tmp_path / "projects"
     store = ChromeProjects(root, dbfile)
@@ -672,8 +712,8 @@ def test_interrupted_migration_resumes_and_folder_names_are_portable(tmp_path, m
     assert len(list(root.glob("*/chrome-map.sqlite3"))) == 1
 
     restarted = ChromeProjects(root, dbfile)
-    assert {p["id"] for p in restarted.projects()} == {added["id"], "legacy"}
-    assert restarted.project(added["id"]).path.parent.name == "_테스트_2"
+    assert {p["id"] for p in restarted.projects()} == {project_id, "legacy"}
+    assert restarted.project(project_id).path.parent.name == "_테스트_2"
     assert dbfile.read_bytes() == original
     for name in ("CON.txt", "con.TXT"):
         created = restarted.create_project(name)

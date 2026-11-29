@@ -124,6 +124,20 @@ def script_at(versions, frame, at):
                key=lambda row: row.at, default=None)
 
 
+def resolve_initiator(frame, at, rows):
+    script = script_at(script_versions(rows), frame, at)
+    if script is None:
+        return {"asset": None, "original": None}
+    maps = {}
+    for row in rows:
+        if resource_type(row) == "map" and row.response_body.state == "available":
+            maps.setdefault(urldefrag(row.url)[0], {})[row.response_body.text] = row
+    source_map, _ = source_map_for(script, maps)
+    position = {"line": frame.line, "column": frame.column}
+    original = parser("", source_map, position=position).get("original") if source_map else None
+    return {"asset": str(script.id), "original": original}
+
+
 @dataclass
 class Capture:
     id: UUID
@@ -650,7 +664,6 @@ def router(token, config, *, host, port, token_override=False):
             "routes": list(analysis["routes"].values()), "assets": analysis["assets"],
             "scripts": session.scripts(),
             "sensitive": analysis["sensitive"],
-            "unresolved": [entry for entry in analysis["references"] if entry["kind"] == "DYNAMIC"],
         }
 
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}")
@@ -681,17 +694,7 @@ def router(token, config, *, host, port, token_override=False):
         frame = request.initiator[index]
         with session.lock:
             rows = tuple(session.records.values())
-        script = script_at(script_versions(rows), frame, request.at)
-        if script is None:
-            return {"asset": None, "original": None}
-        maps = {}
-        for row in rows:
-            if resource_type(row) == "map" and row.response_body.state == "available":
-                maps.setdefault(urldefrag(row.url)[0], {})[row.response_body.text] = row
-        source_map, _ = source_map_for(script, maps)
-        position = {"line": frame.line, "column": frame.column}
-        original = parser("", source_map, position=position).get("original") if source_map else None
-        return {"asset": str(script.id), "original": original}
+        return resolve_initiator(frame, request.at, rows)
 
     @api.get(VIEW_PREFIX + "/{sid}/scripts/{rid}/references")
     def script_refs(sid: UUID, rid: UUID):
@@ -735,10 +738,6 @@ def router(token, config, *, host, port, token_override=False):
                 found.append({**group, "positions": positions[:1], "count": len(positions)})
             total += 1
         return {"total": total, "items": found}
-
-    @api.post(VIEW_PREFIX + "/{sid}/strings")
-    def string_list(sid: UUID, search: StringQuery):
-        return string_page(existing(sid).current()["strings"], search)
 
     @api.post(SAVED_PREFIX + "/{site}/strings")
     def site_strings(site: str, search: StringQuery):
@@ -784,7 +783,7 @@ def router(token, config, *, host, port, token_override=False):
         routes = store_call(project.routes, site)
         if routes is None:
             raise HTTPException(404)
-        return {"routes": routes, "sensitive": [], "unresolved": [], **store_call(project.scripts, site)}
+        return {"routes": routes, **store_call(project.scripts, site)}
 
     def project_for_site(site):
         project = store_call(store.site, site)
@@ -792,12 +791,42 @@ def router(token, config, *, host, port, token_override=False):
             raise HTTPException(404)
         return project
 
-    @api.get(SAVED_PREFIX + "/{site}/records/{record}")
-    def saved_record(site: str, record: UUID):
-        saved = store_call(project_for_site(site).record, site, str(record))
+    def read_saved_record(site, record):
+        project = project_for_site(site)
+        saved = store_call(project.record, site, str(record))
         if saved is None:
             raise HTTPException(404)
+        return project, saved
+
+    @api.get(SAVED_PREFIX + "/{site}/records/{record}")
+    def saved_record(site: str, record: UUID):
+        _, saved = read_saved_record(site, record)
         return with_status_phrase(saved) | {"archived": True}
+
+    @api.get(SAVED_PREFIX + "/{site}/records/{record}/references")
+    def saved_request_refs(site: str, record: UUID):
+        project, saved = read_saved_record(site, record)
+        return find_references(Record.model_validate(saved), store_call(project.record_references, site, str(record)))
+
+    @api.get(SAVED_PREFIX + "/{site}/records/{record}/initiators/{index}")
+    def saved_initiator_source(site: str, record: UUID, index: int):
+        project, saved = read_saved_record(site, record)
+        row = Record.model_validate(saved)
+        if not 0 <= index < len(row.initiator):
+            raise HTTPException(404)
+        frame = row.initiator[index]
+        captured = store_call(project.source_records, site, str(record), urldefrag(frame.url)[0])
+        source = resolve_initiator(frame, row.at, [Record.model_validate(item) for item in captured])
+        if source["asset"] is None:
+            source["asset"] = store_call(project.legacy_initiator, site, str(record), frame.url, frame.line, frame.column)
+        return source
+
+    @api.get(SAVED_PREFIX + "/{site}/routes/{route}/references")
+    def saved_route_refs(site: str, route: str):
+        references = store_call(project_for_site(site).route_references, site, route)
+        if references is None:
+            raise HTTPException(404)
+        return references
 
     @api.get(SAVED_PREFIX + "/{site}/scripts/{script}")
     def saved_script(site: str, script: UUID):
@@ -806,7 +835,7 @@ def router(token, config, *, host, port, token_override=False):
         if saved is None:
             raise HTTPException(404)
         record = store_call(project.record, site, str(script))
-        return with_status_phrase(record) | saved | {"archived": True} if record else saved
+        return saved | with_status_phrase(record) | {"archived": True} if record else saved
 
     @api.get(SAVED_PREFIX + "/{site}/routes/{route}")
     def saved_detail(site: str, route: str):
@@ -821,8 +850,6 @@ def router(token, config, *, host, port, token_override=False):
             result = store_call(project_for_site(site).review, site, route, review.state, review.note, review.version)
         except ReviewConflict:
             raise HTTPException(409, "다른 화면에서 메모가 갱신됐습니다. 초안을 복사한 뒤 경로를 다시 여세요.") from None
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from None
         if result is None:
             raise HTTPException(404)
         return result

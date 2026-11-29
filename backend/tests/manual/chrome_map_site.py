@@ -249,13 +249,14 @@ def run(folder, args):
                         f"http://127.0.0.1:{other_port}/"], check=True, timeout=120)
         project_databases = list((folder / "projects").glob("*/chrome-map.sqlite3"))
         assert project_databases
-        for file in project_databases:
-            assert b"LOCAL_ONLY_HTTP_" not in file.read_bytes()
         with sqlite3.connect(max(project_databases, key=lambda file: file.stat().st_size)) as db:
             assert db.execute("SELECT 1 FROM chrome_script_bodies WHERE instr(source, ?) > 0 LIMIT 1",
                               ("SYNTHETIC_PRIVATE_314159",)).fetchone()
-            assert db.execute("SELECT 1 FROM chrome_records WHERE instr(message, ?) > 0 LIMIT 1",
-                              ("ARCHIVED_HTTP_LABEL",)).fetchone()
+            raw_http = db.execute("SELECT message FROM chrome_records WHERE instr(message, ?) > 0 LIMIT 1",
+                                  ("ARCHIVED_HTTP_LABEL",)).fetchone()
+            assert raw_http and all(marker in raw_http[0] for marker in (
+                "LOCAL_ONLY_HTTP_QUERY", "LOCAL_ONLY_HTTP_AUTH", "local_only_http_person@example.com",
+            ))
         stop(webapp[0], process_group=True)
         restarted = launch("dashboard-restart", app_cmd, child_env=app_env, process_group=True)
         wait_for(base + "/chrome-map", *restarted)

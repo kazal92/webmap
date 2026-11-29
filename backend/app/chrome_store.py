@@ -9,30 +9,21 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from threading import Lock
 from urllib.parse import unquote, urlsplit
-from uuid import uuid4
 
 from .chrome_analysis import DYNAMIC, observed_route_path, record_summary, request_fields, resource_type
-from .chrome_http_archive import archived_exchange
 from .js_parser import sha
-from .sensitive_hints import PRIVATE_KEY, redact_note
 
 LABEL = re.compile(r"[\w.-]{1,64}\Z")
-IDENTIFIER = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{0,63}\Z")
 OPAQUE = re.compile(
     r"(?i)(?:[0-9]+|[a-f0-9]{16,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
     r"|(?:sk|rk|ghp|gho|ghu|ghs|xoxb|xoxp)[_-][\w.-]+)\Z"
 )
-SCRIPT_HASH = re.compile(r"(?i)[a-f0-9]{16,60}\.(?:js|cjs|mjs)\Z")
 SENSITIVE_PARENT = {
     "access-token", "activation", "api-key", "apikey", "authorization", "credential",
     "email", "invite", "otp", "password", "password-reset", "recovery", "reset-password",
     "secret", "session", "token", "verify-email",
 }
 FIXED_ACTION = {"check", "exchange", "refresh", "reset", "revoke", "validate", "verify"}
-MEMO_SECRET_FIELD = re.compile(
-    r"""(?i)\b(?:authorization|set-cookie|cookie|password|api[_-]?key|(?:access[_-]?)?token|client[_-]?secret)["']?\s*[:=]\s*\S"""
-)
-MEMO_QUERY = re.compile(r"[?&][\w%-]+=[^\s]+")
 DEFAULT_PROJECT = "legacy"
 SITE_COLUMNS = """(
     id TEXT PRIMARY KEY, origin TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
@@ -127,65 +118,21 @@ def archive_route(scope, path, method, project=DEFAULT_PROJECT):
     return {"saved_id": archive_route_id(archive_site_id(scope, project), saved, method), "saved_path": saved}
 
 
-def clean_note(note):
-    if (redact_note(note) != note or PRIVATE_KEY.search(note) or MEMO_SECRET_FIELD.search(note)
-            or MEMO_QUERY.search(note)):
-        raise ValueError("메모에서 인증정보나 쿼리 값을 지운 뒤 저장하세요.")
-    return note.strip()
-
-
 def location_file(value):
     try:
-        parts = unquote(urlsplit(value).path).replace("\\", "/").rsplit("/", 2)
+        path = unquote(urlsplit(value).path)
     except ValueError:
         return ""
-    clean = parts[-1]
-    parent = parts[-2].casefold().replace("_", "-") if len(parts) > 1 else ""
-    if parent in SENSITIVE_PARENT:
-        return ""
-    if SCRIPT_HASH.fullmatch(clean) or (LABEL.fullmatch(clean) and clean not in {".", ".."}
-                                       and not OPAQUE.fullmatch(clean.rsplit(".", 1)[0])):
-        return clean
-    return ""
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
 
 
 def location_row(route, kind, item):
     file = location_file(item.get("url", ""))
-    function = item.get("function") or ""
     original = item.get("original") or {}
-    original_file = location_file(original.get("file", ""))
     return (
-        route, kind, file, function if IDENTIFIER.fullmatch(function) and not OPAQUE.fullmatch(function) else "",
-        item["line"], item["column"], original_file,
-        original.get("line", 0) if original_file else 0,
-        original.get("column", 0) if original_file else 0,
+        route, kind, file, item.get("function") or "", item["line"], item["column"],
+        original.get("file") or "", original.get("line", 0), original.get("column", 0),
     )
-
-
-def script_url(url):
-    parsed = urlsplit(url)
-    path, _, _ = parsed.path.rpartition("/")
-    file = location_file(url)
-    saved = archived_path(path) if path else ""
-    return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], path=saved + "/" + (file or "{id}"),
-                           query="", fragment="").geturl()
-
-
-def saved_reference(entry):
-    _, _, _, function, line, column, original_file, original_line, original_column = location_row("", "", entry)
-    path = archived_path(entry["path"]) if entry.get("path") else None
-    return {
-        "asset": entry["asset"], "kind": entry["kind"], "method": entry.get("method"),
-        "origin": entry.get("origin"), "path": path, "target": path, "dynamic": entry.get("dynamic", False),
-        "url": script_url(entry["url"]), "function": function, "line": line, "column": column,
-        "range": entry.get("range"),
-        "fields": entry.get("fields", []),
-        "original": {"file": original_file, "line": original_line, "column": original_column} if original_file else None,
-        "callers": [
-            call for call in entry.get("callers", [])
-            if IDENTIFIER.fullmatch(call["function"]) and not OPAQUE.fullmatch(call["function"])
-        ],
-    }
 
 
 def add_route(db, site, path, method, source):
@@ -252,17 +199,6 @@ class ChromeStore:
                 return [{"id": DEFAULT_PROJECT, "name": "기본 프로젝트"}]
             return [dict(row) for row in db.execute("SELECT id,name FROM chrome_projects ORDER BY name,id")]
 
-    def create_project(self, name):
-        name = clean_note(name)
-        if not name:
-            raise ValueError("프로젝트 이름을 입력하세요.")
-        pid = uuid4().hex
-        with self.database(write=True) as db:
-            changed = db.execute("INSERT OR IGNORE INTO chrome_projects VALUES (?,?)", (pid, name)).rowcount
-            if not changed:
-                raise ValueError("같은 이름의 프로젝트가 있습니다.")
-        return {"id": pid, "name": name}
-
     def delete_project(self, project):
         with self.database(write=True) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -279,13 +215,17 @@ class ChromeStore:
 
     def observe(self, scope, row, project=DEFAULT_PROJECT, capture=None):
         path = observed_route_path(row)
-        script = capture is not None and resource_type(row) == "script"
-        if path is None and not script:
+        resource = resource_type(row) if path is None and capture is not None else None
+        script = resource == "script"
+        if path is None and resource not in {"script", "map"}:
             return
         site = archive_site_id(scope, project)
-        http_path = urlsplit(script_url(row.url)).path if script else archived_path(urlsplit(row.url).path)
-        message = archived_exchange(row, path=http_path, clean_path=archived_path,
-                                    script=script) if capture else None
+        body = row.response_body
+        source = body.text if script and body.state in {"available", "truncated"} else None
+        message = row.model_dump(mode="json") if capture is not None else None
+        if source is not None:
+            # The same script body can be shared by several HTTP records.
+            message["response_body"]["text"] = None
         with self.database(write=True) as db:
             db.execute("INSERT OR IGNORE INTO chrome_sites(id,origin,project) VALUES (?,?,?)", (site, scope, project))
             if message is not None and db.execute(
@@ -294,16 +234,15 @@ class ChromeStore:
                 return False
             rid = add_route(db, site, path, row.method, "HTTP") if path is not None else None
             if message is not None:
-                summary = record_summary(row) | {"url": message["url"], "session": capture, "archived": True}
+                summary = record_summary(row) | {"session": capture, "archived": True}
                 db.execute("INSERT INTO chrome_records VALUES (?,?,?,?,?,?,?)", (
                     site, str(row.id), capture, rid, row.at, json.dumps(summary),
-                    json.dumps(message | {"fields": request_fields(row.model_copy(update={
-                        "url": message["url"], "request_body": row.request_body.model_copy(update=message["request_body"])
-                    }))}),
+                    json.dumps(message | {"fields": request_fields(row)}),
                 ))
+            if resource == "map":
+                db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
+                return True
             if script:
-                body = row.response_body
-                source = body.text if body.state in {"available", "truncated"} else None
                 digest = sha(source) if source is not None else None
                 if digest is not None:
                     db.execute("INSERT OR IGNORE INTO chrome_script_bodies VALUES (?,?,?)", (site, digest, source))
@@ -312,7 +251,7 @@ class ChromeStore:
                     INSERT OR IGNORE INTO chrome_scripts
                     (id,site,capture,url,method,status,wire_status,at,body_state,digest,asset)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                """, (script_id, site, capture, script_url(row.url), row.method, row.status, row.wire_status, row.at,
+                """, (script_id, site, capture, row.url, row.method, row.status, row.wire_status, row.at,
                       body.state, digest, script_id)).rowcount
                 if changed:
                     db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
@@ -333,16 +272,16 @@ class ChromeStore:
         assets = {asset["id"]: asset for asset in snapshot["assets"]}
         references = defaultdict(list)
         for ref in snapshot["references"]:
-            references[ref["asset"]].append(saved_reference(ref))
+            references[ref["asset"]].append(ref)
         sensitive = defaultdict(list)
         for item in snapshot["sensitive"]:
-            sensitive[item["asset"]].append(saved_reference(item) | {"reason": item.get("reason")})
+            sensitive[item["asset"]].append(item)
         strings = defaultdict(list)
         for group in snapshot["strings"]:
             for position in group["positions"]:
                 strings[position["asset"]].append({
                     **{key: group[key] for key in ("id", "value", "kind", "dynamic")},
-                    "position": position | {"url": script_url(position["url"]), "session": capture, "archived": True},
+                    "position": position | {"session": capture, "archived": True},
                 })
         with self.database(write=True) as db:
             before = db.total_changes
@@ -428,8 +367,75 @@ class ChromeStore:
 
     def record(self, site, record):
         with self.database() as db:
-            row = db.execute("SELECT message FROM chrome_records WHERE site=? AND id=?", (site, record)).fetchone()
-            return json.loads(row[0]) if row else None
+            row = db.execute("""
+                SELECT r.message, b.source
+                FROM chrome_records r
+                LEFT JOIN chrome_scripts s ON s.site=r.site AND s.id=r.id
+                LEFT JOIN chrome_script_bodies b ON b.site=s.site AND b.digest=s.digest
+                WHERE r.site=? AND r.id=?
+            """, (site, record)).fetchone()
+            return self.record_message(row) if row is not None else None
+
+    @staticmethod
+    def record_message(row):
+        message = json.loads(row["message"])
+        if row["source"] is not None:
+            message["response_body"]["text"] = row["source"]
+        return message
+
+    def source_records(self, site, record, url):
+        with self.database() as db:
+            rows = db.execute("""
+                SELECT r.message, b.source
+                FROM chrome_records r
+                LEFT JOIN chrome_scripts s ON s.site=r.site AND s.id=r.id
+                LEFT JOIN chrome_script_bodies b ON b.site=s.site AND b.digest=s.digest
+                WHERE r.site=? AND r.route IS NULL
+                    AND r.capture=(SELECT capture FROM chrome_records WHERE site=? AND id=?)
+                    AND (s.id IS NULL OR substr(s.url,1,instr(s.url || '#','#')-1)=?)
+            """, (site, site, record, url))
+            return [self.record_message(row) for row in rows]
+
+    def legacy_initiator(self, site, record, url, line, column):
+        path = archived_path(urlsplit(url).path)
+        with self.database() as db:
+            rows = db.execute("""
+                SELECT l.file,l.script,s.url FROM chrome_runtime_links l
+                JOIN chrome_records r ON r.route=l.route AND r.at=l.at
+                JOIN chrome_scripts s ON s.site=r.site AND s.capture=r.capture AND s.id=l.script
+                WHERE r.site=? AND r.id=? AND l.file IN (?, '') AND l.line=? AND l.column=?
+                ORDER BY l.file DESC
+            """, (site, record, location_file(url), line, column))
+            # Earlier archives could omit the filename from the runtime link.
+            return next((row["script"] for row in rows if archived_path(urlsplit(row["url"]).path) == path), None)
+
+    @staticmethod
+    def stored_references(db, site, capture=None):
+        for row in db.execute("""
+            SELECT capture, analysis FROM chrome_scripts
+            WHERE site=? AND analysis IS NOT NULL AND (? IS NULL OR capture=?)
+        """, (site, capture, capture)):
+            for ref in json.loads(row["analysis"]).get("references", []):
+                yield ref | {"session": row["capture"], "archived": True}
+
+    def record_references(self, site, record):
+        with self.database() as db:
+            row = db.execute("SELECT capture FROM chrome_records WHERE site=? AND id=?", (site, record)).fetchone()
+            return list(self.stored_references(db, site, row["capture"])) if row else []
+
+    def route_references(self, site, route):
+        with self.database() as db:
+            row = db.execute("""
+                SELECT r.path, r.method, s.origin FROM chrome_routes r
+                JOIN chrome_sites s ON s.id=r.site WHERE r.site=? AND r.id=?
+            """, (site, route)).fetchone()
+            if row is None:
+                return None
+            return [
+                ref for ref in self.stored_references(db, site)
+                if ref["origin"] == row["origin"] and ref["path"] and archived_path(ref["path"]) == row["path"]
+                and (ref["method"] is None or ref["method"] == row["method"])
+            ]
 
     def save_analysis(self, scope, references, routes, project=DEFAULT_PROJECT):
         scoped = [
@@ -522,7 +528,6 @@ class ChromeStore:
             }
 
     def review(self, site, route, state, note, version):
-        note = clean_note(note)
         with self.database(write=True) as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM chrome_routes WHERE id=? AND site=?", (route, site)).fetchone():

@@ -9,7 +9,7 @@ const pageSize = 80;
 const collator = new Intl.Collator("ko", {numeric:true});
 const labels = {
   active:"캡처 중", paused:"일시 중지", user:"캡처 종료", detached:"Chrome 연결 해제",
-  outside_scope:"다른 출처로 이동해 종료", error:"캡처 연결 오류", saved:"저장된 지도",
+  outside_scope:"다른 출처로 이동해 종료", error:"캡처 연결 오류",
   HTTP:"HTTP 관찰", CALL:"JS 호출식", STRING:"문자열 참조",
   COMMENT:"주석", NAVIGATION:"화면 이동", DYNAMIC:"동적 주소 미해결",
   EXACT:"전체 경로 일치", TEMPLATE:"템플릿 일치",
@@ -17,7 +17,7 @@ const labels = {
   PENDING:"분석 대기", INCOMPLETE:"분석 완료 전 캡처 종료",
   RUNTIME:"실제 요청 시작 위치 · Chrome",
   OK:"분석 완료", PARSE_ERROR:"파싱 실패", ANALYZER_ERROR:"분석기 오류",
-  ANALYSIS_LIMIT:"분석 파일 한도 초과", available:"본문 확보", none:"본문 없음",
+  available:"본문 확보", none:"본문 없음",
   unavailable:"본문 미수집", truncated:"본문 일부만 확보", binary:"바이너리 본문",
   interrupted:"캡처 종료로 본문 미완료",
   CAPTURED_MAP:"원본 위치 있음", NO_MAP:"소스맵 참조 없음", MAP_UNAVAILABLE:"소스맵 미확보",
@@ -806,7 +806,7 @@ function renderExchange(record, prefix = "", range = null) {
   const encodable = !encoding || encoding.trim().toLowerCase() === "identity";
   const multipart = /^multipart\/form-data\b/i.test(contentType);
   part("request-meta").textContent = [url.host + (url.protocol === "https:" ? " · HTTPS" : " · HTTP"),
-    record.archived ? "저장본 · 민감값 가림" : "",
+    record.archived ? "저장본" : "",
     record.wire_request_headers ? "실제 전송 헤더" : "Chrome 관찰 헤더",
     labels[requestState], encodable ? "" : "압축 요청 본문 · 복사 불가",
     multipart ? "파일 업로드 본문 미확인 · 복사 불가" : ""].filter(Boolean).join(" · ");
@@ -1075,12 +1075,14 @@ async function renderDetail() {
   if (!route.records.some(row => row.id === recordId)) recordId = route.records[0]?.id || "";
   const captured = route.records.find(row => row.id === recordId);
   const showSaved = (!captured || captured.archived) && route.archived;
-  const showEvidence = Boolean(route.captures.length && !captured?.archived);
+  const archivedEvidence = showSaved && (Boolean(captured) || !route.captures.length);
+  const showEvidence = archivedEvidence || Boolean(route.captures.length);
   const cached = captured && latestDetail?.id === captured.id &&
     Boolean(latestDetail.archived) === Boolean(captured.archived) ? latestDetail : null;
   showHttpStatus("route-http-status",captured?.status ?? captured?.wire_status,cached?.status_phrase);
   el("live-controls").hidden = !captured;
   el("saved-evidence").hidden = !showSaved;
+  el("saved-positions").hidden = showEvidence;
   if (showSaved && reviewContext?.path !== siteURL() + "/routes/" + route.saved_id) {
     el("saved-positions").replaceChildren();
     el("saved-statuses").textContent = "불러오는 중";
@@ -1119,7 +1121,7 @@ async function renderDetail() {
       add(el("route-fields"), "p", field.kind + " · " + field.names.join(", ") + " · " + field.source);
     }
   }
-  if (showEvidence) void renderEvidence(site,generation,route,captured).catch(error => {
+  if (showEvidence) void renderEvidence(site,generation,route,captured,archivedEvidence).catch(error => {
     if (isActive(site,generation,detailGeneration)) statusError(error);
   });
 }
@@ -1130,13 +1132,15 @@ function clearEvidence() {
   el("evidence-list").replaceChildren();
 }
 
-async function renderEvidence(site,generation,route,captured) {
+async function renderEvidence(site,generation,route,captured,archived) {
   const host = el("evidence-list");
-  const candidates = captured ? [{session:captured.session,path:"/records/" + captured.id}] :
-    route.captures.map(session => ({session,path:"/routes/" + route.id}));
-  const lists = await Promise.all(candidates.map(async ({session,path}) => {
+  const base = archived ? siteURL() : captured && sessionURL(captured.session);
+  const candidates = captured ? [{session:captured.session,url:base + "/records/" + captured.id}] :
+    archived ? [{url:base + "/routes/" + route.saved_id}] :
+    route.captures.map(session => ({session,url:sessionURL(session) + "/routes/" + route.id}));
+  const lists = await Promise.all(candidates.map(async ({session,url}) => {
     try {
-      return (await load(sessionURL(session) + path + "/references")).map(entry => ({...entry,session}));
+      return (await load(url + "/references")).map(entry => ({session,...entry}));
     } catch (error) {
       if (error.status === 404) return [];
       throw error;
@@ -1146,6 +1150,9 @@ async function renderEvidence(site,generation,route,captured) {
   const results = lists.flat();
   const frames = captured ? latestDetail?.initiator || [] : [];
   const pending = sessionData.assets.some(asset => asset.status === "PENDING");
+  const fallback = archived && !results.length && !frames.length;
+  el("saved-positions").hidden = !fallback;
+  el("evidence").hidden = fallback;
   const signature = JSON.stringify([route.id,captured?.id,frames,results,pending]);
   if (signature === evidenceSignature) return;
   if (host.contains(el("source-preview"))) closePreview();
@@ -1222,7 +1229,8 @@ async function openRuntimeSource(frame, captured, index) {
   const generation = ++previewGeneration;
   const reading = () => isActive(site,generation,previewGeneration) && isRouteView() && recordId === captured.id;
   try {
-    const source = await load(sessionURL(captured.session) + "/records/" + captured.id + "/initiators/" + index);
+    const base = captured.archived ? siteURL() : sessionURL(captured.session);
+    const source = await load(base + "/records/" + captured.id + "/initiators/" + index);
     if (reading()) openJsOccurrence({...frame,...source,session:captured.session,runtime:true});
   } catch (error) {
     if (!reading()) return;
@@ -1282,15 +1290,10 @@ function renderJsTree() {
   else add(host,"p",query ? "검색 결과가 없습니다." : "보관 중인 JavaScript 요청이 없습니다.");
 }
 
-function renderJsReferences(entries, captured, observedRoutes) {
+function renderJsReferences(entries, captured, observed) {
   const host = el("js-references");
   host.replaceChildren();
   if (!entries.length) add(host,"p","이 파일에서 확인한 경로가 없습니다.");
-  const observed = new Map();
-  for (const route of observedRoutes) {
-    if (!observed.has(route.path)) observed.set(route.path,[]);
-    observed.get(route.path).push(route);
-  }
   for (const entry of entries) {
     const ref = {...entry,session:captured.session,archived:captured.archived};
     const row = renderPosition(host,ref,[labels[ref.kind],ref.method].filter(Boolean).join(" · "));
@@ -1317,9 +1320,17 @@ function clearJsEvidence() {
 
 function renderJsEvidence(references, sensitive, captured) {
   const paths = new Set(references.map(ref => ref.path));
-  const observed = sessionData.routes.filter(route => paths.has(route.path) && isObservedRoute(route));
+  const observed = new Map();
+  for (const route of sessionData.routes.filter(isObservedRoute)) {
+    const aliases = new Set([route.path,...route.records.map(record => new URL(record.url).pathname)]);
+    for (const path of aliases) {
+      if (!paths.has(path)) continue;
+      if (!observed.has(path)) observed.set(path,[]);
+      observed.get(path).push(route);
+    }
+  }
   const signature = JSON.stringify([captured.id,captured.session,references,sensitive,
-    observed.map(route => [route.id,route.path,route.method])]);
+    [...observed].map(([path,routes]) => [path,routes.map(route => [route.id,route.method])])]);
   if (signature === jsEvidenceSignature) return;
   if (el("js-evidence-panel").contains(el("source-preview"))) closePreview();
   jsEvidenceSignature = signature;
@@ -1526,6 +1537,8 @@ function setView(view) {
 function changeSite(id, origin = "") {
   siteId = id;
   siteOrigin = origin;
+  el("show-js-routes").checked = el("graph-js-routes").checked =
+    Boolean(id && localStorage.getItem("chrome-map-js-references:" + projectId + ":" + id) === "true");
   stringIndexRevision = "";
   sessionData = {routes:[],assets:[],scripts:[],sensitive:[]};
   reviewContext = null;
@@ -1914,6 +1927,8 @@ el("graph-query").addEventListener("input",() => {
 for (const id of ["show-js-routes","graph-js-routes"]) {
   el(id).addEventListener("change",event => {
     el("show-js-routes").checked = el("graph-js-routes").checked = event.currentTarget.checked;
+    if (siteId) localStorage.setItem("chrome-map-js-references:" + projectId + ":" + siteId,
+      String(event.currentTarget.checked));
     renderRouteView();
     void renderDetail().catch(statusError);
   });
