@@ -39,7 +39,7 @@ def runtime_python():
             return executable
     if not local.is_file():
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-    print("Pentest Map 실행 패키지를 준비합니다.", flush=True)
+    print("WebMap 실행 패키지를 준비합니다.", flush=True)
     subprocess.run(
         [str(local), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
         check=True,
@@ -91,7 +91,7 @@ def launch(open_browser, host="127.0.0.1", port=None):
         except OSError:
             if not same_instance():
                 raise ValueError(f"{base}에 연결할 수 없습니다. 포트 {port}를 사용하는 프로그램을 확인하거나 --port를 바꾸세요.") from None
-            print(f"Pentest Map {url}", flush=True)
+            print(f"WebMap {url}", flush=True)
             if open_browser:
                 webbrowser.open(url)
             return 0
@@ -103,7 +103,7 @@ def launch(open_browser, host="127.0.0.1", port=None):
         until = monotonic() + 25
         while monotonic() < until and server.poll() is None:
             if same_instance():
-                print(f"Pentest Map {url}", flush=True)
+                print(f"WebMap {url}", flush=True)
                 if open_browser:
                     webbrowser.open(url)
                 return server.wait()

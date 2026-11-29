@@ -283,6 +283,8 @@ async function connect(url) {
     let popup = await target(ext + "/popup.html");
     const dashboard = await target(base + "/chrome-map");
     await waitFor(() => evaluate(dashboard,"!!document.querySelector('#projects')?.options.length"),"프로젝트 목록");
+    assert.equal(await evaluate(dashboard,"document.querySelector('.brand').textContent"),"WebMap");
+    assert.equal(await evaluate(popup,"chrome.runtime.getManifest().name"),"WebMap Chrome 캡처");
     await uiClick(dashboard,"#project-create");
     await evaluate(dashboard,"document.querySelector('#project-name').value='상품몰 재점검';document.querySelector('#project-form').requestSubmit()");
     const selectedProject = await waitFor(async () => (await read(base + "/api/v1/chrome/projects"))

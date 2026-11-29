@@ -3,12 +3,13 @@ import subprocess
 import sqlite3
 from pathlib import Path
 from threading import Event, Thread
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import chrome_capture
+from app import chrome_capture, settings
 from app.chrome_analysis import find_references, path_template_matches
 from app.chrome_capture import Capture, Record
 from app.chrome_projects import ChromeProjects
@@ -107,6 +108,7 @@ def test_chrome_only_app_keeps_saved_launcher_settings(tmp_path, monkeypatch):
         assert home.headers["location"] == "/chrome-map"
         page = client.get(home.headers["location"]).raise_for_status()
         assert "default-src 'self'" in page.headers["content-security-policy"]
+        assert "<title>프로젝트 · WebMap</title>" in page.text
         assert "/chrome-map/cytoscape.js" in page.text
         assert client.get("/chrome-map/cytoscape.js").raise_for_status().content
         assert client.get("/api/v1/launcher/status").json()["mode"] == "chrome"
@@ -118,6 +120,23 @@ def test_chrome_only_app_keeps_saved_launcher_settings(tmp_path, monkeypatch):
         assert client.post(CAPTURE + "connect", headers=EXTENSION | {"X-Webmap-Browser-Key": "saved-key"}).is_success
     with TestClient(app, base_url=url, client=("192.0.2.10", 50000)) as other:
         assert other.get("/chrome-map").status_code == 403
+
+
+@pytest.mark.parametrize("legacy_file", ["config.toml", "config.launcher.json", "chrome-map.sqlite3"])
+def test_windows_webmap_name_keeps_existing_settings_path(tmp_path, monkeypatch, legacy_file):
+    environ = {"LOCALAPPDATA": str(tmp_path)}
+    monkeypatch.setattr(settings, "os", SimpleNamespace(name="nt", environ=environ))
+    current = tmp_path / "WebMap" / "config.toml"
+    legacy = tmp_path / "PentestMap" / "config.toml"
+    assert config_location() == (current, 8888)
+    legacy.parent.mkdir()
+    (legacy.parent / legacy_file).touch()
+    assert config_location() == (legacy, 8888)
+    current.parent.mkdir()
+    current.touch()
+    assert config_location() == (current, 8888)
+    environ["WEBMAP_CONFIG"] = str(tmp_path / "custom.toml")
+    assert config_location() == (tmp_path / "custom.toml", 8888)
 
 
 def test_lan_dashboard_opens_without_key_and_keeps_origin_checks(tmp_path, monkeypatch):

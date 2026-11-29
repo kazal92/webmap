@@ -240,7 +240,7 @@ def run(folder, args):
                                     f"--load-extension={extension}", "about:blank"])
         wait_for(base + "/chrome-map", *webapp)
         reused = subprocess.run(app_cmd, cwd=folder, env=app_env, check=True, capture_output=True, text=True, timeout=10)
-        assert base + "/chrome-map" in reused.stdout
+        assert f"WebMap {base}/chrome-map" in reused.stdout
         wait_for(site, *next_server)
         wait_for(f"http://127.0.0.1:{other_port}/", *other)
         debug = chrome_debug_url(profile, *chrome)

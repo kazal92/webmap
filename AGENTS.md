@@ -1,8 +1,8 @@
 
-# Pentest Map 개발 지침
+# WebMap 개발 지침
 
 ## 프로젝트 개요
-- 프로젝트명: Pentest Map 2.0
+- 프로젝트명: WebMap
 - 목적: 승인된 점검 범위에서 Chrome 확장으로 수집한 HTTP 요청·응답과 JavaScript를 프로젝트 지도에서 탐색하고 검토 근거를 남긴다.
 
 ## 개발 기준 문서

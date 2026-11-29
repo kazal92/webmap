@@ -288,7 +288,7 @@ async function connect(message) {
   try {
     result = await send(connection, "connect", {});
   } catch (error) {
-    if (error.status === 404) throw new Error("연결 확인 주소가 없습니다. Pentest Map 서버를 최신 코드로 다시 실행하세요.");
+    if (error.status === 404) throw new Error("연결 확인 주소가 없습니다. WebMap 서버를 최신 코드로 다시 실행하세요.");
     if (!error.status) throw new Error("로컬 서버에 연결할 수 없습니다. 주소와 실행 상태를 확인하세요.");
     throw error;
   }

@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Pentest Map Chrome 캡처",
+  "name": "WebMap Chrome 캡처",
   "version": "0.1.0",
   "minimum_chrome_version": "118",
   "permissions": ["activeTab", "debugger", "storage"],

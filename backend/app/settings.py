@@ -30,12 +30,18 @@ def read_config(path):
 
 
 def config_location():
+    if override := os.environ.get("WEBMAP_CONFIG"):
+        return Path(override).expanduser(), DEFAULT_PORT
     if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        config = base / "PentestMap" / "config.toml"
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local").expanduser()
+        config = base / "WebMap" / "config.toml"
+        legacy = base / "PentestMap" / config.name
+        legacy_files = (legacy, legacy.with_suffix(".launcher.json"), legacy.with_name("chrome-map.sqlite3"))
+        if not config.is_file() and any(path.is_file() for path in legacy_files):
+            config = legacy
     else:
         config = Path.home() / ".local" / "share" / "webmap" / "config.toml"
-    return Path(os.environ.get("WEBMAP_CONFIG") or config).expanduser(), DEFAULT_PORT
+    return config, DEFAULT_PORT
 
 
 def server_settings(path):

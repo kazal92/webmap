@@ -1,13 +1,13 @@
 # P0 환경 검증 기록
 
-이 기록의 명령과 자료는 [Gori 연동 검증 당시 작업본](https://github.com/kazal92/pentest-map/tree/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796)을 기준으로 한다. 현재 Chrome 지도 실행은 [README](../../README.md)를 따른다.
+이 기록의 명령과 자료는 [Gori 연동 검증 당시 작업본](https://github.com/kazal92/webmap/tree/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796)을 기준으로 한다. 현재 Chrome 지도 실행은 [README](../../README.md)를 따른다.
 
 WSL2에서 /home/kali/.local/bin/gori의 버전 출력은 **gori 0.9.4**였다. Python 3.12.8, pytest 8.4.1로 fixture를 검사했다. 이 기록의 범위는 WSL 실행 파일이다. [도움말 원문](help/)에는 최상위 도움말과 실행한 하위 명령별 옵션이 있다.
 
 ## 증거 구분
 
-- **직접 만든 입력**은 [synthetic.har](https://github.com/kazal92/pentest-map/blob/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/fixtures/gori/p0/synthetic.har)다. 허용 Origin은 https://p0.invalid:443 이며 같은 경로의 GET·POST, JS 응답, 302 응답을 포함한다. [합성 화면](https://github.com/kazal92/pentest-map/blob/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/fixtures/site/index.html)은 해시 이동, iframe, 민감 라벨 대역, 캔버스의 수동 Chrome 관찰용이다.
-- **실측 출력**은 [observed](https://github.com/kazal92/pentest-map/tree/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/fixtures/gori/p0/observed)에 있다. 별도 임시 프로젝트 DB에 HAR를 Gori CLI로 가져온 결과다. 운영 프로젝트나 프록시 캡처의 출력으로 일반화하지 않는다. 값이 포함된 예제 원문은 이 합성 자료에 한해 보관한다. 실제 자료는 원본을 Gori 안에 두고 저장 전에 정제한다.
+- **직접 만든 입력**은 [synthetic.har](https://github.com/kazal92/webmap/blob/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/fixtures/gori/p0/synthetic.har)다. 허용 Origin은 https://p0.invalid:443 이며 같은 경로의 GET·POST, JS 응답, 302 응답을 포함한다. [합성 화면](https://github.com/kazal92/webmap/blob/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/fixtures/site/index.html)은 해시 이동, iframe, 민감 라벨 대역, 캔버스의 수동 Chrome 관찰용이다.
+- **실측 출력**은 [observed](https://github.com/kazal92/webmap/tree/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/fixtures/gori/p0/observed)에 있다. 별도 임시 프로젝트 DB에 HAR를 Gori CLI로 가져온 결과다. 운영 프로젝트나 프록시 캡처의 출력으로 일반화하지 않는다. 값이 포함된 예제 원문은 이 합성 자료에 한해 보관한다. 실제 자료는 원본을 Gori 안에 두고 저장 전에 정제한다.
 - **미검증**은 실제 proxy 출처의 ID·세대 경계, 동시 유입 시 완전성, 범위 밖 데이터가 섞인 프로젝트의 격리, Chrome 배포 정책과 실제 이벤트 fixture다. P0 전체 게이트는 열려 있다. History의 1,000건 경계 실험은 [개발 계획](../../PLANS.md) 참조.
 
 | 명령 | 실측한 옵션과 구조 | P1 설계에 미치는 영향 |
@@ -48,7 +48,7 @@ python3 -m venv .venv
 
 ## 후속 실측 — WSL 실제 HTTP 프록시
 
-Gori 0.9.4, WSL Chrome 158.0.8127.36 headless. 격리된 임시 DB·CA와 로컬 HTTP 서버로 검증했다. [재현 스크립트](https://github.com/kazal92/pentest-map/blob/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/manual/p0_proxy.py)는 저장소 루트에서 `python3 backend/tests/manual/p0_proxy.py`로 실행한다. 로컬 소켓 권한 및 이 경로의 Chrome이 필요하다. 테스트 페이지의 버튼은 스크립트로 클릭한다. 앞서 미검증으로 기재한 항목 중 실제 proxy 출처, 호스트 범위 제외, 기존 Flow의 응답 갱신을 이번에 확인했다.
+Gori 0.9.4, WSL Chrome 158.0.8127.36 headless. 격리된 임시 DB·CA와 로컬 HTTP 서버로 검증했다. [재현 스크립트](https://github.com/kazal92/webmap/blob/f42a02eeecc14c8f3d6b880e169fd4dbb5c53796/backend/tests/manual/p0_proxy.py)는 저장소 루트에서 `python3 backend/tests/manual/p0_proxy.py`로 실행한다. 로컬 소켓 권한 및 이 경로의 Chrome이 필요하다. 테스트 페이지의 버튼은 스크립트로 클릭한다. 앞서 미검증으로 기재한 항목 중 실제 proxy 출처, 호스트 범위 제외, 기존 Flow의 응답 갱신을 이번에 확인했다.
 
 | 클라이언트 | 요청 | 첫 조회 | 지연 응답 해제 후 |
 |---|---|---|---|
