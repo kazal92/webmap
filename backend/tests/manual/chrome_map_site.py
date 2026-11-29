@@ -92,6 +92,11 @@ function loadProof() { return fetch('/api/items/callsite-proof'); }
 function openProof() { return loadProof(); }
 window.openProof = openProof;
 """)
+    value = "Qw7Qz1eT45jX8fM6vK9nB2rU5cP3pJ1L"
+    (public / "secret-probe.js").write_text(
+        f'window.probe={{title:"한글🧪",apiKey:"{value}",backupToken:"{value}"}};',
+        encoding="utf-8",
+    )
     api = app / "api" / "items" / "[...path]"
     api.mkdir(parents=True)
     (api / "route.js").write_text("""
@@ -103,6 +108,12 @@ export function GET() {
 }
 export async function POST(request) {
   const { label } = await request.json();
+  if (label === 'ARCHIVED_HTTP_LABEL') {
+    const email = 'buyer@example.test';
+    return Response.json({echo:label, marker:'🧪', buyer:{email}, seller:{email},
+      cardNumber:'4111111111111111', debug:{backendIp:'10.0.0.5'}},
+      {headers:{'X-Reply-To':'reply@example.test'}});
+  }
   return Response.json({echo:label}, {headers:{'X-Fixture-Response':'present'}});
 }
 """)
@@ -246,7 +257,7 @@ def run(folder, args):
         debug = chrome_debug_url(profile, *chrome)
         wait_for(debug + "/json/version", *chrome)
         subprocess.run(["node", str(HERE / "chrome_map_browser.cjs"), base, site, debug,
-                        f"http://127.0.0.1:{other_port}/"], check=True, timeout=120)
+                        f"http://127.0.0.1:{other_port}/"], check=True, timeout=180)
         project_databases = list((folder / "projects").glob("*/chrome-map.sqlite3"))
         assert project_databases
         with sqlite3.connect(max(project_databases, key=lambda file: file.stat().st_size)) as db:

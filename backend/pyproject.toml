@@ -2,7 +2,7 @@
 name = "webmap"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.116,<1","uvicorn>=0.35,<1"]
+dependencies = ["fastapi>=0.116,<1","uvicorn>=0.35,<1","presidio-analyzer>=2.2.366,<3","phonenumbers>=9,<10"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10","httpx>=0.28,<1"]

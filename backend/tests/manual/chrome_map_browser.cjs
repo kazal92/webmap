@@ -128,6 +128,65 @@ async function connect(url) {
       const order = await evaluate(dashboard,`Array.from(document.getElementById(${JSON.stringify(id)}).children, node => node.textContent)`);
       assert.deepEqual(order,["요청","응답","나란히"]);
     }
+    async function checkPrivacy(dashboard, scan) {
+      await uiClick(dashboard,"[data-view=privacy]");
+      await waitFor(() => evaluate(dashboard,"!!document.querySelector('#privacy-secret-status').textContent"),"Betterleaks 상태");
+      if (scan) {
+        await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-coverage').textContent.includes('미분석')"),"저장된 HTTP 응답 분석 대기");
+        await uiClick(dashboard,"#privacy-scan");
+      }
+      const resultButton = `[...document.querySelectorAll('#privacy-results button')].find(el=>el.textContent.includes('$.seller.email'))`;
+      await waitFor(() => evaluate(dashboard,"!!(" + resultButton + ")"),"민감정보 응답 후보",400);
+      assert(await evaluate(dashboard,"document.querySelector('#privacy-results').textContent.includes('$.buyer.email')"));
+      await evaluate(dashboard,"(" + resultButton + ").click()");
+      await waitFor(() => evaluate(dashboard,`(() => {
+        const mark = document.querySelector('#privacy-response-raw mark');
+        return mark?.textContent === 'buyer@example.test' && mark.previousSibling.textContent.endsWith('"seller":{"email":"');
+      })()`),"동일 이메일 중 선택한 필드만 원문 강조");
+      assert(await evaluate(dashboard,"document.querySelector('#privacy-request-raw').textContent.startsWith('POST /api/items/retention-proof')"));
+      async function selectFinding(scope, label, markSelector, expected, skipPath = null) {
+        await evaluate(dashboard,`(() => {
+          const select = document.querySelector('#privacy-scope');
+          select.value = ${JSON.stringify(scope)};
+          select.dispatchEvent(new Event('change'));
+        })()`);
+        const query = `[...document.querySelectorAll('#privacy-results button')].find(
+          el=>el.textContent.toLowerCase().includes(${JSON.stringify(label.toLowerCase())}) &&
+            (${JSON.stringify(skipPath)} === null ||
+             !el.closest('.privacy-group').querySelector('h3').textContent.endsWith(${JSON.stringify(skipPath)})))`;
+        await waitFor(() => evaluate(dashboard,"!!(" + query + ")"),"민감정보 위치 " + label);
+        await evaluate(dashboard,"(" + query + ").click()");
+        await waitFor(() => evaluate(dashboard,`document.querySelector(${JSON.stringify(markSelector)})?.textContent === ${JSON.stringify(expected)}`),
+          "정확한 원문 강조 " + label);
+      }
+      await selectFinding("request","$.notify","#privacy-evidence mark","notice%40example.test");
+      await selectFinding("request","$.email","#privacy-request-raw mark","local_only_http_person@example.com");
+      await selectFinding("response","x-reply-to","#privacy-evidence mark","reply@example.test");
+      await selectFinding("response","카드번호","#privacy-response-raw mark","4111111111111111");
+      await selectFinding("response","$.debug.backendIp","#privacy-response-raw mark","10.0.0.5");
+      await selectFinding("script","하드코딩된 인증정보 후보","#privacy-response-raw mark",
+        "SYNTHETIC_PRIVATE_314159","/secret-probe.js");
+      const betterleaksReady = await evaluate(dashboard,
+        "document.querySelector('#privacy-secret-status').textContent.startsWith('Betterleaks 1.')");
+      if (process.env.WEBMAP_TEST_BETTERLEAKS) assert(betterleaksReady, "Betterleaks를 사용하는 시험의 서버 PATH 확인");
+      if (betterleaksReady) {
+        const probes = `[...document.querySelectorAll('#privacy-results .privacy-group')]
+          .find(group=>group.querySelector('h3').textContent.endsWith('/secret-probe.js'))`;
+        await waitFor(() => evaluate(dashboard,`(${probes})?.querySelectorAll('button').length >= 2`),
+          "같은 값의 두 Betterleaks 후보 표시");
+        const expression = `[...(${probes}).querySelectorAll('.row')]
+          .filter(row=>row.textContent.includes('비밀값 후보'))`;
+        assert.equal(await evaluate(dashboard,`(${expression}).length`),2);
+        for (const [index, key] of ["apiKey", "backupToken"].entries()) {
+          await evaluate(dashboard,`(${expression})[${index}].querySelector('button').click()`);
+          await waitFor(() => evaluate(dashboard,`(() => {
+            const mark = document.querySelector('#privacy-response-raw mark');
+            return mark?.textContent === 'Qw7Qz1eT45jX8fM6vK9nB2rU5cP3pJ1L' &&
+              mark.previousSibling.textContent.endsWith(${JSON.stringify(key + ':"')});
+          })()`),"Betterleaks 원문 위치 " + key);
+        }
+      }
+    }
     if (mode === "restore") {
       assert.deepEqual(await read(api), []);
       const saved = await read(archive);
@@ -207,7 +266,8 @@ async function connect(url) {
       await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='/api/items/export' && !document.querySelector('#source-open').disabled"),"재시작 후 트리의 JS 참조 미리보기 강조");
       await uiClick(dashboard,"#source-open");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#js-response-raw mark')?.textContent==='/api/items/export'"),"재시작 후 트리의 JS 참조에서 원문 이동");
-      assert.deepEqual(await evaluate(dashboard,"[...document.querySelectorAll('#views button')].map(node=>node.textContent)"),["트리","JS 트리","JS 문자열","그래프"]);
+      assert.deepEqual(await evaluate(dashboard,"[...document.querySelectorAll('#views button')].map(node=>node.textContent)"),["트리","JS 트리","JS 문자열","그래프","민감정보"]);
+      await checkPrivacy(dashboard,false);
       await uiClick(dashboard,"[data-view=strings]");
       await evaluate(dashboard,"const query=document.querySelector('#string-query');query.value='/api/items/export';query.dispatchEvent(new Event('input'))");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#strings').hidden && document.querySelector('#string-list').textContent.includes('/api/items/export')"),"재시작 후 저장된 JS 문자열 검색");
@@ -864,7 +924,7 @@ async function connect(url) {
     await waitFor(async () => {
       const data = await read(capture + "/map");
       return data.assets.filter(asset => asset.url.includes("/fixtures/queue/") && asset.status === "OK").length === 33;
-    },"33개 청크 순차 분석",600).catch(async error => {
+    },"33개 청크 순차 분석",1000).catch(async error => {
       const assets = (await read(capture + "/map")).assets.filter(asset => asset.url.includes("/fixtures/queue/"));
       const states = {};
       for (const asset of assets) states[asset.status] = (states[asset.status] || 0) + 1;
@@ -872,7 +932,7 @@ async function connect(url) {
       throw new Error(error.message + " · " + JSON.stringify({states,recordCount:session.record_count,analyzing:session.analyzing}));
     });
 
-    await evaluate(browserPage,`fetch('/api/items/retention-proof?probe=LOCAL_ONLY_HTTP_QUERY',{
+    await evaluate(browserPage,`fetch('/api/items/retention-proof?probe=LOCAL_ONLY_HTTP_QUERY&notify=notice%40example.test',{
       method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer LOCAL_ONLY_HTTP_AUTH'},
       body:JSON.stringify({label:'ARCHIVED_HTTP_LABEL',email:'local_only_http_person@example.com'})
     }).then(response=>response.text())`);
@@ -886,6 +946,14 @@ async function connect(url) {
     assert(Object.values(retention.wire_request_headers || retention.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
     const stored = await read(archive + "/" + start.site + "/records/" + retention.id);
     assert.deepEqual(stored,{...retention,archived:true});
+    await evaluate(browserPage,`new Promise((resolve,reject)=>{
+      const script = document.createElement('script');
+      script.src = '/secret-probe.js'; script.onload = ()=>resolve(true); script.onerror = reject;
+      document.head.append(script);
+    })`);
+    await waitFor(async () => (await read(capture + "/map")).scripts.some(row=>row.url.endsWith("/secret-probe.js")),
+      "비밀값 합성 JS 캡처");
+    await checkPrivacy(dashboard,true);
 
     const streaming = await evaluate(browserPage,"(async()=>{const r=await fetch('/api/stream-proof');window.fixtureReader=r.body.getReader();await window.fixtureReader.read();return r.status})()");
     assert.equal(streaming,200);

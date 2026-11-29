@@ -29,6 +29,14 @@ SITE_COLUMNS = """(
     id TEXT PRIMARY KEY, origin TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
     project TEXT NOT NULL REFERENCES chrome_projects(id), UNIQUE(project,origin)
 )"""
+PRIVACY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chrome_privacy_scans (
+    site TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    record TEXT NOT NULL, version INTEGER NOT NULL,
+    coverage TEXT NOT NULL, findings TEXT NOT NULL,
+    PRIMARY KEY(site,record)
+)
+"""
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS chrome_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS chrome_sites {SITE_COLUMNS};
@@ -78,12 +86,45 @@ CREATE TABLE IF NOT EXISTS chrome_records (
     PRIMARY KEY(site,id)
 );
 CREATE INDEX IF NOT EXISTS chrome_records_route ON chrome_records(route,at DESC);
+{PRIVACY_SCHEMA};
+CREATE TABLE IF NOT EXISTS chrome_secret_scans (
+    site TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    record TEXT NOT NULL, engine TEXT NOT NULL, state TEXT NOT NULL, findings TEXT NOT NULL,
+    PRIMARY KEY(site,record)
+);
+CREATE VIEW IF NOT EXISTS chrome_privacy_inputs AS
+    SELECT r.site, r.id, r.at, r.rowid AS cursor,
+           json_extract(r.summary,'$.url') AS url, json_extract(r.message,'$.method') AS method,
+           r.message, s.id IS NOT NULL AS script, s.body_state, b.source
+    FROM chrome_records r
+    LEFT JOIN chrome_scripts s ON s.site=r.site AND s.id=r.id
+    LEFT JOIN chrome_script_bodies b ON b.site=s.site AND b.digest=s.digest
+    WHERE r.route IS NOT NULL OR s.id IS NOT NULL
+    UNION ALL
+    SELECT s.site, s.id, s.at, -s.rowid, s.url, s.method, NULL, 1, s.body_state, b.source
+    FROM chrome_scripts s
+    LEFT JOIN chrome_script_bodies b ON b.site=s.site AND b.digest=s.digest
+    WHERE NOT EXISTS (SELECT 1 FROM chrome_records r WHERE r.site=s.site AND r.id=s.id);
 CREATE TABLE IF NOT EXISTS chrome_import (source TEXT PRIMARY KEY);
 """
 
 
 class ReviewConflict(Exception):
     pass
+
+
+def merged_privacy_findings(privacy, secrets, entity):
+    private = json.loads(privacy) if privacy else []
+    secret = json.loads(secrets) if secrets else []
+    if entity or not secret:
+        return private + secret
+    keys = {(item["section"], item["start"], item["end"]) for item in secret}
+    for item in private:
+        key = (item["section"], item["start"], item["end"])
+        if item["entity"] in {"HARDCODED_CREDENTIAL", "PRIVATE_KEY_HEADER"} and key in keys:
+            continue
+        secret.append(item)
+    return secret
 
 
 def archived_path(path):
@@ -187,6 +228,13 @@ class ChromeStore:
                         setup.execute("ALTER TABLE chrome_sites_new RENAME TO chrome_sites")
                         if setup.execute("PRAGMA foreign_key_check").fetchone():
                             raise sqlite3.IntegrityError("Chrome 사이트 마이그레이션 오류")
+                    if any(row[2] == "chrome_records" for row in setup.execute(
+                        "PRAGMA foreign_key_list(chrome_privacy_scans)"
+                    )):
+                        setup.execute("ALTER TABLE chrome_privacy_scans RENAME TO chrome_privacy_record_scans")
+                        setup.execute(PRIVACY_SCHEMA)
+                        setup.execute("INSERT INTO chrome_privacy_scans SELECT * FROM chrome_privacy_record_scans")
+                        setup.execute("DROP TABLE chrome_privacy_record_scans")
                 self._ready = True
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
@@ -375,6 +423,109 @@ class ChromeStore:
                 WHERE r.site=? AND r.id=?
             """, (site, record)).fetchone()
             return self.record_message(row) if row is not None else None
+
+    def privacy_queue(self, site, version, through, limit, engine=None, after=None):
+        with self.database() as db:
+            if db is None:
+                return through or 0, []
+            if through is None:
+                through = db.execute(
+                    "SELECT COALESCE(MAX(rowid),0) FROM chrome_records WHERE site=?", (site,)
+                ).fetchone()[0]
+            rows = db.execute("""
+                SELECT r.id, r.message, r.script, r.source, r.url, r.body_state, r.cursor,
+                       p.record IS NULL AS needs_privacy,
+                       (? IS NOT NULL AND (s.engine IS NOT ? OR s.state='error')) AS needs_secrets
+                FROM chrome_privacy_inputs r
+                LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=?
+                LEFT JOIN chrome_secret_scans s ON s.site=r.site AND s.record=r.id
+                WHERE r.site=? AND r.cursor<=? AND (? IS NULL OR r.cursor>?)
+                  AND (needs_privacy OR needs_secrets)
+                ORDER BY r.cursor LIMIT ?
+            """, (engine, engine, version, site, through, after, after, limit)).fetchall()
+        inputs = []
+        for row in rows:
+            message = self.record_message(row) if row["message"] is not None else {
+                "url": row["url"], "request_body": {"state": "unavailable"},
+                "response_body": {"state": row["body_state"], "text": row["source"]},
+            }
+            inputs.append((row["id"], message, bool(row["script"]), row["cursor"],
+                           bool(row["needs_privacy"]), bool(row["needs_secrets"])))
+        return through, inputs
+
+    def save_privacy(self, site, version, scans):
+        with self.database(write=True) as db:
+            db.executemany("""
+                INSERT INTO chrome_privacy_scans(site,record,version,coverage,findings)
+                SELECT site,id,?,?,? FROM chrome_privacy_inputs WHERE site=? AND id=?
+                ON CONFLICT(site,record) DO UPDATE SET
+                    version=excluded.version,coverage=excluded.coverage,findings=excluded.findings
+                WHERE chrome_privacy_scans.version<excluded.version
+            """, [(version, json.dumps(coverage), json.dumps(findings), site, record)
+                  for record, coverage, findings in scans])
+
+    def save_secrets(self, site, engine, scans):
+        with self.database(write=True) as db:
+            db.executemany("""
+                INSERT INTO chrome_secret_scans(site,record,engine,state,findings)
+                SELECT site,id,?,?,? FROM chrome_privacy_inputs WHERE site=? AND id=?
+                ON CONFLICT(site,record) DO UPDATE SET
+                    engine=excluded.engine, state=excluded.state,
+                    findings=CASE WHEN excluded.state='error'
+                                  THEN chrome_secret_scans.findings ELSE excluded.findings END
+            """, [(engine, state, json.dumps(findings), site, record)
+                  for record, state, findings in scans])
+
+    def secret_coverage(self, site, engine):
+        with self.database() as db:
+            if db is None:
+                return {}
+            return dict(db.execute("""
+                SELECT CASE WHEN s.record IS NULL OR (? IS NOT NULL AND s.engine<>?) THEN 'pending'
+                            ELSE s.state END AS state, COUNT(*)
+                FROM chrome_privacy_inputs r LEFT JOIN chrome_secret_scans s ON s.site=r.site AND s.record=r.id
+                WHERE r.site=? GROUP BY 1
+            """, (engine, engine, site)))
+
+    def privacy_results(self, site, version, entity, scope, limit, offset):
+        with self.database() as db:
+            if db is None:
+                return {}, []
+            pending = db.execute("""
+                SELECT COUNT(*) FROM chrome_privacy_inputs r
+                LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=?
+                WHERE r.site=? AND p.record IS NULL
+            """, (version, site)).fetchone()[0]
+            counts = {"pending": pending} if pending else {}
+            for section, state, count in db.execute("""
+                SELECT c.key, c.value, COUNT(*) FROM chrome_privacy_scans p,
+                    json_each(CASE WHEN json_valid(p.coverage) THEN p.coverage ELSE '{}' END) c
+                WHERE p.site=? AND p.version=? GROUP BY c.key,c.value
+            """, (site, version)):
+                counts.setdefault(section, {})[state] = count
+            rows = db.execute("""
+                SELECT r.id AS record, p.coverage, r.url, r.method, r.message IS NULL AS script_only,
+                       p.findings, s.findings AS secrets
+                FROM chrome_privacy_inputs r
+                LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=?
+                LEFT JOIN chrome_secret_scans s ON s.site=r.site AND s.record=r.id
+                WHERE r.site=? AND EXISTS (
+                    SELECT 1 FROM (SELECT value FROM json_each(p.findings)
+                                   UNION ALL SELECT value FROM json_each(s.findings)) f
+                    WHERE (?='' OR json_extract(f.value,'$.entity')=?)
+                      AND (?='' OR instr(json_extract(f.value,'$.section'),?)=1)
+                )
+                ORDER BY r.at DESC,r.id
+                LIMIT ? OFFSET ?
+            """, (version, site, entity, entity, scope, scope, limit, offset))
+            items = []
+            for row in rows:
+                findings = [entry for entry in merged_privacy_findings(row["findings"], row["secrets"], entity)
+                            if (not entity or entry["entity"] == entity) and entry["section"].startswith(scope)]
+                items.append({key: row[key] for key in ("record", "url", "method", "script_only")} | {
+                    "coverage": json.loads(row["coverage"]) if row["coverage"] else {}, "findings": findings,
+                })
+        return counts, items
 
     @staticmethod
     def record_message(row):

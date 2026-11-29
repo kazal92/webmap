@@ -33,6 +33,7 @@
         <button type="button" data-view="scripts" aria-pressed="false">JS 트리</button>
         <button type="button" data-view="strings" aria-pressed="false">JS 문자열</button>
         <button type="button" data-view="graph" aria-pressed="false">그래프</button>
+        <button type="button" data-view="privacy" aria-pressed="false">민감정보</button>
       </nav>
       <div class="site-controls">
         <label id="site-choice" hidden>사이트 <select id="sites"></select></label>
@@ -199,6 +200,35 @@
         <div id="route-graph" aria-label="경로 그래프"></div>
       </div>
       <button id="graph-detail-restore" type="button" hidden></button>
+    </section>
+    <section id="privacy" class="card" hidden>
+      <div class="panel-heading"><h2>개인정보·민감정보 후보</h2></div>
+      <div class="filters">
+        <button id="privacy-scan" type="button">저장 기록 분석</button>
+        <select id="privacy-entity" aria-label="탐지 유형">
+          <option value="">모든 유형</option>
+        </select>
+        <select id="privacy-scope" aria-label="발견 위치">
+          <option value="">모든 위치</option>
+          <option value="request">요청</option>
+          <option value="response">응답</option>
+          <option value="script">JS 원문</option>
+        </select>
+      </div>
+      <p id="privacy-progress" role="status"></p>
+      <p id="privacy-coverage"></p>
+      <p id="privacy-secret-status" role="status"></p>
+      <div id="privacy-results" class="scroll" aria-label="탐지 후보"></div>
+      <div class="detail-controls privacy-pages">
+        <button id="privacy-prev" type="button" disabled>이전</button>
+        <button id="privacy-next" type="button" disabled>다음</button>
+      </div>
+      <section id="privacy-detail" class="http-pane" hidden>
+        <h3>저장된 HTTP 기록</h3>
+        <p id="privacy-position"></p>
+        <pre id="privacy-evidence" aria-label="발견 위치 원문" hidden></pre>
+        <div id="privacy-exchange" class="exchange"></div>
+      </section>
     </section>
     <section class="card" id="source-preview" hidden>
       <div class="panel-heading">

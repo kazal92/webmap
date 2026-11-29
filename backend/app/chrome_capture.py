@@ -14,7 +14,7 @@ from typing import Literal
 from urllib.parse import urldefrag, urlsplit
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -25,6 +25,8 @@ from .chrome_analysis import (
 )
 from .chrome_projects import DATABASE_NAME, PROJECTS_DIR, ChromeProjects
 from .chrome_store import DEFAULT_PROJECT, ReviewConflict, archive_route, archive_site_id, location_file
+from .betterleaks import discover as discover_secret_scanner
+from .http_privacy import ENTITIES, RULE_VERSION, SECTIONS, analyze_record, analyze_secrets
 from .js_parser import parser, sha
 from .launcher_config import options_path, save_browser_token
 from .settings import loopback, origin
@@ -39,6 +41,7 @@ MAX_SESSION_BYTES = 32 * 1024 * 1024
 MAX_UPLOAD = 4 * 1024 * 1024
 SESSION_TTL = 3600
 PAGE_SIZE = 80
+PRIVACY_BATCH = 12
 PROTECTED_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 
 
@@ -102,6 +105,11 @@ class StringQuery(BaseModel):
     asset: UUID | None = None
     offset: int = Field(default=0, ge=0)
     selected: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class PrivacyScan(BaseModel):
+    through: int | None = Field(default=None, ge=0, le=2**53 - 1)
+    after: int | None = Field(default=None, ge=-(2**53 - 1), le=2**53 - 1)
 
 
 class Review(BaseModel):
@@ -340,6 +348,7 @@ def router(token, config, *, host, port, token_override=False):
     sessions = {}
     sessions_lock = Lock()
     analysis_gate = Lock()
+    privacy_gate = Lock()
     assets_dir = Path(__file__).parent
 
     def archive(session, snapshot):
@@ -802,6 +811,47 @@ def router(token, config, *, host, port, token_override=False):
     def saved_record(site: str, record: UUID):
         _, saved = read_saved_record(site, record)
         return with_status_phrase(saved) | {"archived": True}
+
+    @api.post(SAVED_PREFIX + "/{site}/privacy")
+    def scan_privacy(site: str, scan: PrivacyScan):
+        project = project_for_site(site)
+        with privacy_gate:
+            _, scanner = discover_secret_scanner()
+            through, queue = store_call(project.privacy_queue, site, RULE_VERSION, scan.through, PRIVACY_BATCH + 1,
+                                        scanner.key if scanner else None, scan.after)
+            privacy, secrets = [], []
+            processed = queue[:PRIVACY_BATCH]
+            for record, message, script, _, needs_privacy, needs_secrets in processed:
+                if needs_privacy:
+                    try:
+                        coverage, findings = analyze_record(message, script=script)
+                    except (ValueError, TimeoutError):
+                        coverage, findings = {"analysis_error": "error"}, []
+                    privacy.append((record, coverage, findings))
+                if needs_secrets:
+                    state, findings = analyze_secrets(scanner, message, script=script)
+                    secrets.append((record, state, findings))
+            if privacy:
+                store_call(project.save_privacy, site, RULE_VERSION, privacy)
+            if secrets:
+                store_call(project.save_secrets, site, scanner.key, secrets)
+        return {"through": through, "after": processed[-1][3] if processed else scan.after,
+                "processed": len(processed), "more": len(queue) > PRIVACY_BATCH}
+
+    @api.get(SAVED_PREFIX + "/{site}/privacy")
+    def saved_privacy(site: str, entity: str = Query(default="", max_length=40),
+                      scope: Literal["", "request", "response", "script"] = "",
+                      offset: int = Query(default=0, ge=0, le=2**53 - 1)):
+        if entity and entity not in ENTITIES:
+            raise HTTPException(422, "지원하는 탐지 유형을 선택하세요.")
+        project = project_for_site(site)
+        availability, scanner = discover_secret_scanner()
+        counts, items = store_call(project.privacy_results, site, RULE_VERSION, entity, scope, PAGE_SIZE + 1, offset)
+        secret_counts = store_call(project.secret_coverage, site, scanner.key if scanner else None)
+        return {"coverage": counts, "items": items[:PAGE_SIZE], "more": len(items) > PAGE_SIZE,
+                "entities": ENTITIES, "sections": SECTIONS, "betterleaks": {
+                    "status": availability, "version": scanner.version if scanner else None, "coverage": secret_counts,
+                }}
 
     @api.get(SAVED_PREFIX + "/{site}/records/{record}/references")
     def saved_request_refs(site: str, record: UUID):

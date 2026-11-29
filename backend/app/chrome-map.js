@@ -64,6 +64,13 @@ let stringAsset = null;
 let stringLoading = false;
 let stringTotal = null;
 let selectedString = "";
+let privacyState = {offset:0,query:0,detail:0,busy:false};
+const privacyPriorities = {high:"관련 필드",normal:"형식 일치",low:"검토 후보"};
+const privacyCoverage = {
+  pending:"미분석",complete:"본문 분석",partial:"확보한 일부 본문만 분석",
+  text_fallback:"텍스트로 분석",none:"본문 없음",unavailable:"본문 미수집",
+  binary:"바이너리 제외",interrupted:"본문 미완료",error:"분석 오류",
+};
 let positionOffset = 0;
 let stringGeneration = 0;
 let positionGeneration = 0;
@@ -787,7 +794,7 @@ function observedBodyState(body) {
   return body.state === "available" && body.text == null ? "unavailable" : body.state;
 }
 
-function renderExchange(record, prefix = "", range = null) {
+function renderExchange(record, prefix = "", range = null, highlightSide = "response") {
   const part = name => el(prefix + name);
   const url = new URL(record.url);
   url.username = url.password = "";
@@ -810,7 +817,8 @@ function renderExchange(record, prefix = "", range = null) {
     record.wire_request_headers ? "실제 전송 헤더" : "Chrome 관찰 헤더",
     labels[requestState], encodable ? "" : "압축 요청 본문 · 복사 불가",
     multipart ? "파일 업로드 본문 미확인 · 복사 불가" : ""].filter(Boolean).join(" · ");
-  part("request-raw").textContent = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,requestText);
+  const requestHead = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,"");
+  const requestMark = renderSourceText(part("request-raw"),requestHead,requestText,highlightSide === "request" ? range : null);
   part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(requestState);
 
   const body = record.response_body;
@@ -831,7 +839,9 @@ function renderExchange(record, prefix = "", range = null) {
   const responseCopy = part("response-copy");
   responseCopy.textContent = complete ? "복사" : responseText ? "부분 응답 복사" : "응답 헤더 복사";
   responseCopy.disabled = !status;
-  return renderSourceText(part("response-raw"),head,status ? responseText : "",range);
+  const responseMark = renderSourceText(part("response-raw"),head,status ? responseText : "",
+    highlightSide === "response" ? range : null);
+  return requestMark || responseMark;
 }
 
 function renderSourceText(output, head, text, range) {
@@ -1501,6 +1511,174 @@ async function renderOccurrences(reset) {
   el("occurrences-more").hidden = positionOffset + pageSize >= data.total;
 }
 
+function privacyField(path) {
+  if (!path.length) return "응답 본문";
+  return "$" + path.map(part => typeof part === "string" && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(part)
+    ? "." + part : "[" + JSON.stringify(part) + "]").join("");
+}
+
+function privacyRange(text, start, end) {
+  let index = 0;
+  let length = 0;
+  let first;
+  for (const char of text) {
+    if (index === start) first = length;
+    if (index === end) return [first,length];
+    index++;
+    length += char.length;
+  }
+  return index === end ? [first,length] : null;
+}
+
+function privacyPosition(finding) {
+  return finding.section === "script" ? finding.line + "행 " + finding.column + "열" : privacyField(finding.path);
+}
+
+function describeSecretScanner(scanner) {
+  if (!scanner) return "";
+  const unavailable = {
+    missing:"Betterleaks 미설치 · Presidio 분석 가능",
+    unsupported:"Betterleaks 버전 확인 필요 · 1.10.1 이상 1.x",
+    unavailable:"Betterleaks 실행 파일을 열 수 없음",
+  };
+  if (scanner.status !== "ready") return unavailable[scanner.status] || "Betterleaks 준비 상태 확인 필요";
+  const labels = {complete:"완료",pending:"대기",partial:"일부 검사 또는 위치 확인 필요",error:"오류"};
+  const details = Object.entries(scanner.coverage).map(([key,count]) => labels[key] + " " + count + "건");
+  return ["Betterleaks " + scanner.version,...details].join(" · ");
+}
+
+async function openPrivacyRecord(item, finding, sectionLabel) {
+  const state = privacyState;
+  const detail = ++state.detail;
+  el("privacy-position").textContent = sectionLabel + " · " + privacyPosition(finding);
+  if (finding.exact === false) el("privacy-position").textContent += " · 규칙 일치 범위";
+  el("privacy-detail").hidden = false;
+  const evidence = el("privacy-evidence");
+  el("privacy-exchange").hidden = Boolean(item.script_only);
+  evidence.hidden = true;
+  evidence.replaceChildren();
+  loadExchange("privacy-");
+  try {
+    const record = await load(siteURL() + (item.script_only ? "/scripts/" : "/records/") + item.record);
+    if (state !== privacyState || detail !== state.detail) return;
+    const range = text => privacyRange(text,finding.start,finding.end);
+    let mark;
+    if (item.script_only || finding.section === "request_query" || finding.source) {
+      if (!item.script_only) renderExchange(record,"privacy-");
+      const header = finding.path[0];
+      const text = finding.source ? record[finding.source]?.[header] ?? "" :
+        finding.section === "request_query" ? item.url : record.response_body.text ?? "";
+      evidence.hidden = false;
+      mark = renderSourceText(evidence,finding.source ? header + ": " : "",text,range(text));
+    } else {
+      const request = finding.section === "request_body";
+      const text = (request ? record.request_body.text : record.response_body.text) ?? "";
+      mark = renderExchange(record,"privacy-",range(text),request ? "request" : "response");
+      if (!mark && text) {
+        evidence.hidden = false;
+        mark = renderSourceText(evidence,"",text,range(text));
+      }
+    }
+    mark?.scrollIntoView({block:"center",inline:"nearest"});
+    if (!mark) el("privacy-position").textContent += " · 원문 위치를 표시할 수 없습니다.";
+  } catch (error) {
+    if (state !== privacyState || detail !== state.detail) return;
+    el("privacy-detail").hidden = true;
+    el("privacy-progress").textContent = error.message;
+  }
+}
+
+async function renderPrivacy() {
+  if (!siteId) return;
+  const state = privacyState;
+  const query = ++state.query;
+  const entity = el("privacy-entity").value;
+  const filter = new URLSearchParams({entity,scope:el("privacy-scope").value,offset:state.offset});
+  let data;
+  try {
+    data = await load(siteURL() + "/privacy?" + filter);
+  } catch (error) {
+    if (state !== privacyState || query !== state.query) return;
+    if (error.status !== 404) {
+      el("privacy-progress").textContent = error.message;
+      return;
+    }
+    data = {coverage:{},items:[],more:false,sections:{}};
+  }
+  if (state !== privacyState || query !== state.query) return;
+  if (data.entities) updateOptions("privacy-entity",[["","모든 유형"],...Object.entries(data.entities)],entity);
+  const counts = data.coverage.pending ? ["미분석 " + data.coverage.pending + "건"] : [];
+  for (const [section, statuses] of Object.entries(data.coverage)) {
+    if (section === "pending") continue;
+    const states = Object.entries(statuses).map(([key,count]) => privacyCoverage[key] + " " + count + "건");
+    counts.push([data.sections[section],states.join(", ")].filter(Boolean).join(" · "));
+  }
+  el("privacy-coverage").textContent = counts.join(" / ") || "분석할 저장 기록이 없습니다.";
+  el("privacy-secret-status").textContent = describeSecretScanner(data.betterleaks);
+  const list = el("privacy-results");
+  list.replaceChildren();
+  if (!data.items.length && Object.keys(data.coverage).some(key => key !== "pending")) {
+    add(list,"p","현재 보기에서 발견된 후보가 없습니다.");
+  }
+  for (const item of data.items) {
+    const group = add(list,"section",undefined,"privacy-group");
+    const path = new URL(item.url).pathname;
+    add(group,"h3",[item.method,path].filter(Boolean).join(" "));
+    for (const finding of item.findings) {
+      const row = add(group,"div",undefined,"row");
+      const sectionLabel = data.sections[finding.section];
+      const label = data.entities[finding.entity] + " · " + privacyPosition(finding);
+      button(row,label,() => void openPrivacyRecord(item,finding,sectionLabel));
+      add(row,"span",sectionLabel,"tag");
+      add(row,"span",privacyPriorities[finding.priority],"tag");
+      if (finding.engine) add(row,"span",finding.engine,"tag");
+      if (finding.rules?.length) add(row,"span",finding.rules.join(", "),"tag");
+      if (item.coverage[finding.section] === "partial") add(row,"span",privacyCoverage.partial,"tag");
+    }
+  }
+  el("privacy-prev").disabled = state.offset === 0;
+  el("privacy-next").disabled = !data.more;
+}
+
+function pagePrivacy(offset) {
+  privacyState.offset = offset;
+  privacyState.detail++;
+  el("privacy-detail").hidden = true;
+  void renderPrivacy();
+}
+
+async function scanPrivacy() {
+  const state = privacyState;
+  if (!siteId || state.busy) return;
+  const url = siteURL() + "/privacy";
+  state.busy = el("privacy-scan").disabled = true;
+  let through = null;
+  let after = null;
+  let processed = 0;
+  el("privacy-progress").textContent = "저장 기록 분석 중";
+  try {
+    while (state === privacyState) {
+      const result = await load(url,{through,after});
+      if (state !== privacyState) return;
+      ({through,after} = result);
+      processed += result.processed;
+      el("privacy-progress").textContent = "이번에 " + processed + "건 분석" + (result.more ? " 중" : " 완료");
+      if (!result.more) {
+        if (!processed) el("privacy-progress").textContent = "새로 분석할 저장 기록이 없습니다.";
+        pagePrivacy(0);
+        return;
+      }
+    }
+  } catch (error) {
+    if (state === privacyState) {
+      el("privacy-progress").textContent = error.status === 404 ? "분석할 저장 기록이 없습니다." : error.message;
+    }
+  } finally {
+    state.busy = false;
+    if (state === privacyState) el("privacy-scan").disabled = false;
+  }
+}
+
 function isRouteView() {
   return currentView === "routes" || currentView === "graph";
 }
@@ -1514,6 +1692,7 @@ function setView(view) {
   if (view !== "graph") void leaveGraphFullscreen().catch(statusError);
   closePreview();
   if (view === "strings" && stringOffset === 0) void renderStrings().catch(statusError);
+  if (view === "privacy") void renderPrivacy();
   if (view === "scripts") {
     renderJsTree();
     void renderJsDetail().catch(statusError);
@@ -1537,6 +1716,14 @@ function setView(view) {
 function changeSite(id, origin = "") {
   siteId = id;
   siteOrigin = origin;
+  privacyState = {offset:0,query:0,detail:0,busy:false};
+  el("privacy-progress").textContent = "";
+  el("privacy-coverage").textContent = "";
+  el("privacy-secret-status").textContent = "";
+  el("privacy-results").replaceChildren();
+  el("privacy-detail").hidden = true;
+  el("privacy-scan").disabled = false;
+  el("privacy-prev").disabled = el("privacy-next").disabled = true;
   el("show-js-routes").checked = el("graph-js-routes").checked =
     Boolean(id && localStorage.getItem("chrome-map-js-references:" + projectId + ":" + id) === "true");
   stringIndexRevision = "";
@@ -1704,6 +1891,7 @@ async function refresh() {
       void renderJsDetail().catch(statusError);
     }
     if (currentView === "strings" && (stringOffset === 0 || nearStringEnd())) void renderStrings().catch(statusError);
+    if (currentView === "privacy" && !privacyState.busy) void renderPrivacy();
     if (isRouteView()) void renderDetail().catch(statusError);
   } catch (error) {
     if (generation === projectGeneration) statusError(error);
@@ -1973,6 +2161,11 @@ el("occurrences-more").addEventListener("click", () => {
   positionOffset += pageSize;
   void renderOccurrences(false).catch(statusError);
 });
+el("privacy-scan").addEventListener("click",() => void scanPrivacy());
+el("privacy-entity").addEventListener("change",() => pagePrivacy(0));
+el("privacy-scope").addEventListener("change",() => pagePrivacy(0));
+el("privacy-prev").addEventListener("click",() => pagePrivacy(Math.max(0,privacyState.offset - pageSize)));
+el("privacy-next").addEventListener("click",() => pagePrivacy(privacyState.offset + pageSize));
 
 function bindSplitDivider(id, storageKey) {
   const divider = el(id);
@@ -2015,6 +2208,7 @@ bindSplitDivider("route-divider","chrome-map-route-width");
 bindSplitDivider("js-divider","chrome-map-js-width");
 mountExchange(el("exchange"),"");
 mountExchange(el("js-exchange"),"js-");
+mountExchange(el("privacy-exchange"),"privacy-");
 const setRouteDetailTab = bindInspectorTabs("route-detail-tabs");
 const setJsDetailTab = bindInspectorTabs("js-detail-tabs");
 const routeMessages = bindExchangeModes("route-http-modes","exchange");

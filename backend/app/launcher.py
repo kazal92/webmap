@@ -29,8 +29,10 @@ def runtime_python():
     venv = ROOT / (".venv-win" if windows else ".venv") / "launcher"
     local = venv / ("Scripts/python.exe" if windows else "bin/python")
     check = (
+        "from importlib.util import find_spec; "
         "import sys, fastapi, uvicorn, pydantic; "
-        "assert sys.version_info >= (3, 12) and hasattr(pydantic.BaseModel, 'model_validate_json')"
+        "assert sys.version_info >= (3, 12) and hasattr(pydantic.BaseModel, 'model_validate_json'); "
+        "assert find_spec('presidio_analyzer') and find_spec('phonenumbers')"
     )
     for executable in (local, Path(sys.executable)):
         if executable.is_file() and subprocess.run(

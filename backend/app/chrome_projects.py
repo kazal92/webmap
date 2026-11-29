@@ -106,7 +106,8 @@ class ChromeProjects:
     def copy_project(db, project):
         db.execute("INSERT INTO chrome_sites SELECT id,origin,revision,project FROM prior.chrome_sites WHERE project=?",
                    (project,))
-        for table in ("chrome_routes", "chrome_script_bodies", "chrome_scripts", "chrome_records"):
+        for table in ("chrome_routes", "chrome_script_bodies", "chrome_scripts", "chrome_records",
+                      "chrome_privacy_scans", "chrome_secret_scans"):
             # Records refer to routes. Copy routes first and keep the original IDs.
             db.execute(f"INSERT INTO {table} SELECT * FROM prior.{table} WHERE site IN (SELECT id FROM chrome_sites)")
         for table in ("chrome_sources", "chrome_statuses", "chrome_locations", "chrome_reviews", "chrome_runtime_links"):
