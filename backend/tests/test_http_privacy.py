@@ -1,13 +1,19 @@
+import hashlib
+import io
 import json
 import os
 import sqlite3
+import tarfile
+import zipfile
+from collections import Counter
+from pathlib import Path
 from uuid import uuid4
 
 import phonenumbers
 import pytest
 from fastapi.testclient import TestClient
 
-from app import betterleaks, chrome_capture
+from app import betterleaks, chrome_capture, http_privacy
 from app.chrome_store import ChromeStore, archive_site_id
 from app.http_privacy import EMAIL, PHONE, RULE_VERSION, analyze_record, analyze_response, analyze_secrets, analyzer
 from app.js_parser import sha
@@ -187,8 +193,9 @@ def test_capture_migration_for_js_without_http(tmp_path):
     assert record == asset and script and cursor < 0 and needs_privacy and not needs_secrets
     coverage, findings = analyze_record(message, script=script)
     migrated.save_privacy(site, RULE_VERSION, [(record, coverage, findings)])
-    _, result = migrated.privacy_results(site, RULE_VERSION, EMAIL, "script", 10, 0)
-    assert result[0]["script_only"] and result[0]["findings"][0]["line"] == 1
+    _, summary, result = migrated.privacy_results(site, RULE_VERSION, {EMAIL}, "script", 10, 0)
+    assert summary == {EMAIL: 1}
+    assert result[0]["findings"][0]["evidence"][0]["script_only"] and result[0]["findings"][0]["line"] == 1
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -196,7 +203,7 @@ def test_capture_migration_for_js_without_http(tmp_path):
 def test_saved_scan_is_incremental_scoped_and_survives_restart(tmp_path, monkeypatch):
     monkeypatch.setenv("WEBMAP_CHROME_PROJECTS", str(tmp_path / "projects"))
     monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
-    monkeypatch.setattr(chrome_capture, "discover_secret_scanner", lambda: ("missing", None))
+    monkeypatch.setattr(chrome_capture, "discover_secret_scanner", lambda *_: ("missing", None))
     config = tmp_path / "config.toml"
     config.write_text("[server]\n", encoding="utf-8")
     site = "http://localhost:4111"
@@ -247,7 +254,8 @@ def test_saved_scan_is_incremental_scoped_and_survives_restart(tmp_path, monkeyp
         data = web.get(url).raise_for_status().json()
         assert data["coverage"] == {"request_body": {"none": 13}, "pending": 1,
                                     "response_body": {"complete": 12, "unavailable": 1}}
-        assert [row["record"] for row in data["items"]] == [found]
+        assert data["summary"] == {EMAIL: 1}
+        assert [hit["evidence"][0]["record"] for hit in data["items"][0]["findings"]] == [found]
         assert data["items"][0]["method"] == "GET"
         assert "buyer@example.test" not in str(data)
         assert web.get(base + "/records/" + found).json()["response_body"]["text"] == valid
@@ -259,13 +267,14 @@ def test_saved_scan_is_incremental_scoped_and_survives_restart(tmp_path, monkeyp
         assert web.post(url, json={}, headers=action).json()["processed"] == 0
         assert web.get(url, params={"entity": PHONE}).json()["items"] == []
         result = web.get(url, params={"entity": EMAIL}).json()
-        assert [row["record"] for row in result["items"]] == [partial, found]
+        assert len(result["items"]) == 1
+        assert [hit["evidence"][0]["record"] for hit in result["items"][0]["findings"]] == [partial, found]
         assert result["coverage"] == {"request_body": {"none": 14},
                                       "response_body": {"complete": 12, "partial": 1, "unavailable": 1}}
         assert web.get(url, params={"scope": "request"}).json()["items"] == []
 
     def advance(engine):
-        monkeypatch.setattr(chrome_capture, "discover_secret_scanner", lambda: ("ready", engine))
+        monkeypatch.setattr(chrome_capture, "discover_secret_scanner", lambda *_: ("ready", engine))
 
     advance(betterleaks.Scanner("unused", "1.10.1"))
     monkeypatch.setattr(chrome_capture, "analyze_secrets", lambda *args, **kwargs: ("error", []))
@@ -283,6 +292,144 @@ def test_saved_scan_is_incremental_scoped_and_survives_restart(tmp_path, monkeyp
                  headers=action).raise_for_status()
         assert web.get(url).json()["betterleaks"]["coverage"] == {"complete": 14}
         assert web.post(url, json={}, headers=action).json()["processed"] == 0
+
+
+def test_privacy_groups_reuse_identical_inputs_and_preserve_occurrences(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBMAP_CHROME_PROJECTS", str(tmp_path / "projects"))
+    monkeypatch.setenv("WEBMAP_BROWSER_TOKEN", "")
+    scanner = betterleaks.Scanner("fixture", "1.10.1")
+    monkeypatch.setattr(chrome_capture, "discover_secret_scanner", lambda *_: ("ready", scanner))
+    body_scans, secret_scans = [], []
+    scan_body = http_privacy.scan_body
+
+    def count_body(body, media, section):
+        if body.get("text"):
+            body_scans.append((section, body["text"]))
+        return scan_body(body, media, section)
+
+    def count_secrets(_scanner, texts):
+        secret_scans.extend(texts)
+        return "complete", []
+
+    monkeypatch.setattr(http_privacy, "scan_body", count_body)
+    monkeypatch.setattr(betterleaks, "scan", count_secrets)
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\n")
+    site = "http://localhost:4111"
+    capture = "/api/v1/chrome/capture/"
+    headers = {"Origin": "chrome-extension://" + "a" * 32, "X-Webmap-Browser-Key": ""}
+    action = {"X-Webmap-Action": "sync"}
+    same = '{"user":{"email":"buyer@example.test","copy":"buyer@example.test"},"ip":"10.0.0.5"}'
+    changed = '{"user":{"email":"other@example.test"}}'
+    script = 'const reader = "script@example.test";'
+
+    def client():
+        return TestClient(create_app(config), base_url="http://127.0.0.1:8888", client=("127.0.0.1", 51000))
+
+    def start(web):
+        return web.post(capture + "start", json={"origin": site}, headers=headers).raise_for_status().json()
+
+    def upload(web, session, path, content, at, *, is_script=False):
+        row = {"id": str(uuid4()), "url": site + path, "document": site + "/", "at": at,
+               "method": "GET", "resource": "Script" if is_script else "Fetch", "status": 200,
+               "media": "application/javascript" if is_script else "application/json",
+               "response_headers": {"X-Request-Number": str(at)}, "request_body": {"state": "none"},
+               "response_body": {"state": "available", "text": content}}
+        web.post(capture + session["id"] + "/record", headers=headers, json=row).raise_for_status()
+        return row
+
+    def analyze(web, url):
+        cursor = {}
+        progress = []
+        while True:
+            result = web.post(url, headers=action, json=cursor).raise_for_status().json()
+            progress.append((result["groups_before"], result["groups_remaining"]))
+            if not result["more"]:
+                return progress
+            cursor = {key: result[key] for key in ("through", "after")}
+
+    with client() as web:
+        session = start(web)
+        base = "/api/v1/chrome/sites/" + session["site"]
+        url = base + "/privacy"
+        duplicates = [upload(web, session, "/api/items/42", same, index) for index in range(13)]
+        upload(web, session, "/api/items/43", changed, 14)
+        upload(web, session, "/app.js?v=1", script, 15, is_script=True)
+        upload(web, session, "/app.js?v=2", script, 16, is_script=True)
+        assert analyze(web, url) == [(2, 2), (2, 0)]
+        assert Counter(body_scans) == {("response_body", same): 1, ("response_body", changed): 1, ("script", script): 1}
+        assert all(secret_scans.count(content) == 1 for content in (same, changed, script))
+        results = web.get(url, params={"entity": EMAIL + ",IP_ADDRESS"}).raise_for_status().json()
+        assert results["summary"] == {EMAIL: 4, "IP_ADDRESS": 1}
+        js, http = results["items"]
+        assert (js["path"], http["path"], http["method"]) == ("/app.js", "/api/items/{id}", "GET")
+        assert len(js["findings"][0]["evidence"]) == 2
+        assert len(http["findings"]) == 4
+        email = next(hit for hit in http["findings"] if len(hit["evidence"]) == 13 and hit["path"][-1] == "email")
+        assert {item["record"] for item in email["evidence"]} == {row["id"] for row in duplicates}
+        for item in email["evidence"]:
+            original = web.get(base + "/records/" + item["record"]).raise_for_status().json()
+            assert original["response_body"]["text"][item["start"]:item["end"]] == "buyer@example.test"
+        filtered = web.get(url, params={"entity": "IP_ADDRESS", "scope": "response"}).raise_for_status().json()
+        assert filtered["summary"] == {EMAIL: 3, "IP_ADDRESS": 1}
+        assert [hit["entity"] for hit in filtered["items"][0]["findings"]] == ["IP_ADDRESS"]
+
+    with client() as web:
+        upload(web, start(web), "/api/items/42", same, 18)
+        assert analyze(web, url) == [(1, 0)]
+        assert len(body_scans) == 3
+        assert secret_scans.count(same) == 1
+        assert web.get(url).json()["summary"] == results["summary"]
+
+
+@pytest.mark.parametrize(("suffix", "name"), [("linux_x64.tar.gz", "betterleaks"), ("windows_x64.zip", "betterleaks.exe")])
+def test_install_betterleaks_checks_hash_and_uses_managed_path(tmp_path, monkeypatch, suffix, name):
+    monkeypatch.delenv("WEBMAP_BROWSER_TOKEN", raising=False)
+    monkeypatch.setattr(betterleaks.shutil, "which", lambda _: None)
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\n")
+    destination = betterleaks.managed_executable(config).with_name(name)
+    monkeypatch.setattr(betterleaks, "managed_executable", lambda _: destination)
+    buffer = io.BytesIO()
+    program = b"synthetic executable"
+    if suffix.endswith(".zip"):
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr(name, program)
+    else:
+        with tarfile.open(fileobj=buffer, mode="w:gz") as package:
+            member = tarfile.TarInfo(name)
+            member.size = len(program)
+            package.addfile(member, io.BytesIO(program))
+    def identify(path, _mtime, _size):
+        assert Path(path).read_bytes() == program
+        return betterleaks.Scanner(path, "1.10.1")
+    monkeypatch.setattr(betterleaks, "identify", identify)
+    payload = buffer.getvalue()
+    valid_hash = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(betterleaks, "installation_asset", lambda: (suffix, valid_hash))
+    downloads = []
+
+    def download(url, timeout):
+        downloads.append(url)
+        return io.BytesIO(b"invalid" if len(downloads) == 1 else payload)
+
+    monkeypatch.setattr(betterleaks, "urlopen", download)
+    monkeypatch.setenv("WEBMAP_CHROME_PROJECTS", str(tmp_path / "projects"))
+    app = create_app(config, host="0.0.0.0")
+    url = "/api/v1/chrome/settings/betterleaks"
+    action = {"X-Webmap-Action": "sync"}
+    with TestClient(app, base_url="http://127.0.0.1:8888", client=("127.0.0.1", 51000)) as web:
+        assert web.post(url).status_code == 403
+        assert web.post(url, headers=action).status_code == 503
+        assert not destination.exists()
+        expected = {"status": "ready", "version": "1.10.1"}
+        assert web.post(url, headers=action).raise_for_status().json() == expected
+        assert web.post(url, headers=action).raise_for_status().json() == expected
+    with TestClient(app, base_url="http://127.0.0.1:8888", client=("192.0.2.10", 51000)) as web:
+        assert web.post(url, headers=action).status_code == 403
+    assert downloads == [f"{betterleaks.RELEASE}/betterleaks_1.10.1_{suffix}"] * 2
+    status, installed = betterleaks.discover(destination)
+    assert status == "ready" and installed.path == str(destination)
 
 
 def test_betterleaks_maps_query_and_merges_rules(monkeypatch):

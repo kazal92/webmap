@@ -205,26 +205,29 @@
       <div class="panel-heading"><h2>개인정보·민감정보 후보</h2></div>
       <div class="filters">
         <button id="privacy-scan" type="button">저장 기록 분석</button>
-        <select id="privacy-entity" aria-label="탐지 유형">
-          <option value="">모든 유형</option>
-        </select>
         <select id="privacy-scope" aria-label="발견 위치">
           <option value="">모든 위치</option>
           <option value="request">요청</option>
           <option value="response">응답</option>
           <option value="script">JS 원문</option>
         </select>
+        <span id="privacy-secret-status" role="status"></span>
+        <button id="privacy-install" type="button" hidden>Betterleaks 설치</button>
       </div>
+      <p id="privacy-install-result" role="status" hidden></p>
       <p id="privacy-progress" role="status"></p>
       <p id="privacy-coverage"></p>
-      <p id="privacy-secret-status" role="status"></p>
+      <div id="privacy-categories" class="filters" role="group" aria-label="유형별 탐지 후보"></div>
       <div id="privacy-results" class="scroll" aria-label="탐지 후보"></div>
       <div class="detail-controls privacy-pages">
         <button id="privacy-prev" type="button" disabled>이전</button>
         <button id="privacy-next" type="button" disabled>다음</button>
       </div>
       <section id="privacy-detail" class="http-pane" hidden>
-        <h3>저장된 HTTP 기록</h3>
+        <div class="filters">
+          <h3>원문</h3>
+          <select id="privacy-record" aria-label="원문 기록"></select>
+        </div>
         <p id="privacy-position"></p>
         <pre id="privacy-evidence" aria-label="발견 위치 원문" hidden></pre>
         <div id="privacy-exchange" class="exchange"></div>

@@ -64,7 +64,8 @@ let stringAsset = null;
 let stringLoading = false;
 let stringTotal = null;
 let selectedString = "";
-let privacyState = {offset:0,query:0,detail:0,busy:false};
+let privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set()};
+let installingBetterleaks = false;
 const privacyPriorities = {high:"관련 필드",normal:"형식 일치",low:"검토 후보"};
 const privacyCoverage = {
   pending:"미분석",complete:"본문 분석",partial:"확보한 일부 본문만 분석",
@@ -1588,11 +1589,64 @@ async function openPrivacyRecord(item, finding, sectionLabel) {
   }
 }
 
+function selectPrivacyFinding(finding, sectionLabel) {
+  const select = el("privacy-record");
+  updateOptions("privacy-record",finding.evidence.map(item => {
+    const url = new URL(item.url);
+    return [item.record,[item.method,url.pathname,new Date(item.at).toLocaleString()].filter(Boolean).join(" · ")];
+  }),finding.evidence[0].record);
+  const open = () => {
+    const evidence = finding.evidence.find(item => item.record === select.value);
+    if (evidence) void openPrivacyRecord(evidence,{...finding,...evidence},sectionLabel);
+  };
+  select.onchange = open;
+  open();
+}
+
+function renderPrivacyCategories(summary, labels, selected) {
+  const categories = el("privacy-categories");
+  const total = Object.values(summary).reduce((sum,count) => sum + count,0);
+  categories.replaceChildren();
+  const all = button(categories,"전체 " + total + "건",() => {
+    selected.clear();
+    pagePrivacy(0);
+  });
+  all.setAttribute("aria-pressed",String(!selected.size));
+  for (const [entity,label] of Object.entries(labels)) {
+    if (!summary[entity] && !selected.has(entity)) continue;
+    const control = button(categories,label + " " + (summary[entity] ?? 0),() => {
+      if (!selected.delete(entity)) selected.add(entity);
+      pagePrivacy(0);
+    });
+    control.dataset.entity = entity;
+    control.setAttribute("aria-pressed",String(selected.has(entity)));
+  }
+}
+
+async function installBetterleaks() {
+  if (installingBetterleaks) return;
+  const settings = el("privacy-install-result");
+  installingBetterleaks = true;
+  el("privacy-install").disabled = true;
+  settings.hidden = false;
+  settings.textContent = "Betterleaks 다운로드 중";
+  try {
+    const result = await load("/api/v1/chrome/settings/betterleaks",{});
+    settings.textContent = "Betterleaks " + result.version + " 설치 완료. 저장 기록 분석으로 시작하세요.";
+  } catch (error) {
+    settings.textContent = error.message;
+  } finally {
+    installingBetterleaks = false;
+    el("privacy-install").disabled = false;
+    void renderPrivacy();
+  }
+}
+
 async function renderPrivacy() {
   if (!siteId) return;
   const state = privacyState;
   const query = ++state.query;
-  const entity = el("privacy-entity").value;
+  const entity = [...state.entities].join(",");
   const filter = new URLSearchParams({entity,scope:el("privacy-scope").value,offset:state.offset});
   let data;
   try {
@@ -1603,10 +1657,10 @@ async function renderPrivacy() {
       el("privacy-progress").textContent = error.message;
       return;
     }
-    data = {coverage:{},items:[],more:false,sections:{}};
+    data = {coverage:{},summary:{},items:[],more:false,sections:{},entities:{}};
   }
   if (state !== privacyState || query !== state.query) return;
-  if (data.entities) updateOptions("privacy-entity",[["","모든 유형"],...Object.entries(data.entities)],entity);
+  renderPrivacyCategories(data.summary,data.entities,state.entities);
   const counts = data.coverage.pending ? ["미분석 " + data.coverage.pending + "건"] : [];
   for (const [section, statuses] of Object.entries(data.coverage)) {
     if (section === "pending") continue;
@@ -1615,6 +1669,8 @@ async function renderPrivacy() {
   }
   el("privacy-coverage").textContent = counts.join(" / ") || "분석할 저장 기록이 없습니다.";
   el("privacy-secret-status").textContent = describeSecretScanner(data.betterleaks);
+  el("privacy-install").hidden = !data.betterleaks?.installable || data.betterleaks.status === "ready";
+  el("privacy-install").disabled = installingBetterleaks;
   const list = el("privacy-results");
   list.replaceChildren();
   if (!data.items.length && Object.keys(data.coverage).some(key => key !== "pending")) {
@@ -1622,18 +1678,17 @@ async function renderPrivacy() {
   }
   for (const item of data.items) {
     const group = add(list,"section",undefined,"privacy-group");
-    const path = new URL(item.url).pathname;
-    add(group,"h3",[item.method,path].filter(Boolean).join(" "));
+    add(group,"h3",[item.method,item.path].filter(Boolean).join(" "));
     for (const finding of item.findings) {
       const row = add(group,"div",undefined,"row");
       const sectionLabel = data.sections[finding.section];
       const label = data.entities[finding.entity] + " · " + privacyPosition(finding);
-      button(row,label,() => void openPrivacyRecord(item,finding,sectionLabel));
+      button(row,label,() => selectPrivacyFinding(finding,sectionLabel));
       add(row,"span",sectionLabel,"tag");
       add(row,"span",privacyPriorities[finding.priority],"tag");
       if (finding.engine) add(row,"span",finding.engine,"tag");
       if (finding.rules?.length) add(row,"span",finding.rules.join(", "),"tag");
-      if (item.coverage[finding.section] === "partial") add(row,"span",privacyCoverage.partial,"tag");
+      if (finding.evidence.some(item => item.partial)) add(row,"span",privacyCoverage.partial,"tag");
     }
   }
   el("privacy-prev").disabled = state.offset === 0;
@@ -1654,17 +1709,17 @@ async function scanPrivacy() {
   state.busy = el("privacy-scan").disabled = true;
   let through = null;
   let after = null;
-  let processed = 0;
+  let total = null;
   el("privacy-progress").textContent = "저장 기록 분석 중";
   try {
     while (state === privacyState) {
       const result = await load(url,{through,after});
       if (state !== privacyState) return;
       ({through,after} = result);
-      processed += result.processed;
-      el("privacy-progress").textContent = "이번에 " + processed + "건 분석" + (result.more ? " 중" : " 완료");
+      total ??= result.groups_before;
+      el("privacy-progress").textContent = `경로·파일 ${total - result.groups_remaining}/${total}개 확인`;
       if (!result.more) {
-        if (!processed) el("privacy-progress").textContent = "새로 분석할 저장 기록이 없습니다.";
+        if (!total) el("privacy-progress").textContent = "새로 분석할 저장 기록이 없습니다.";
         pagePrivacy(0);
         return;
       }
@@ -1716,10 +1771,12 @@ function setView(view) {
 function changeSite(id, origin = "") {
   siteId = id;
   siteOrigin = origin;
-  privacyState = {offset:0,query:0,detail:0,busy:false};
+  privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set()};
   el("privacy-progress").textContent = "";
   el("privacy-coverage").textContent = "";
   el("privacy-secret-status").textContent = "";
+  el("privacy-install").hidden = true;
+  el("privacy-categories").replaceChildren();
   el("privacy-results").replaceChildren();
   el("privacy-detail").hidden = true;
   el("privacy-scan").disabled = false;
@@ -2162,7 +2219,7 @@ el("occurrences-more").addEventListener("click", () => {
   void renderOccurrences(false).catch(statusError);
 });
 el("privacy-scan").addEventListener("click",() => void scanPrivacy());
-el("privacy-entity").addEventListener("change",() => pagePrivacy(0));
+el("privacy-install").addEventListener("click",() => void installBetterleaks());
 el("privacy-scope").addEventListener("change",() => pagePrivacy(0));
 el("privacy-prev").addEventListener("click",() => pagePrivacy(Math.max(0,privacyState.offset - pageSize)));
 el("privacy-next").addEventListener("click",() => pagePrivacy(privacyState.offset + pageSize));

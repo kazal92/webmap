@@ -1,20 +1,35 @@
 """Read Betterleaks findings from locally supplied text."""
 
 import bisect
+import hashlib
+import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from urllib.request import urlopen
 
 ENTITY = "SECRET_CANDIDATE"
 FINDINGS_EXIT_CODE = 23
 VERSION = re.compile(r"betterleaks version (1\.\d+\.\d+)\s*", re.ASCII)
+INSTALL_VERSION = "1.10.1"
+RELEASE = "https://github.com/betterleaks/betterleaks/releases/download/v" + INSTALL_VERSION
+MAX_RELEASE_BYTES = 20 * 1024 * 1024
+RELEASE_ASSETS = {
+    ("Windows", "x64"): ("windows_x64.zip", "53d4b37635a999992fb8e1d79f8215279315cbb3b4139314289b69407e79143d"),
+    ("Windows", "arm64"): ("windows_arm64.zip", "f93d26dfc7b939f967c74e3f908b44faec1b1cb6ffb29c75c0a1d7e713ab8f70"),
+    ("Linux", "x64"): ("linux_x64.tar.gz", "c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e"),
+    ("Linux", "arm64"): ("linux_arm64.tar.gz", "62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf"),
+}
 
 
 @dataclass(frozen=True)
@@ -47,10 +62,18 @@ def identify(path, mtime, size):
     return None
 
 
-def discover():
-    executable = shutil.which("betterleaks")
-    if not executable:
-        return "missing", None
+def installation_asset():
+    machine = platform.machine().casefold()
+    architecture = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    return RELEASE_ASSETS.get((platform.system(), architecture))
+
+
+def managed_executable(config):
+    name = "betterleaks.exe" if os.name == "nt" else "betterleaks"
+    return Path(config).resolve().parent / "tools" / "betterleaks" / INSTALL_VERSION / name
+
+
+def probe(executable):
     try:
         path = Path(executable).resolve()
         stat = path.stat()
@@ -58,6 +81,47 @@ def discover():
         return "unavailable", None
     scanner = identify(str(path), stat.st_mtime_ns, stat.st_size)
     return ("ready", scanner) if scanner else ("unsupported", None)
+
+
+def discover(managed=None):
+    managed_status = probe(managed) if managed and managed.is_file() else ("missing", None)
+    if managed_status[1]:
+        return managed_status
+    executable = shutil.which("betterleaks")
+    return probe(executable) if executable else managed_status
+
+
+def install(managed):
+    asset = installation_asset()
+    if asset is None:
+        raise ValueError("현재 서버 환경은 Betterleaks 버튼 설치를 지원하지 않습니다.")
+    suffix, expected = asset
+    url = f"{RELEASE}/betterleaks_{INSTALL_VERSION}_{suffix}"
+    with urlopen(url, timeout=20) as reply:
+        archive = reply.read(MAX_RELEASE_BYTES + 1)
+    if len(archive) > MAX_RELEASE_BYTES or hashlib.sha256(archive).hexdigest() != expected:
+        raise ValueError("Betterleaks 다운로드 파일의 체크섬이 올바르지 않습니다.")
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="install-", dir=managed.parent) as temporary:
+        staged = Path(temporary) / managed.name
+        try:
+            if suffix.endswith(".zip"):
+                with zipfile.ZipFile(io.BytesIO(archive)) as package, package.open(managed.name) as source:
+                    staged.write_bytes(source.read())
+            else:
+                with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as package:
+                    member = package.getmember(managed.name)
+                    if not member.isfile():
+                        raise ValueError("Betterleaks 실행 파일 형식이 올바르지 않습니다.")
+                    with package.extractfile(member) as source:
+                        staged.write_bytes(source.read())
+        except (KeyError, tarfile.TarError, zipfile.BadZipFile) as error:
+            raise ValueError("Betterleaks 실행 파일을 압축 파일에서 열 수 없습니다.") from error
+        staged.chmod(0o700)
+        _, scanner = probe(staged)
+        if scanner is None or scanner.version != INSTALL_VERSION:
+            raise ValueError("설치한 Betterleaks를 실행할 수 없습니다.")
+        staged.replace(managed)
 
 
 def read_report(scanner, data):

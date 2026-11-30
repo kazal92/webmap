@@ -132,6 +132,11 @@ async function connect(url) {
       await uiClick(dashboard,"[data-view=privacy]");
       await waitFor(() => evaluate(dashboard,"!!document.querySelector('#privacy-secret-status').textContent"),"Betterleaks 상태");
       if (scan) {
+        if (process.env.WEBMAP_TEST_BETTERLEAKS_INSTALL) {
+          await waitFor(() => evaluate(dashboard,"!document.querySelector('#privacy-install').hidden"),"Betterleaks 설치 버튼");
+          await uiClick(dashboard,"#privacy-install");
+          await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-install-result').textContent.includes('설치 완료') && document.querySelector('#privacy-install').hidden"),"Betterleaks 설치와 즉시 인식",400);
+        }
         await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-coverage').textContent.includes('미분석')"),"저장된 HTTP 응답 분석 대기");
         await uiClick(dashboard,"#privacy-scan");
       }
@@ -144,6 +149,17 @@ async function connect(url) {
         return mark?.textContent === 'buyer@example.test' && mark.previousSibling.textContent.endsWith('"seller":{"email":"');
       })()`),"동일 이메일 중 선택한 필드만 원문 강조");
       assert(await evaluate(dashboard,"document.querySelector('#privacy-request-raw').textContent.startsWith('POST /api/items/retention-proof')"));
+      const emailCategory = "#privacy-categories [data-entity=EMAIL_ADDRESS]";
+      const ipCategory = "#privacy-categories [data-entity=IP_ADDRESS]";
+      await uiClick(dashboard,emailCategory);
+      await waitFor(() => evaluate(dashboard,`document.querySelector(${JSON.stringify(emailCategory)}).getAttribute("aria-pressed") === "true"
+        && [...document.querySelectorAll('#privacy-results button')].every(el=>el.textContent.startsWith('이메일'))`),"이메일 유형 필터");
+      await uiClick(dashboard,ipCategory);
+      await waitFor(() => evaluate(dashboard,`document.querySelector(${JSON.stringify(ipCategory)}).getAttribute("aria-pressed") === "true"
+        && document.querySelector('#privacy-results').textContent.includes('IP 주소')
+        && document.querySelector('#privacy-results').textContent.includes('$.seller.email')`),"이메일과 IP 유형 동시 필터");
+      await uiClick(dashboard,"#privacy-categories button:first-child");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-categories button:first-child').getAttribute('aria-pressed') === 'true'"),"전체 결과 보기");
       async function selectFinding(scope, label, markSelector, expected, skipPath = null) {
         await evaluate(dashboard,`(() => {
           const select = document.querySelector('#privacy-scope');
@@ -168,7 +184,7 @@ async function connect(url) {
         "SYNTHETIC_PRIVATE_314159","/secret-probe.js");
       const betterleaksReady = await evaluate(dashboard,
         "document.querySelector('#privacy-secret-status').textContent.startsWith('Betterleaks 1.')");
-      if (process.env.WEBMAP_TEST_BETTERLEAKS) assert(betterleaksReady, "Betterleaks를 사용하는 시험의 서버 PATH 확인");
+      if (process.env.WEBMAP_TEST_BETTERLEAKS || process.env.WEBMAP_TEST_BETTERLEAKS_INSTALL) assert(betterleaksReady,"Betterleaks 실행 가능");
       if (betterleaksReady) {
         const probes = `[...document.querySelectorAll('#privacy-results .privacy-group')]
           .find(group=>group.querySelector('h3').textContent.endsWith('/secret-probe.js'))`;

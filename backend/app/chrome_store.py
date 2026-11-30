@@ -4,13 +4,14 @@ import json
 import os
 import re
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from threading import Lock
 from urllib.parse import unquote, urlsplit
 
 from .chrome_analysis import DYNAMIC, observed_route_path, record_summary, request_fields, resource_type
+from .http_privacy import finding_fingerprint
 from .js_parser import sha
 
 LABEL = re.compile(r"[\w.-]{1,64}\Z")
@@ -92,6 +93,11 @@ CREATE TABLE IF NOT EXISTS chrome_secret_scans (
     record TEXT NOT NULL, engine TEXT NOT NULL, state TEXT NOT NULL, findings TEXT NOT NULL,
     PRIMARY KEY(site,record)
 );
+CREATE TABLE IF NOT EXISTS chrome_privacy_cache (
+    site TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    engine TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL,
+    PRIMARY KEY(site,engine,digest)
+);
 CREATE VIEW IF NOT EXISTS chrome_privacy_inputs AS
     SELECT r.site, r.id, r.at, r.rowid AS cursor,
            json_extract(r.summary,'$.url') AS url, json_extract(r.message,'$.method') AS method,
@@ -108,16 +114,48 @@ CREATE VIEW IF NOT EXISTS chrome_privacy_inputs AS
 CREATE TABLE IF NOT EXISTS chrome_import (source TEXT PRIMARY KEY);
 """
 
+PRIVACY_QUEUE = """
+    FROM chrome_privacy_inputs r
+    LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=:version
+    LEFT JOIN chrome_secret_scans s ON s.site=r.site AND s.record=r.id
+    LEFT JOIN chrome_records c ON c.site=r.site AND c.id=r.id
+    LEFT JOIN chrome_routes t ON t.id=c.route
+    WHERE r.site=:site AND r.cursor<=:through AND (:after IS NULL OR r.cursor>:after)
+      AND (p.record IS NULL OR (:engine IS NOT NULL AND (s.engine IS NOT :engine OR s.state='error')))
+"""
+
 
 class ReviewConflict(Exception):
     pass
 
 
-def merged_privacy_findings(privacy, secrets, entity):
+class PrivacyCache:
+    def __init__(self, db, site):
+        self.db = db
+        self.site = site
+        self.pending = {}
+
+    def get(self, engine, digest):
+        if (engine, digest) in self.pending:
+            return self.pending[engine, digest]
+        row = self.db.execute("SELECT result FROM chrome_privacy_cache WHERE site=? AND engine=? AND digest=?",
+                              (self.site, engine, digest)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put(self, engine, digest, result):
+        self.pending[engine, digest] = result
+
+    def save(self):
+        self.db.executemany("INSERT OR IGNORE INTO chrome_privacy_cache VALUES (?,?,?,?)", [
+            (self.site, engine, digest, json.dumps(result)) for (engine, digest), result in self.pending.items()
+        ])
+
+
+def merged_privacy_findings(privacy, secrets):
     private = json.loads(privacy) if privacy else []
     secret = json.loads(secrets) if secrets else []
-    if entity or not secret:
-        return private + secret
+    if not secret:
+        return private
     keys = {(item["section"], item["start"], item["end"]) for item in secret}
     for item in private:
         key = (item["section"], item["start"], item["end"])
@@ -125,6 +163,20 @@ def merged_privacy_findings(privacy, secrets, entity):
             continue
         secret.append(item)
     return secret
+
+
+def privacy_group(row):
+    path = urlsplit(row["url"]).path or "/"
+    if row["script"]:
+        return "script", None, path
+    return "http", row["method"], row["route_path"] or path
+
+
+def privacy_location(finding):
+    path = tuple(finding["path"])
+    if finding.get("source") and path:
+        path = (path[0].casefold(),)
+    return path or (finding["start"], finding["end"])
 
 
 def archived_path(path):
@@ -435,23 +487,36 @@ class ChromeStore:
             rows = db.execute("""
                 SELECT r.id, r.message, r.script, r.source, r.url, r.body_state, r.cursor,
                        p.record IS NULL AS needs_privacy,
-                       (? IS NOT NULL AND (s.engine IS NOT ? OR s.state='error')) AS needs_secrets
-                FROM chrome_privacy_inputs r
-                LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=?
-                LEFT JOIN chrome_secret_scans s ON s.site=r.site AND s.record=r.id
-                WHERE r.site=? AND r.cursor<=? AND (? IS NULL OR r.cursor>?)
-                  AND (needs_privacy OR needs_secrets)
-                ORDER BY r.cursor LIMIT ?
-            """, (engine, engine, version, site, through, after, after, limit)).fetchall()
+                       (:engine IS NOT NULL AND (s.engine IS NOT :engine OR s.state='error')) AS needs_secrets
+            """ + PRIVACY_QUEUE + " ORDER BY r.cursor LIMIT :limit", {
+                "engine": engine, "version": version, "site": site, "through": through, "after": after, "limit": limit,
+            }).fetchall()
         inputs = []
         for row in rows:
-            message = self.record_message(row) if row["message"] is not None else {
-                "url": row["url"], "request_body": {"state": "unavailable"},
-                "response_body": {"state": row["body_state"], "text": row["source"]},
-            }
-            inputs.append((row["id"], message, bool(row["script"]), row["cursor"],
+            inputs.append((row["id"], self.privacy_message(row), bool(row["script"]), row["cursor"],
                            bool(row["needs_privacy"]), bool(row["needs_secrets"])))
         return through, inputs
+
+    @staticmethod
+    def privacy_message(row):
+        if row["message"] is not None:
+            return ChromeStore.record_message(row)
+        return {"url": row["url"], "request_body": {"state": "unavailable"},
+                "response_body": {"state": row["body_state"], "text": row["source"]}}
+
+    def pending_privacy_groups(self, site, version, through, engine, after):
+        with self.database() as db:
+            rows = db.execute("SELECT DISTINCT r.script, r.url, r.method, t.path AS route_path " + PRIVACY_QUEUE, {
+                "engine": engine, "version": version, "site": site, "through": through, "after": after,
+            })
+            return len({privacy_group(row) for row in rows})
+
+    @contextmanager
+    def privacy_cache(self, site):
+        with self.database(write=True) as db:
+            cache = PrivacyCache(db, site)
+            yield cache
+            cache.save()
 
     def save_privacy(self, site, version, scans):
         with self.database(write=True) as db:
@@ -487,10 +552,10 @@ class ChromeStore:
                 WHERE r.site=? GROUP BY 1
             """, (engine, engine, site)))
 
-    def privacy_results(self, site, version, entity, scope, limit, offset):
+    def privacy_results(self, site, version, entities, scope, limit, offset):
         with self.database() as db:
             if db is None:
-                return {}, []
+                return {}, {}, []
             pending = db.execute("""
                 SELECT COUNT(*) FROM chrome_privacy_inputs r
                 LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=?
@@ -504,28 +569,49 @@ class ChromeStore:
             """, (site, version)):
                 counts.setdefault(section, {})[state] = count
             rows = db.execute("""
-                SELECT r.id AS record, p.coverage, r.url, r.method, r.message IS NULL AS script_only,
+                SELECT r.id AS record, p.coverage, r.url, r.method, r.at, r.script,
+                       r.message IS NULL AS script_only, t.path AS route_path,
                        p.findings, s.findings AS secrets
                 FROM chrome_privacy_inputs r
                 LEFT JOIN chrome_privacy_scans p ON p.site=r.site AND p.record=r.id AND p.version=?
                 LEFT JOIN chrome_secret_scans s ON s.site=r.site AND s.record=r.id
-                WHERE r.site=? AND EXISTS (
-                    SELECT 1 FROM (SELECT value FROM json_each(p.findings)
-                                   UNION ALL SELECT value FROM json_each(s.findings)) f
-                    WHERE (?='' OR json_extract(f.value,'$.entity')=?)
-                      AND (?='' OR instr(json_extract(f.value,'$.section'),?)=1)
-                )
+                LEFT JOIN chrome_records c ON c.site=r.site AND c.id=r.id
+                LEFT JOIN chrome_routes t ON t.id=c.route
+                WHERE r.site=? AND (json_array_length(p.findings)>0 OR json_array_length(s.findings)>0)
                 ORDER BY r.at DESC,r.id
-                LIMIT ? OFFSET ?
-            """, (version, site, entity, entity, scope, scope, limit, offset))
-            items = []
+            """, (version, site))
+            groups = {}
             for row in rows:
-                findings = [entry for entry in merged_privacy_findings(row["findings"], row["secrets"], entity)
-                            if (not entity or entry["entity"] == entity) and entry["section"].startswith(scope)]
-                items.append({key: row[key] for key in ("record", "url", "method", "script_only")} | {
-                    "coverage": json.loads(row["coverage"]) if row["coverage"] else {}, "findings": findings,
-                })
-        return counts, items
+                findings = merged_privacy_findings(row["findings"], row["secrets"])
+                findings = [finding for finding in findings if finding["section"].startswith(scope)]
+                if not findings:
+                    continue
+                grouped = groups.setdefault(privacy_group(row), {})
+                coverage = json.loads(row["coverage"]) if row["coverage"] else {}
+                message = None
+                occurrences = Counter()
+                for finding in sorted(findings, key=lambda item: item["start"]):
+                    fingerprint = finding.pop("fingerprint", None)
+                    if fingerprint is None:
+                        if message is None:
+                            raw = db.execute("SELECT * FROM chrome_privacy_inputs WHERE site=? AND id=?",
+                                             (site, row["record"])).fetchone()
+                            message = self.privacy_message(raw)
+                        fingerprint = finding_fingerprint(message, finding) or row["record"]
+                    key = (finding["entity"], finding["section"], privacy_location(finding), fingerprint)
+                    occurrences[key] += 1
+                    entry = grouped.setdefault((*key, occurrences[key]), finding | {"evidence": []})
+                    entry["evidence"].append({key: row[key] for key in ("record", "url", "method", "script_only", "at")} | {
+                        key: finding[key] for key in ("start", "end", "source", "path", "line", "column", "exact") if key in finding
+                    } | {"partial": coverage.get(finding["section"]) == "partial"})
+        summary = Counter()
+        items = []
+        for (kind, method, path), grouped in groups.items():
+            summary.update(entry["entity"] for entry in grouped.values())
+            findings = [entry for entry in grouped.values() if not entities or entry["entity"] in entities]
+            if findings:
+                items.append({"kind": kind, "method": method, "path": path, "findings": findings})
+        return counts, dict(summary), items[offset:offset + limit]
 
     @staticmethod
     def record_message(row):

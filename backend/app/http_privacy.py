@@ -9,6 +9,7 @@ from urllib.parse import unquote_plus
 import phonenumbers
 
 from . import betterleaks
+from .js_parser import sha
 from .sensitive_hints import spans as sensitive_spans
 
 RULE_VERSION = 3
@@ -282,24 +283,63 @@ def locate_script_findings(text, findings):
         offset = finding["start"]
 
 
-def analyze_record(message, *, script=False):
-    coverage = {}
-    findings = analyze_values(query_values(message["url"]), "request_query", units=QUERY_UNIT)
-    findings.extend(header_findings(message, "request"))
-    findings.extend(header_findings(message, "response"))
-    coverage["request_body"], request = analyze_response(message["request_body"], request_media(message), "request_body")
-    findings.extend(request)
-    response_section = "script" if script else "response_body"
-    coverage[response_section], response = analyze_response(message["response_body"], message.get("media", ""), response_section)
-    if script and coverage["script"] in {"complete", "partial", "text_fallback"}:
-        text = message["response_body"]["text"]
+def scan_body(body, media, section):
+    coverage, findings = analyze_response(body, media, section)
+    if section == "script" and coverage in {"complete", "partial", "text_fallback"}:
+        text = body["text"]
         for kind, _, start, end in sensitive_spans(text):
-            response.append({
+            findings.append({
                 "entity": kind, "section": "script", "path": (), "start": start, "end": end, "priority": "normal",
             })
-        locate_script_findings(text, response)
-    findings.extend(response)
+        locate_script_findings(text, findings)
     return coverage, findings
+
+
+def analyze_record(message, *, script=False, cache=None):
+    def reuse(section, arguments, analyze):
+        if cache is None:
+            return analyze()
+        engine = f"presidio/{RULE_VERSION}"
+        key = sha(json.dumps([section, arguments], sort_keys=True))
+        prior = cache.get(engine, key)
+        if prior is None:
+            prior = analyze()
+            cache.put(engine, key, prior)
+        return prior
+
+    coverage = {}
+    url = message["url"]
+    findings = list(reuse("request_query", url, lambda: analyze_values(query_values(url), "request_query", units=QUERY_UNIT)))
+    for side in ("request", "response"):
+        section = side + "_headers"
+        headers = list(header_values(message, side))
+        findings.extend(reuse(section, headers, lambda: list(header_findings(message, side))))
+    for side in ("request", "response"):
+        section = "script" if side == "response" and script else side + "_body"
+        body = message[side + "_body"]
+        media = request_media(message) if side == "request" else message.get("media", "")
+        media = media.partition(";")[0].strip().lower()
+        coverage[section], candidates = reuse(section, [body, media], lambda: scan_body(body, media, section))
+        findings.extend(candidates)
+    return coverage, findings
+
+
+def finding_fingerprint(message, finding):
+    section = finding["section"]
+    if "source" in finding:
+        raw = (message.get(finding["source"]) or {}).get(finding["path"][0])
+    elif section == "request_query":
+        raw = message["url"]
+    else:
+        raw = message["request_body" if section == "request_body" else "response_body"].get("text")
+    start, end = finding["start"], finding["end"]
+    if isinstance(raw, str) and 0 <= start < end <= len(raw):
+        return sha(json.dumps(raw[start:end]))
+    return None
+
+
+def fingerprint_findings(message, findings):
+    return [finding | {"fingerprint": finding_fingerprint(message, finding)} for finding in findings]
 
 
 @dataclass(frozen=True)
@@ -330,9 +370,37 @@ def secret_inputs(message, script):
             yield SecretInput(body["text"], section)
 
 
-def analyze_secrets(scanner, message, *, script=False):
+def secret_matches(scanner, parts, cache):
+    if cache is None:
+        return betterleaks.scan(scanner, [part.text for part in parts])
+    engine = "betterleaks/" + scanner.key
+    keys = [sha(json.dumps(part.text)) for part in parts]
+    known, pending = {}, {}
+    for key, part in zip(keys, parts, strict=True):
+        if key in known or key in pending:
+            continue
+        saved = cache.get(engine, key)
+        if saved is None:
+            pending[key] = part.text
+        else:
+            known[key] = saved
+    if pending:
+        state, matches = betterleaks.scan(scanner, list(pending.values()))
+        fresh = [[] for _ in pending]
+        for index, *match in matches:
+            fresh[index].append(match)
+        for key, results in zip(pending, fresh, strict=True):
+            known[key] = results
+            if state == "complete":
+                cache.put(engine, key, results)
+    else:
+        state = "complete"
+    return state, [(index, *match) for index, key in enumerate(keys) for match in known[key]]
+
+
+def analyze_secrets(scanner, message, *, script=False, cache=None):
     parts = list(secret_inputs(message, script))
-    state, hits = betterleaks.scan(scanner, [part.text for part in parts])
+    state, hits = secret_matches(scanner, parts, cache)
     by_location = {}
     json_paths = {}
     for index, start, end, rule, exact in hits:

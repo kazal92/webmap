@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from . import betterleaks
 from .chrome_analysis import (
     analyze_asset, catalog, find_references, observed_route_path, parse_asset, record_summary, request_fields,
     resource_type, script_key, source_map_for,
@@ -26,7 +27,7 @@ from .chrome_analysis import (
 from .chrome_projects import DATABASE_NAME, PROJECTS_DIR, ChromeProjects
 from .chrome_store import DEFAULT_PROJECT, ReviewConflict, archive_route, archive_site_id, location_file
 from .betterleaks import discover as discover_secret_scanner
-from .http_privacy import ENTITIES, RULE_VERSION, SECTIONS, analyze_record, analyze_secrets
+from .http_privacy import ENTITIES, RULE_VERSION, SECTIONS, analyze_record, analyze_secrets, fingerprint_findings
 from .js_parser import parser, sha
 from .launcher_config import options_path, save_browser_token
 from .settings import loopback, origin
@@ -349,6 +350,8 @@ def router(token, config, *, host, port, token_override=False):
     sessions_lock = Lock()
     analysis_gate = Lock()
     privacy_gate = Lock()
+    installation_gate = Lock()
+    managed_scanner = betterleaks.managed_executable(config)
     assets_dir = Path(__file__).parent
 
     def archive(session, snapshot):
@@ -816,41 +819,71 @@ def router(token, config, *, host, port, token_override=False):
     def scan_privacy(site: str, scan: PrivacyScan):
         project = project_for_site(site)
         with privacy_gate:
-            _, scanner = discover_secret_scanner()
+            _, scanner = discover_secret_scanner(managed_scanner)
+            engine = scanner.key if scanner else None
             through, queue = store_call(project.privacy_queue, site, RULE_VERSION, scan.through, PRIVACY_BATCH + 1,
-                                        scanner.key if scanner else None, scan.after)
-            privacy, secrets = [], []
+                                        engine, scan.after)
             processed = queue[:PRIVACY_BATCH]
-            for record, message, script, _, needs_privacy, needs_secrets in processed:
+            more = len(queue) > PRIVACY_BATCH
+            after = processed[-1][3] if processed else scan.after
+            before = store_call(project.pending_privacy_groups, site, RULE_VERSION, through, engine, scan.after) if processed else 0
+            if processed:
+                store_call(analyze_privacy_batch, project, site, scanner, processed)
+            remaining = store_call(project.pending_privacy_groups, site, RULE_VERSION, through, engine, after) if more else 0
+        return {"through": through, "after": after, "processed": len(processed), "more": more,
+                "groups_before": before, "groups_remaining": remaining}
+
+    def analyze_privacy_batch(project, site, scanner, batch):
+        privacy, secrets = [], []
+        with project.privacy_cache(site) as cache:
+            for record, message, script, _, needs_privacy, needs_secrets in batch:
                 if needs_privacy:
                     try:
-                        coverage, findings = analyze_record(message, script=script)
+                        coverage, findings = analyze_record(message, script=script, cache=cache)
                     except (ValueError, TimeoutError):
                         coverage, findings = {"analysis_error": "error"}, []
-                    privacy.append((record, coverage, findings))
+                    privacy.append((record, coverage, fingerprint_findings(message, findings)))
                 if needs_secrets:
-                    state, findings = analyze_secrets(scanner, message, script=script)
-                    secrets.append((record, state, findings))
-            if privacy:
-                store_call(project.save_privacy, site, RULE_VERSION, privacy)
-            if secrets:
-                store_call(project.save_secrets, site, scanner.key, secrets)
-        return {"through": through, "after": processed[-1][3] if processed else scan.after,
-                "processed": len(processed), "more": len(queue) > PRIVACY_BATCH}
+                    state, findings = analyze_secrets(scanner, message, script=script, cache=cache)
+                    secrets.append((record, state, fingerprint_findings(message, findings)))
+        if privacy:
+            project.save_privacy(site, RULE_VERSION, privacy)
+        if secrets:
+            project.save_secrets(site, scanner.key, secrets)
+
+    @api.post(SETTINGS + "/betterleaks")
+    def install_secret_scanner(request: Request):
+        if not request.client or not loopback(request.client.host):
+            raise HTTPException(403, "WebMap 서버에서 Betterleaks를 설치하세요.")
+        with installation_gate:
+            status, scanner = discover_secret_scanner(managed_scanner)
+            if status != "ready":
+                try:
+                    betterleaks.install(managed_scanner)
+                except ValueError as error:
+                    raise HTTPException(503, str(error)) from None
+                except OSError:
+                    raise HTTPException(503, "Betterleaks를 다운로드하거나 저장하지 못했습니다. 다시 시도하세요.") from None
+                status, scanner = discover_secret_scanner(managed_scanner)
+            if scanner is None:
+                raise HTTPException(503, "설치한 Betterleaks를 열 수 없습니다.")
+        return {"status": status, "version": scanner.version}
 
     @api.get(SAVED_PREFIX + "/{site}/privacy")
-    def saved_privacy(site: str, entity: str = Query(default="", max_length=40),
+    def saved_privacy(request: Request, site: str, entity: str = Query(default="", max_length=800),
                       scope: Literal["", "request", "response", "script"] = "",
                       offset: int = Query(default=0, ge=0, le=2**53 - 1)):
-        if entity and entity not in ENTITIES:
+        entities = set(entity.split(",")) if entity else set()
+        if entities.difference(ENTITIES):
             raise HTTPException(422, "지원하는 탐지 유형을 선택하세요.")
         project = project_for_site(site)
-        availability, scanner = discover_secret_scanner()
-        counts, items = store_call(project.privacy_results, site, RULE_VERSION, entity, scope, PAGE_SIZE + 1, offset)
+        availability, scanner = discover_secret_scanner(managed_scanner)
+        counts, summary, items = store_call(project.privacy_results, site, RULE_VERSION, entities, scope, PAGE_SIZE + 1, offset)
         secret_counts = store_call(project.secret_coverage, site, scanner.key if scanner else None)
-        return {"coverage": counts, "items": items[:PAGE_SIZE], "more": len(items) > PAGE_SIZE,
+        return {"coverage": counts, "summary": summary, "items": items[:PAGE_SIZE], "more": len(items) > PAGE_SIZE,
                 "entities": ENTITIES, "sections": SECTIONS, "betterleaks": {
                     "status": availability, "version": scanner.version if scanner else None, "coverage": secret_counts,
+                    "installable": bool(request.client and loopback(request.client.host) and betterleaks.installation_asset()),
                 }}
 
     @api.get(SAVED_PREFIX + "/{site}/records/{record}/references")

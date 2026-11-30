@@ -102,6 +102,10 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 #privacy-results:empty,.privacy-pages:has(button:disabled + button:disabled){display:none}
 .privacy-pages{margin-top:10px}
 #privacy-detail{margin-top:16px}
+#privacy-categories{margin:12px 0}
+#privacy-categories button[aria-pressed="true"]{background:#dbeeff;border-color:#518ab0;color:#183f5a}
+#privacy-detail h3{margin:0}
+#privacy-record{min-width:0;max-width:100%}
 #privacy-results .row{align-items:center}
 .privacy-group{padding:9px 0;border-bottom:1px solid var(--line)}
 .privacy-group h3{margin:0;overflow-wrap:anywhere}
