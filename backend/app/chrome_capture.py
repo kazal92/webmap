@@ -4,12 +4,14 @@ import hmac
 import os
 import re
 import sqlite3
+from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from threading import Lock
 from time import monotonic
+from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import urldefrag, urlsplit
 from uuid import UUID, uuid4
@@ -21,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import betterleaks
 from .chrome_analysis import (
-    analyze_asset, catalog, find_references, observed_route_path, parse_asset, record_summary, request_fields,
+    analyze_asset, catalog, find_references, linked_references, observed_route_path, parse_asset, record_summary, request_fields,
     resource_type, script_key, source_map_for,
 )
 from .chrome_projects import DATABASE_NAME, PROJECTS_DIR, ChromeProjects
@@ -154,6 +156,49 @@ class Capture:
     owner: str
     project: str = DEFAULT_PROJECT
     touched: float = field(default_factory=monotonic)
+def archived_bundle_references(project, site, live):
+    updates = {}
+    skipped = 0
+    for capture in project.bundle_captures(site):
+        if capture in live:
+            skipped += 1
+            continue
+        scripts = {}
+        for row in project.bundle_inputs(site, capture):
+            asset = row["asset"]
+            if asset not in scripts:
+                scripts[asset] = (row["url"], set(), row["source"])
+            if row["document"]:
+                scripts[asset][1].add(urlsplit(row["document"])._replace(query="", fragment="").geturl())
+        if not scripts:
+            continue
+        maps = defaultdict(dict)
+        for item in project.bundle_maps(site, capture):
+            if urlsplit(item["url"]).path.lower().endswith(".map"):
+                body = SimpleNamespace(**item["response_body"])
+                maps[item["url"]][body.text] = SimpleNamespace(response_body=body)
+        assets = []
+        parsed = {}
+        for asset, (url, documents, source) in scripts.items():
+            script = SimpleNamespace(url=url, response_body=SimpleNamespace(text=source))
+            source_map, _ = source_map_for(script, maps)
+            key = (sha(source), sha(str(source_map)) if source_map else None)
+            if key not in parsed:
+                parsed[key] = parser(source, source_map, bundle_only=True)
+            result = parsed[key]
+            if result["status"] == "ANALYZER_ERROR":
+                skipped += 1
+                break
+            if bundle := result.get("bundle"):
+                assets.append((asset, url, documents, bundle))
+        else:
+            for asset in scripts:
+                updates[asset] = []
+            for reference in linked_references(assets):
+                updates[reference["asset"]].append(reference)
+    return updates, skipped
+
+
     state: str = "active"
     revision: int = 0
     generation: int = 1
@@ -172,6 +217,7 @@ class Capture:
     deleted: bool = False
     priority: set = field(default_factory=set)
     analysis_version: int = 0
+    linked: dict = field(default_factory=dict)
 
     def summary(self):
         return {
@@ -283,6 +329,7 @@ class Capture:
                 asset = {"id": str(row.id), "url": row.url, "status": body.state}
                 if body.state == "available" and body.text is not None:
                     source_map, map_state = source_map_for(row, maps)
+            bundle_assets = []
                     map_version = sha(str(source_map)) if source_map else None
                     key = (sha(body.text), map_version)
                     if key not in current_cache and key not in self.parsed and budget is not None and new >= budget:
@@ -302,6 +349,9 @@ class Capture:
                             result = self.resolved[context]
                         current_resolved[context] = result
                         asset.update(status=result["status"], map_status=map_state,
+                        bundle = current_cache[key].get("bundle")
+                        if bundle and (bundle["exports"] or bundle["calls"]):
+                            bundle_assets.append((str(row.id), row.url, documents, bundle))
                                      limited=result.get("limited", False))
                         references.extend(result.get("references", []))
                         sensitive.extend(result.get("sensitive", []))
@@ -324,6 +374,7 @@ class Capture:
                 "routes": self.route_index(rows, references), "revision": revision, "pending": pending,
             }
             with self.lock:
+            references.extend(linked_references(bundle_assets, self.linked))
                 self.analysis_version += 1
                 snapshot["version"] = self.analysis_version
                 self.analysis = revision, snapshot
@@ -683,6 +734,8 @@ def router(token, config, *, host, port, token_override=False):
         row = record_for(existing(sid), rid)
         return with_status_phrase(row.model_dump(mode="json") | {"fields": request_fields(row)})
 
+            "linked_fragments": sorted({ref["fragment"] for ref in analysis["references"]
+                                        if ref.get("fragment") and ref["origin"] == session.scope}),
     def with_status_phrase(row):
         try:
             phrase = HTTPStatus(row["status"] or row["wire_status"]).phrase
@@ -695,7 +748,13 @@ def router(token, config, *, host, port, token_override=False):
         session = existing(sid)
         row = record_for(session, rid)
         session.prefer(row)
-        return find_references(row, session.current()["references"])
+        references = session.current()["references"]
+        project = store_call(store.project, session.project)
+        if project is not None:
+            archived = store_call(project.linked_from_other_captures,
+                                  archive_site_id(session.scope, session.project), str(session.id))
+            references = [*references, *archived]
+        return find_references(row, references)
 
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}/initiators/{index}")
     def initiator_source(sid: UUID, rid: UUID, index: int):
@@ -795,7 +854,20 @@ def router(token, config, *, host, port, token_override=False):
         routes = store_call(project.routes, site)
         if routes is None:
             raise HTTPException(404)
-        return {"routes": routes, **store_call(project.scripts, site)}
+        return {"routes": routes, "linked_fragments": store_call(project.linked_fragments, site),
+                **store_call(project.scripts, site)}
+
+    @api.post(SAVED_PREFIX + "/{site}/js/reanalyze")
+    def reanalyze_saved_js(site: str):
+        project = project_for_site(site)
+        with sessions_lock:
+            live = {str(session.id) for session in sessions.values()
+                    if archive_site_id(session.scope, session.project) == site
+                    and (session.state in {"active", "paused"} or session.scheduled)}
+        updates, skipped = store_call(archived_bundle_references, project, site, live)
+        with analysis_gate:
+            count = store_call(project.save_linked_references, site, updates)
+        return {"resolved": count, "skipped": skipped}
 
     def project_for_site(site):
         project = store_call(store.site, site)

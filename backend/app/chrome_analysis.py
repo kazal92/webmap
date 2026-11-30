@@ -18,6 +18,7 @@ SENSITIVE_RULES = {
     "HARDCODED_CREDENTIAL": "인증정보 이름에 할당된 문자열",
     "PRIVATE_KEY_HEADER": "개인 키 헤더 형식",
 }
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 
 
 def resource_type(row):
@@ -84,7 +85,7 @@ def url_reference(base_url, value, base=None, *, known_call=False, dynamic=False
     if not value or (dynamic and value.startswith(DYNAMIC)):
         return None
     try:
-        if base and not value.startswith(("http://", "https://", "//")):
+        if base and not value.lower().startswith(("http://", "https://", "//")):
             if DYNAMIC in base:
                 return None
             value = base.rstrip("/") + "/" + value.lstrip("/")
@@ -93,6 +94,89 @@ def url_reference(base_url, value, base=None, *, known_call=False, dynamic=False
         return origin(absolute), browser_path(parts.path, dynamic=dynamic)
     except ValueError:
         return None
+
+
+def bundle_documents(url, documents):
+    chunk_origin = origin(url)
+    directory = urlsplit(url).path.rpartition("/")[0]
+    return {(document, chunk_origin, directory) for document in documents}
+
+
+def linked_references(assets, cache=None):
+    exports = defaultdict(dict)
+    calls = defaultdict(list)
+    for asset, url, documents, bundle in assets:
+        if not bundle or not documents:
+            continue
+        contexts = bundle_documents(url, documents)
+        for item in bundle["exports"]:
+            for context in contexts:
+                key = (context, item["module"], item["name"])
+                position = item["definition"]
+                exports[key][asset, position["line"], position["column"]] = (asset, url, item["summary"])
+        for item in bundle["calls"]:
+            for context in contexts:
+                calls[context, item["module"], item["name"]].append((asset, url, item))
+
+    def position(where, asset, url):
+        return {**where, "asset": asset, "url": url}
+
+    def value(descriptor, arguments):
+        if "index" not in descriptor:
+            return descriptor
+        index = descriptor["index"]
+        return (arguments[index] or {}) if index < len(arguments) else {}
+
+    results = {}
+    updated = {}
+    for group, callsites in sorted(calls.items()):
+        definitions = exports.get(group, {})
+        if len(definitions) != 1:
+            continue
+        wrapper_asset, wrapper_url, summary = next(iter(definitions.values()))
+        if summary is None:
+            continue
+        cached = cache.get(group) if cache is not None else None
+        if cached and cached[:2] == (definitions, callsites):
+            updated[group] = cached
+            results.update(cached[2])
+            continue
+        group_results = {}
+        document = group[0][0]
+        for asset, url, call in callsites:
+            items = {name: value(summary[name], call["arguments"]) for name in ("method", "base", "target")}
+            method = items["method"].get("value", "").upper()
+            method = method if method in HTTP_METHODS else None
+            base, target = items["base"].get("value"), items["target"].get("value")
+            if target is None:
+                continue
+            # An absolute request URL can be resolved even if the client base is dynamic.
+            absolute = re.match(r"(?i)^(?:https?://|//)", target.strip())
+            complete = base is not None or absolute
+            address = url_reference(document, target, base, known_call=True) if complete else None
+            evidence = []
+            for name in ("base", "target"):
+                if where := items[name].get("position"):
+                    local = "index" in summary[name]
+                    proof = position(where, asset, url) if local else position(where, wrapper_asset, wrapper_url)
+                    evidence.append({**proof, "role": name})
+            for name in ("setup", "request"):
+                evidence.append({**position(summary[name], wrapper_asset, wrapper_url), "role": name})
+            raw = url_reference(document, target)
+            fragment = raw[1] if address and base and not absolute and raw and raw[1] != address[1] else None
+            ref = position({name: call[name] for name in ("line", "column", "range", "original") if name in call}, asset, url)
+            ref.update(kind="CALL" if address else "DYNAMIC", method=method, target=target,
+                       origin=address[0] if address else None, path=address[1] if address else None,
+                       dynamic=not bool(address), linked=True, base_unknown=base is None and not absolute,
+                       fragment=fragment, evidence=evidence, fields=js_fields({"target": target}))
+            key = (asset, ref["line"], ref["column"], ref["origin"], ref["path"], method)
+            group_results.setdefault(key, ref)
+        updated[group] = (definitions, callsites, group_results)
+        results.update(group_results)
+    if cache is not None:
+        cache.clear()
+        cache.update(updated)
+    return list(results.values())
 
 
 def source_map_for(row, maps):
@@ -186,7 +270,7 @@ def analyze_asset(row, documents, parsed):
             })
     return {
         "status": "OK", "references": references, "strings": strings,
-        "limited": parsed["stringsLimited"] or parsed["callsLimited"],
+        "limited": parsed["stringsLimited"] or parsed["callsLimited"] or parsed.get("bundle", {}).get("limited", False),
         "sensitive": [
             {**position(hint), "kind": hint["kind"], "reason": SENSITIVE_RULES[hint["kind"]]}
             for hint in parsed["sensitive"]

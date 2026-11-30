@@ -39,6 +39,8 @@
         <label id="site-choice" hidden>사이트 <select id="sites"></select></label>
         <span id="site-label" hidden></span>
         <span id="capture-status" hidden></span>
+        <button id="reanalyze-js" type="button">저장된 JS 다시 분석</button>
+        <span id="reanalyze-js-status" role="status"></span>
       </div>
     </div>
     <div id="routes" class="split">
@@ -46,7 +48,11 @@
         <div class="panel-heading"><h2>경로</h2><span id="route-count"></span></div>
         <input id="route-query" type="search" placeholder="경로 또는 Method 검색" aria-label="경로 또는 Method 검색">
         <div class="detail-controls tree-controls">
-          <label><input id="show-js-routes" type="checkbox"> JS 참조도 보기</label>
+          <select id="tree-route-source" aria-label="경로 표시 범위">
+            <option value="http">HTTP만 보기</option>
+            <option value="all">JS 참조도 보기</option>
+            <option value="js">JS 참조만 보기</option>
+          </select>
           <button id="tree-expand" type="button">모두 펼치기</button>
           <button id="tree-collapse" type="button">모두 접기</button>
         </div>
@@ -185,7 +191,11 @@
       <div id="graph-panel" class="card">
         <div class="filters">
           <input id="graph-query" type="search" placeholder="경로 또는 Method 검색" aria-label="그래프 경로 또는 Method 검색">
-          <label class="graph-js-filter"><input id="graph-js-routes" type="checkbox"> JS 참조도 보기</label>
+          <select id="graph-route-source" aria-label="그래프 표시 범위">
+            <option value="http">HTTP만 보기</option>
+            <option value="all">JS 참조도 보기</option>
+            <option value="js">JS 참조만 보기</option>
+          </select>
         </div>
         <div class="detail-controls graph-controls" aria-label="그래프 조작">
           <button id="graph-zoom-out" type="button" aria-label="축소">−</button>

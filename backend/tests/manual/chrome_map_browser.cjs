@@ -124,6 +124,11 @@ async function connect(url) {
     }
     const selectRoute = (dashboard, path) => evaluate(dashboard,
       "[...document.querySelectorAll('[data-route]')].find(el => el.textContent.startsWith(" + JSON.stringify(path) + ")).click()");
+    const selectRouteSource = (dashboard, mode, view = "tree") => evaluate(dashboard,`(() => {
+      const select = document.getElementById(${JSON.stringify(view + "-route-source")});
+      select.value = ${JSON.stringify(mode)};
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    })()`);
     async function checkMessageModeOrder(dashboard, id) {
       const order = await evaluate(dashboard,`Array.from(document.getElementById(${JSON.stringify(id)}).children, node => node.textContent)`);
       assert.deepEqual(order,["요청","응답","나란히"]);
@@ -271,9 +276,9 @@ async function connect(url) {
       await uiClick(dashboard,"#source-open");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#js-http-panel').hidden && document.querySelector('#source-preview').hidden && document.querySelector('#js-response-raw mark')?.textContent==='/api/items/export'"),"복원한 문자열 참조를 HTTP 탭의 원문에서 강조");
       await uiClick(dashboard,"[data-view=routes]");
-      await evaluate(dashboard,"if (!document.querySelector('#show-js-routes').checked) document.querySelector('#show-js-routes').click()");
+      await selectRouteSource(dashboard,"all");
       await dashboard("Page.reload");
-      await waitFor(() => evaluate(dashboard,"document.querySelector('#show-js-routes')?.checked && document.querySelector('#graph-js-routes')?.checked && [...document.querySelectorAll('[data-route]')].some(el=>el.textContent.startsWith('? /api/items/export'))"),"다시 열어도 JS 참조 표시 유지");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#tree-route-source')?.value==='all' && document.querySelector('#graph-route-source')?.value==='all' && [...document.querySelectorAll('[data-route]')].some(el=>el.textContent.startsWith('? /api/items/export'))"),"다시 열어도 JS 참조 표시 유지");
       await selectRoute(dashboard,"? /api/items/export");
       await uiClick(dashboard,"#route-js-tab");
       const routeReference = "[...document.querySelectorAll('#evidence-list .row')].find(row=>row.querySelector('code')?.textContent==='/api/items/export')?.querySelector('button')";
@@ -311,6 +316,15 @@ async function connect(url) {
       assert(await evaluate(dashboard,"!document.querySelector('#project-delete-dialog').open"));
       assert(!(await read(base + "/api/v1/chrome/projects")).some(project => project.name === "삭제 시험 프로젝트"));
       assert.equal((await read(archive))[0].project,saved[0].project);
+      await uiClick(dashboard,"[data-view=routes]");
+      await selectRouteSource(dashboard,"js");
+      assert(await evaluate(dashboard,`document.querySelector('#route-tree').textContent.includes('POST /api/items/73/filter-proof') &&
+        document.querySelector('#route-tree').textContent.includes('? /api/items/export') &&
+        !document.querySelector('#route-tree').textContent.includes('/api/items/71/filter-proof')`));
+      await selectRoute(dashboard,"POST /api/items/73/filter-proof");
+      await waitFor(() => evaluate(dashboard,`document.querySelector('#evidence-list')?.textContent.includes('/api/items/73/filter-proof') &&
+        !document.querySelector('#evidence-list').textContent.includes('/api/items/71/filter-proof')`),"재시작 후 같은 경로 템플릿의 정확한 JS 근거");
+      await selectRouteSource(dashboard,"all");
       await dashboard("Emulation.setDeviceMetricsOverride",{width:620,height:900,deviceScaleFactor:1,mobile:false});
       assert(await evaluate(dashboard,"['route-divider','js-divider'].every(id=>getComputedStyle(document.getElementById(id)).display==='none')"));
       const captureApi = base + "/api/v1/chrome/capture/";
@@ -606,12 +620,12 @@ async function connect(url) {
     await dragSplit("js-divider",.38);
     await uiClick(dashboard,"[data-view=routes]");
     assert(await evaluate(dashboard,"!document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
-    await uiClick(dashboard,"#show-js-routes");
+    await selectRouteSource(dashboard,"http");
     assert(await evaluate(dashboard,"[...document.querySelectorAll('#route-tree [data-js-only]')].some(node => node.textContent.includes('/api/items/export') && node.querySelector('[data-method=unknown]')?.textContent==='?' && node.querySelector('[data-method=unknown]').title==='메서드 미확인' && node.querySelector('.source-dot')?.title==='문자열 참조')"));
     await selectRoute(dashboard,"? /api/items/export");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#route-title').textContent.includes('/api/items/export') && document.querySelector('#evidence-list').textContent.includes('문자열 참조')"),"JS에서 발견한 경로의 상세 근거");
     assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden && document.querySelector('#exchange-empty').textContent.startsWith('요청 미관찰')"));
-    await uiClick(dashboard,"#show-js-routes");
+    await selectRouteSource(dashboard,"all");
     assert(await evaluate(dashboard,"document.querySelector('#route-detail').hidden && !document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
     await evaluate(dashboard,"window.graphErrors=[];window.addEventListener('error',event=>graphErrors.push(event.error?.stack || event.message));void 0");
     await uiClick(dashboard,"[data-view=graph]");
@@ -704,22 +718,15 @@ async function connect(url) {
     await evaluate(dashboard,"document.querySelector('#route-graph').scrollIntoView({block:'center'});new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
     assert(await evaluate(dashboard,"document.querySelector('#route-inspector').hidden && routeGraph.width()>innerWidth*.91"));
     const filterSpacing = await evaluate(dashboard,`(()=>{
-      const checkbox=document.querySelector('#graph-js-routes');
-      const field=checkbox.getBoundingClientRect();
-      const label=checkbox.closest('label').getBoundingClientRect();
+      const filter=document.querySelector('#graph-route-source').getBoundingClientRect();
       const search=document.querySelector('#graph-query').getBoundingClientRect();
-      const text=document.createRange();
-      text.selectNode(checkbox.nextSibling);
-      return {checkboxWidth:field.width,textGap:text.getBoundingClientRect().left-field.right,
-        filterGap:label.left-search.right};
+      return filter.left-search.right;
     })()`);
-    assert(filterSpacing.checkboxWidth>0 && filterSpacing.checkboxWidth<=24 &&
-      filterSpacing.textGap>=0 && filterSpacing.textGap<=10 &&
-      filterSpacing.filterGap>=0 && filterSpacing.filterGap<=14,JSON.stringify(filterSpacing));
-    await uiClick(dashboard,"#graph-js-routes");
+    assert(filterSpacing>=0 && filterSpacing<=14,JSON.stringify(filterSpacing));
+    await selectRouteSource(dashboard,"all","graph");
     assert(await evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('kind')==='js' && node.data('label').includes('/api/items/export'))"));
     assert(await evaluate(dashboard,"routeGraph.nodes().some(node=>node.data('method')==='?' && node.style('background-image').includes('data:image/png'))"));
-    await uiClick(dashboard,"#graph-js-routes");
+    await selectRouteSource(dashboard,"http","graph");
     assert.deepEqual(await graphLabels(),graph);
     const edgePoint = () => evaluate(dashboard,routeNode + ".connectedEdges().first().targetEndpoint()");
     const beforeEdge = await edgePoint();
@@ -888,6 +895,22 @@ async function connect(url) {
     await waitFor(async () => (await read(capture + "/map")).scripts.filter(row => row.url === assetUrl).length > oldFiles,"같은 파일의 재요청 수집");
     await uiClick(dashboard,"[data-view=scripts]");
     await waitFor(() => evaluate(dashboard,"[...document.querySelectorAll('#js-tree [data-script-path]')].some(node => node.dataset.scriptPath===" + JSON.stringify(chunkPath) + ")"),"경로별 JS 트리 표시");
+    await evaluate(browserPage,`Promise.all(['/bundle-caller.js','/bundle-wrapper.js'].map(url=>new Promise((resolve,reject)=>{
+      const script=document.createElement('script');
+      script.src=url;script.onload=resolve;script.onerror=reject;document.head.append(script);
+    })))`);
+    await uiClick(dashboard,"[data-view=routes]");
+    await selectRouteSource(dashboard,"all");
+    await waitFor(() => evaluate(dashboard,"[...document.querySelectorAll('[data-route]')].some(node=>node.textContent.startsWith('GET /api/items/linked-proof'))"),"캡처된 JS의 전체 경로");
+    await selectRoute(dashboard,"GET /api/items/linked-proof");
+    await uiClick(dashboard,"#route-js-tab");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#evidence-list details summary')?.textContent==='URL 조합 근거'"),"번들 호출의 전체 경로와 근거");
+    await uiClick(dashboard,"#evidence-list details summary");
+    await evaluate(dashboard,"[...document.querySelectorAll('#evidence-list details button')].find(node=>node.textContent.startsWith('Axios 기본 URL 설정')).click()");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='axios.create({baseURL: base})'"),"래퍼 파일에서 기본 URL 조합 근거 열기");
+    assert(await evaluate(dashboard,"![...document.querySelectorAll('#route-tree [data-route]')].some(node=>node.textContent.startsWith('? /linked-proof'))"));
+    await evaluate(browserPage,"fetch('/api/items/linked-proof').then(response=>response.json())");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#requests').options.length===1 && document.querySelector('#route-title').textContent.includes('/api/items/linked-proof')"),"실제 전송 기록을 같은 경로에 연결");
     await evaluate(dashboard,"[...document.querySelectorAll('#js-tree [data-script-path]')].find(node=>node.dataset.scriptPath===" + JSON.stringify(chunkPath) + ").click()");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#js-requests').options.length>=2"),"JS 요청 기록 두 개 표시");
     await evaluate(dashboard,"const versions=document.querySelector('#js-requests');versions.value=" + JSON.stringify(fileId) + ";versions.dispatchEvent(new Event('change'))");
@@ -961,6 +984,49 @@ async function connect(url) {
     assert.match(retention.response_body.text,/ARCHIVED_HTTP_LABEL/);
     assert(Object.values(retention.wire_request_headers || retention.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
     const stored = await read(archive + "/" + start.site + "/records/" + retention.id);
+    await evaluate(browserPage,`(async () => {
+      await fetch('/api/items/71/filter-proof').then(r=>r.text());
+      await fetch('/api/items/72/filter-proof',{method:'POST',body:'{}'}).then(r=>r.text());
+    })()`);
+    await uiClick(dashboard,"[data-view=routes]");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree').textContent.includes('GET /api/items/71/filter-proof')"),"같은 경로의 GET 캡처");
+    await selectRouteSource(dashboard,"all");
+    assert(await evaluate(dashboard,`document.querySelector('#route-tree').textContent.includes('GET /api/items/71/filter-proof') &&
+      document.querySelector('#route-tree').textContent.includes('POST /api/items/71/filter-proof') &&
+      document.querySelector('#route-tree').textContent.includes('? /api/items/export')`));
+    await selectRouteSource(dashboard,"js");
+    const filterCandidates = ["POST /api/items/71/filter-proof", "POST /api/items/73/filter-proof"];
+    const filterTree = "document.querySelector('#route-tree').textContent";
+    for (const candidate of filterCandidates) assert((await evaluate(dashboard,filterTree)).includes(candidate));
+    assert(!(await evaluate(dashboard,filterTree)).includes("GET /api/items/71/filter-proof"));
+    assert((await evaluate(dashboard,filterTree)).includes("? /api/items/export"));
+    assert(await evaluate(dashboard,"document.querySelector('#graph-route-source').value==='js'"));
+    const treeCandidates = await evaluate(dashboard,`[...document.querySelectorAll('#route-tree [data-route]')]
+      .map(row=>row.firstChild.textContent + row.childNodes[1].textContent).sort()`);
+    await uiClick(dashboard,"[data-view=graph]");
+    assert.deepEqual(await evaluate(dashboard,"routeGraph.nodes('[routeId]').map(node=>node.data('label')).sort()"),treeCandidates);
+    assert(await evaluate(dashboard,"routeGraph.edges().every(edge=>edge.target().position('x')-edge.source().position('x')===240)"));
+    await setGraphQuery("71/filter-proof");
+    assert.deepEqual(await evaluate(dashboard,"routeGraph.nodes('[routeId]').map(node=>node.data('label'))"),[filterCandidates[0]]);
+    await setGraphQuery("");
+    await uiClick(dashboard,"[data-view=routes]");
+    await selectRoute(dashboard,filterCandidates[0]);
+    const filterReference = "[...document.querySelectorAll('#evidence-list .row')].find(row=>row.querySelector('code')?.textContent==='/api/items/71/filter-proof')?.querySelector('button')";
+    await waitFor(() => evaluate(dashboard,"!!(" + filterReference + ")"),"미관찰 호출의 JS 근거");
+    await evaluate(dashboard,"(" + filterReference + ").click()");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent.includes('/api/items/71/filter-proof') && !document.querySelector('#source-open').disabled"),"미관찰 호출 원문 미리보기");
+    await uiClick(dashboard,"#source-open");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#js-response-raw mark')?.textContent.includes('/api/items/71/filter-proof')"),"미관찰 호출의 JS 파일로 이동");
+    await uiClick(dashboard,"[data-view=graph]");
+    await evaluate(browserPage,"window.submitFilterProof().then(r=>r.text())");
+    await waitFor(() => evaluate(dashboard,"routeGraph.nodes('[routeId]').map(node=>node.data('label')).filter(label=>label.endsWith('/filter-proof')).join() === 'POST /api/items/73/filter-proof'"),"실제 POST 관찰 뒤 해당 후보만 제거");
+    await uiClick(dashboard,"[data-view=routes]");
+    assert(!(await evaluate(dashboard,filterTree)).includes(filterCandidates[0]));
+    await selectRouteSource(dashboard,"http");
+    assert(await evaluate(dashboard,"document.querySelector('#graph-route-source').value==='http'"));
+    await selectRoute(dashboard,filterCandidates[0]);
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#request-raw').textContent.startsWith('POST /api/items/71/filter-proof')"),"실제 POST의 요청 원문 표시");
+
     assert.deepEqual(stored,{...retention,archived:true});
     await evaluate(browserPage,`new Promise((resolve,reject)=>{
       const script = document.createElement('script');
@@ -1020,7 +1086,7 @@ async function connect(url) {
       graphSeparateTab:true, graphGroupUsesSearch:true, graphFullPositionsRestored:true,
       graphRoundedConnections:true, graphSelectedPathHighlight:true,
       siteMapMerged:true, configurablePanelWidths:true, routeGraphSelection:true, stringFileFilter:true, copiedHttpMessages:true,
-      jsTreeRecords:true, observedRouteFromJs:true, exactStringHighlights:true, jsReferenceFilter:true,
+      jsTreeRecords:true, observedRouteFromJs:true, exactStringHighlights:true, jsReferenceFilter:true, routeSourceModes:true,
       observedOnlyTree:true, collapsePreserved:true,
       getPost:true, redirect:true, cache:true, wire304AndBrowser200:true, encodedPath:true,
       interruptedAfterStop:true, requestResponse:true, initiator:true, template:true,

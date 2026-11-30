@@ -14,8 +14,10 @@ def sha(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def parser(text, source_map, *, strings=False, position=None):
+def parser(text, source_map, *, strings=False, position=None, bundle_only=False):
     payload = {"text": text, "map": source_map, "strings": strings}
+    if bundle_only:
+        payload["bundleOnly"] = True
     if position is not None:
         payload["position"] = position
     try:

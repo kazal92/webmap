@@ -44,6 +44,45 @@ def test_path_template_uses_whole_segments_and_fixed_parts():
     assert not path_template_matches("/v/{dynamic}", "/v/")
 
 
+def test_archived_map_keeps_exact_paths_for_js_calls_and_http(tmp_path):
+    capture = Capture(uuid4(), SITE, EXTENSION["Origin"])
+    source = Record(
+        id=uuid4(), url=SCRIPT, document=SITE + "/shop", at=1, resource="Script",
+        method="GET", status=200, request_body={"state": "none"},
+        response_body={"state": "available", "text": """
+            fetch('/api/items/42/report', {method:'POST'});
+            fetch('/api/items/43/report', {method:'POST'});
+            fetch('/api/items/42/report', {method:'POST'});
+            fetch('https://example.test/api/items/44/report', {method:'POST'});
+            window.localPaths = ['/api/items/45/report'];
+        """},
+    )
+    records = [source]
+    for method, path in [("GET", "/api/items/42/report"), ("POST", "/api/items/44/report")]:
+        records.append(Record(
+            id=uuid4(), url=SITE + path + "?view=compact", document=source.document, at=2,
+            resource="Fetch", method=method, status=200, request_body={"state": "none"},
+            response_body={"state": "available", "text": "{}"},
+        ))
+    path = tmp_path / "map.sqlite3"
+    store = ChromeStore(path)
+    site = archive_site_id(SITE)
+    for row in records:
+        store.observe(SITE, row, capture=str(capture.id))
+        capture.records[row.id] = row
+    snapshot = capture.snapshot()
+    store.save_analysis(SITE, snapshot["references"], snapshot["routes"].values())
+    store.save_scripts(site, str(capture.id), capture.scripts(), snapshot, [])
+
+    restored = ChromeStore(path).routes(site)
+    by_method = {route["method"]: route for route in restored if route["path"] == "/api/items/{id}/report"}
+    assert by_method["GET"]["http_paths"] == ["/api/items/42/report"]
+    assert by_method["GET"]["js_paths"] == {}
+    assert by_method["POST"]["http_paths"] == ["/api/items/44/report"]
+    assert by_method["POST"]["js_paths"] == {"/api/items/42/report": ["CALL"], "/api/items/43/report": ["CALL"]}
+    assert by_method[None]["js_paths"]["/api/items/45/report"] == ["STRING"]
+
+
 def test_shared_script_reuses_ast_with_each_document_and_counts_actual_attempts(monkeypatch):
     def record(path, document, text=None, resource="Script"):
         return Record(
@@ -84,6 +123,109 @@ def test_shared_script_reuses_ast_with_each_document_and_counts_actual_attempts(
     separate = record("/api/item//", "/admin/", "{}", "Fetch")
     assert not find_references(separate, snapshot["references"])
     assert sum(item["value"] == "./detail" for item in snapshot["strings"]) == 1
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_linked_bundle_routes_survive_restart_and_reanalysis(tmp_path, reverse_order):
+    config = tmp_path / "config.toml"
+    config.write_text("[server]\n")
+
+    def web():
+        return TestClient(create_app(config), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
+    def start(client, project=None):
+        data = {"origin": SITE}
+        if project:
+            data["project"] = project
+        return client.post(CAPTURE + "start", headers=EXTENSION, json=data).raise_for_status().json()
+
+    def submit(client, session, path, text, *, resource="Script", method="GET"):
+        row = {
+            "id": str(uuid4()), "url": SITE + path, "document": SITE + "/shop", "at": 1000,
+            "resource": resource, "method": method, "status": 200,
+            "request_body": {"state": "none"}, "response_body": {"state": "available", "text": text},
+        }
+        client.post(CAPTURE + session["id"] + "/record", headers=EXTENSION, json=row).raise_for_status()
+        return row["id"]
+
+    def calls(map_data):
+        return {route["path"]: route for route in map_data["routes"] if "CALL" in route["sources"]}
+
+    source = """
+        (globalThis.TURBOPACK || (globalThis.TURBOPACK = [])).push([document.currentScript, 2, e => {
+          const x = e.i(1), base = "/api/user";
+          window.openSignup = () => (0, x.f)("POST", base, "/signup/v3");
+          window.sendMail = () => (0, x.f)("POST", base, "/signup/sendOtpMail");
+          window.dynamicMail = () => (0, x.f)("POST", window.runtimeBase, "/signup/dynamic");
+          window.external = () => (0, x.f)("GET", window.runtimeBase, "https://outside.invalid/api/read");
+        }]);
+    """
+    wrapper = """
+        (globalThis.TURBOPACK || (globalThis.TURBOPACK = [])).push([document.currentScript, 1, e => {
+          const send = async (instance, method, url) => {
+            const config = {method, url};
+            return await instance(config);
+          };
+          const wrap = async (method, base, path) => {
+            const client = axios.create({baseURL: base});
+            return await send(client, method, path);
+          };
+          e.s(["f", 0, wrap], 1);
+        }]);
+    """
+    full = "/api/user/signup/sendOtpMail"
+    with web() as client:
+        capture = start(client)
+        scope = SESSIONS + "/" + capture["id"]
+        roles = [("/chunks/caller.js", source), ("/chunks/wrapper.js", wrapper)]
+        if reverse_order:
+            roles.reverse()
+        path, text = roles[0]
+        first = submit(client, capture, path, text)
+        assert not calls(client.get(scope + "/map").raise_for_status().json())
+        path, text = roles[1]
+        second = submit(client, capture, path, text)
+        caller, definition = (second, first) if reverse_order else (first, second)
+        live = client.get(scope + "/map").raise_for_status().json()
+        assert sorted(calls(live)) == [full, "/api/user/signup/v3"]
+        assert live["linked_fragments"] == ["/signup/sendOtpMail", "/signup/v3"]
+        references = client.get(scope + "/scripts/" + caller + "/references").raise_for_status().json()
+        mail = next(item for item in references if item.get("linked") and item["path"] == full)
+        assert mail["method"] == "POST"
+        assert {item["role"]: item["asset"] for item in mail["evidence"]} == {
+            "base": caller, "target": caller, "setup": definition, "request": definition,
+        }
+        assert any(item.get("base_unknown") and item["target"] == "/signup/dynamic" and item["path"] is None
+                   for item in references)
+        archived = SITES + "/" + capture["site"]
+        route_id = calls(client.get(archived + "/map").raise_for_status().json())[full]["id"]
+        detail = archived + "/routes/" + route_id
+        client.patch(detail, headers={"X-Webmap-Action": "review"},
+                     json={"state": "REVIEWED", "note": "keep", "version": 0}).raise_for_status()
+
+    with web() as restarted:
+        assert calls(restarted.get(archived + "/map").raise_for_status().json())[full]["id"] == route_id
+        for _ in range(2):
+            result = restarted.post(archived + "/js/reanalyze", headers=ACTION, json={}).raise_for_status().json()
+            assert result["resolved"] == 3
+        saved_refs = restarted.get(detail + "/references").raise_for_status().json()
+        assert [ref["asset"] for ref in saved_refs if ref.get("linked")] == [caller]
+        assert restarted.get(detail).raise_for_status().json()["review"]["note"] == "keep"
+        actual = start(restarted)
+        record = submit(restarted, actual, full, "observed", resource="Fetch", method="POST")
+        endpoint = SESSIONS + "/" + actual["id"] + "/records/" + record + "/references"
+        refs = restarted.get(endpoint).raise_for_status().json()
+        assert any(ref.get("linked") and ref["match"] == "EXACT" and ref["asset"] == caller for ref in refs)
+        project = restarted.post("/api/v1/chrome/projects", headers=ACTION,
+                                 json={"name": "isolated"}).raise_for_status().json()
+        isolated = start(restarted, project["id"])
+        submit(restarted, isolated, "/chunks/caller.js", source)
+        isolated_map = SITES + "/" + isolated["site"] + "/map"
+        assert not calls(restarted.get(isolated_map).raise_for_status().json())
+        submit(restarted, isolated, "/chunks/wrapper.js", wrapper)
+        assert full in calls(restarted.get(isolated_map).raise_for_status().json())
+        submit(restarted, isolated, "/chunks/conflicting.js", wrapper)
+        assert not calls(restarted.get(isolated_map).raise_for_status().json())
 
 
 def test_extension_network_event_capture():

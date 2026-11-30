@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from threading import Lock
 from urllib.parse import unquote, urlsplit
 
-from .chrome_analysis import DYNAMIC, observed_route_path, record_summary, request_fields, resource_type
+from .chrome_analysis import DYNAMIC, browser_path, observed_route_path, record_summary, request_fields, resource_type
 from .http_privacy import finding_fingerprint
 from .js_parser import sha
 
@@ -27,6 +27,7 @@ SENSITIVE_PARENT = {
 FIXED_ACTION = {"check", "exchange", "refresh", "reset", "revoke", "validate", "verify"}
 DEFAULT_PROJECT = "legacy"
 SITE_COLUMNS = """(
+LINKED_SOURCE = "LINKED_CALL"
     id TEXT PRIMARY KEY, origin TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
     project TEXT NOT NULL REFERENCES chrome_projects(id), UNIQUE(project,origin)
 )"""
@@ -407,9 +408,111 @@ class ChromeStore:
                 WHERE excluded.at > at OR (excluded.at = at AND excluded.script <> script)
             """, links)
             if db.total_changes != before:
+            if any(ref.get("linked") for ref in snapshot["references"]) or db.execute("""
+                SELECT 1 FROM chrome_routes r JOIN chrome_sources s ON s.route=r.id
+                WHERE r.site=? AND s.source=? LIMIT 1
+            """, (site, LINKED_SOURCE)).fetchone():
+                self.sync_linked_routes(db, site)
                 db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
 
     def scripts(self, site):
+    def bundle_captures(self, site):
+        with self.database() as db:
+            if db is None:
+                raise FileNotFoundError(self.path)
+            return [row[0] for row in db.execute("""
+                SELECT DISTINCT capture FROM chrome_scripts WHERE site=? ORDER BY capture
+            """, (site,))]
+
+    def bundle_inputs(self, site, capture):
+        with self.database() as db:
+            if db is None:
+                raise FileNotFoundError(self.path)
+            return db.execute("""
+                SELECT s.asset, a.url, b.source, json_extract(r.message,'$.document') AS document
+                FROM chrome_scripts s
+                JOIN chrome_scripts a ON a.site=s.site AND a.id=s.asset
+                JOIN chrome_script_bodies b ON b.site=a.site AND b.digest=a.digest
+                LEFT JOIN chrome_records r ON r.site=s.site AND r.id=s.id
+                WHERE s.site=? AND s.capture=? AND a.body_state='available' AND instr(b.source,'TURBOPACK')>0
+                ORDER BY s.asset
+            """, (site, capture)).fetchall()
+
+    def bundle_maps(self, site, capture):
+        with self.database() as db:
+            if db is None:
+                raise FileNotFoundError(self.path)
+            return [json.loads(row[0]) for row in db.execute("""
+                SELECT message FROM chrome_records
+                WHERE site=? AND capture=? AND json_extract(message,'$.response_body.state')='available'
+                  AND instr(lower(json_extract(message,'$.url')), '.map')>0
+            """, (site, capture))]
+
+    def save_linked_references(self, site, updates):
+        if not updates:
+            return 0
+        count = 0
+        with self.database(write=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            before = db.total_changes
+            for asset, refs in updates.items():
+                row = db.execute("SELECT analysis FROM chrome_scripts WHERE site=? AND id=?",
+                                 (site, asset)).fetchone()
+                if row is None:
+                    continue
+                analysis = json.loads(row["analysis"]) if row["analysis"] else {}
+                existing = analysis.get("references", [])
+                combined = [ref for ref in existing if not ref.get("linked")] + refs
+                if combined != existing:
+                    analysis["references"] = combined
+                    db.execute("UPDATE chrome_scripts SET analysis=? WHERE site=? AND id=?",
+                               (json.dumps(analysis, sort_keys=True), site, asset))
+                count += sum(ref["kind"] == "CALL" and ref["path"] is not None for ref in refs)
+            self.sync_linked_routes(db, site)
+            if db.total_changes != before:
+                db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
+        return count
+
+    @staticmethod
+    def sync_linked_routes(db, site):
+        retained = set()
+        for path, method in db.execute("""
+            SELECT DISTINCT ref.value ->> '$.path', ref.value ->> '$.method'
+            FROM chrome_scripts s JOIN chrome_sites scope ON scope.id=s.site,
+                 json_each(s.analysis, '$.references') ref
+            WHERE s.site=? AND ref.value ->> '$.linked'=1 AND ref.value ->> '$.kind'='CALL'
+              AND ref.value ->> '$.origin'=scope.origin AND ref.value ->> '$.path' IS NOT NULL
+        """, (site,)).fetchall():
+            route = archive_route_id(site, archived_path(path), method)
+            if route not in retained:
+                if not db.execute("SELECT 1 FROM chrome_sources WHERE route=? AND source=?",
+                                  (route, LINKED_SOURCE)).fetchone():
+                    add_route(db, site, path, method, LINKED_SOURCE)
+                retained.add(route)
+        obsolete = [row[0] for row in db.execute("""
+            SELECT r.id FROM chrome_routes r JOIN chrome_sources s ON s.route=r.id
+            WHERE r.site=? AND s.source=?
+        """, (site, LINKED_SOURCE)) if row[0] not in retained]
+        db.executemany("DELETE FROM chrome_sources WHERE route=? AND source=?",
+                       [(route, LINKED_SOURCE) for route in obsolete])
+        db.executemany("""
+            DELETE FROM chrome_routes WHERE id=?
+              AND NOT EXISTS (SELECT 1 FROM chrome_sources WHERE route=chrome_routes.id)
+              AND NOT EXISTS (SELECT 1 FROM chrome_reviews WHERE route=chrome_routes.id)
+        """, [(route,) for route in obsolete])
+
+    def linked_fragments(self, site):
+        with self.database() as db:
+            if db is None:
+                return []
+            return [row[0] for row in db.execute("""
+                SELECT DISTINCT ref.value ->> '$.fragment'
+                FROM chrome_scripts s JOIN chrome_sites scope ON scope.id=s.site,
+                     json_each(s.analysis, '$.references') ref
+                WHERE s.site=? AND ref.value ->> '$.origin'=scope.origin
+                  AND ref.value ->> '$.fragment' IS NOT NULL ORDER BY 1
+            """, (site,))]
+
         with self.database() as db:
             rows = db.execute("""
                 SELECT id,capture AS session,url,method,status,wire_status,at,body_state,asset,
@@ -658,7 +761,22 @@ class ChromeStore:
     def record_references(self, site, record):
         with self.database() as db:
             row = db.execute("SELECT capture FROM chrome_records WHERE site=? AND id=?", (site, record)).fetchone()
-            return list(self.stored_references(db, site, row["capture"])) if row else []
+            if row is None:
+                return []
+            return [*self.stored_references(db, site, row["capture"]),
+                    *self.other_linked_references(db, site, row["capture"])]
+
+    @staticmethod
+    def other_linked_references(db, site, capture):
+        for session, ref in db.execute("""
+            SELECT s.capture, ref.value FROM chrome_scripts s, json_each(s.analysis,'$.references') ref
+            WHERE s.site=? AND s.capture<>? AND ref.value ->> '$.linked'=1
+        """, (site, capture)):
+            yield json.loads(ref) | {"session": session, "archived": True}
+
+    def linked_from_other_captures(self, site, capture):
+        with self.database() as db:
+            return list(self.other_linked_references(db, site, capture)) if db else []
 
     def route_references(self, site, route):
         with self.database() as db:
@@ -677,7 +795,8 @@ class ChromeStore:
     def save_analysis(self, scope, references, routes, project=DEFAULT_PROJECT):
         scoped = [
             row for row in references
-            if row["origin"] == scope and row["path"] and row["kind"] in {"CALL", "NAVIGATION", "STRING", "DYNAMIC"}
+            if not row.get("linked") and row["origin"] == scope and row["path"]
+            and row["kind"] in {"CALL", "NAVIGATION", "STRING", "DYNAMIC"}
         ]
         if not scoped:
             return
@@ -720,20 +839,25 @@ class ChromeStore:
 
     def routes(self, site):
         with self.database() as db:
-            if db is None or not db.execute("SELECT 1 FROM chrome_sites WHERE id=?", (site,)).fetchone():
+            scope = db.execute("SELECT origin FROM chrome_sites WHERE id=?", (site,)).fetchone() if db else None
+            if scope is None:
                 return None
             records = defaultdict(list)
             for record in db.execute("SELECT route,summary FROM chrome_records WHERE site=? AND route IS NOT NULL ORDER BY at DESC,id", (site,)):
                 records[record["route"]].append(json.loads(record["summary"]))
             rows = db.execute("""
                 SELECT r.id,r.path,r.method,r.last_seen,
-                       (SELECT group_concat(source) FROM chrome_sources WHERE route=r.id) AS sources
+                       EXISTS(SELECT 1 FROM chrome_reviews WHERE route=r.id) AS has_review,
+                       (SELECT group_concat(DISTINCT CASE WHEN source='LINKED_CALL' THEN 'CALL' ELSE source END)
+                        FROM chrome_sources WHERE route=r.id) AS sources
                 FROM chrome_routes r WHERE r.site=? ORDER BY r.path,r.method
             """, (site,))
             return [dict(row) | {
-                "method": row["method"] or None, "sources": sorted(row["sources"].split(",")),
+                "method": row["method"] or None, "sources": sorted(row["sources"].split(",")) if row["sources"] else [],
                 "records": records[row["id"]], "saved_id": row["id"], "saved_path": row["path"],
-            } for row in rows]
+                "js_paths": {path: sorted(sources) for path, sources in references[row["id"]].items()},
+                "http_paths": sorted({browser_path(urlsplit(record["url"]).path) for record in records[row["id"]]}),
+            } for row in rows if row["sources"] or row["has_review"]]
 
     def detail(self, site, route):
         with self.database() as db:
@@ -759,6 +883,16 @@ class ChromeStore:
                     key = position["file"], position["line"], position["column"]
                     if key in scripts:
                         position["script"] = scripts[key]
+            references = defaultdict(lambda: defaultdict(set))
+            for path, method, kind in db.execute("""
+                SELECT DISTINCT ref.value ->> '$.path', ref.value ->> '$.method', ref.value ->> '$.kind'
+                FROM chrome_scripts s, json_each(s.analysis, '$.references') ref
+                WHERE s.site=? AND ref.value ->> '$.origin'=? AND ref.value ->> '$.path' IS NOT NULL
+                  AND ref.value ->> '$.kind' IN ('CALL','NAVIGATION','STRING','DYNAMIC')
+            """, (site, scope["origin"])):
+                references[archive_route_id(site, archived_path(path), method)][path].add(
+                    "TEMPLATE" if kind == "DYNAMIC" else kind
+                )
             return {
                 "review": dict(review) if review else {"state": "UNREVIEWED", "note": "", "version": 0},
                 "statuses": [dict(row) for row in statuses], "locations": locations,

@@ -91,6 +91,23 @@ export function dynamicRequest(url) { return fetch(url); }
 function loadProof() { return fetch('/api/items/callsite-proof'); }
 function openProof() { return loadProof(); }
 window.openProof = openProof;
+window.submitFilterProof = () => fetch('/api/items/71/filter-proof', {method:'POST', body:'{}'});
+window.savedFilterProof = () => fetch('/api/items/73/filter-proof', {method:'POST', body:'{}'});
+""")
+    (public / "bundle-caller.js").write_text("""
+(globalThis.TURBOPACK || (globalThis.TURBOPACK = [])).push([document.currentScript, 900100, e => {
+  const client = e.i(900101), base = "/api/items";
+  window.fetchLinkedProof = () => (0, client.request)("GET", base, "/linked-proof");
+}]);
+""")
+    (public / "bundle-wrapper.js").write_text("""
+(globalThis.TURBOPACK || (globalThis.TURBOPACK = [])).push([document.currentScript, 900101, e => {
+  const request = (method, base, path) => {
+    const client = axios.create({baseURL: base});
+    return client({method, url: path});
+  };
+  e.s(["request", 0, request], 900101);
+}]);
 """)
     value = "Qw7Qz1eT45jX8fM6vK9nB2rU5cP3pJ1L"
     (public / "secret-probe.js").write_text(
