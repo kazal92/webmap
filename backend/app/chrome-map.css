@@ -98,20 +98,49 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 .filters{margin-bottom:10px}
 .filters input[type="search"]{flex:1;min-width:150px}
 #privacy-coverage,#privacy-position,#privacy-secret-status{color:var(--muted);overflow-wrap:anywhere}
-#privacy-secret-status:empty{display:none}
-#privacy-results:empty,.privacy-pages:has(button:disabled + button:disabled){display:none}
-.privacy-pages{margin-top:10px}
-#privacy-detail{margin-top:16px}
-#privacy-categories{margin:12px 0}
-#privacy-categories button[aria-pressed="true"]{background:#dbeeff;border-color:#518ab0;color:#183f5a}
-#privacy-detail h3{margin:0}
-#privacy-record{min-width:0;max-width:100%}
-#privacy-results .row{align-items:center}
-.privacy-group{padding:9px 0;border-bottom:1px solid var(--line)}
-.privacy-group h3{margin:0;overflow-wrap:anywhere}
-.privacy-group .row{padding:4px 0;border-bottom:0}
-#privacy-evidence{margin-bottom:10px}
+#privacy-secret-status:empty,#privacy-progress:empty,.privacy-pages:has(button:disabled + button:disabled){display:none}
+.privacy-toolbar,.privacy-list-head,.privacy-source-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.privacy-toolbar,.privacy-list-head{justify-content:space-between}
+.privacy-toolbar h2{margin:0;font-size:24px}
+#privacy-scan{background:var(--accent);border-color:var(--accent);color:var(--white);font-weight:650}
+#privacy-status{margin:10px 0;padding:8px 12px;background:var(--white);border:1px solid var(--line);border-radius:7px}
+#privacy-categories{margin:12px 0 14px;gap:6px}
+#privacy-categories button{font-size:13px;padding:5px 9px}
+#privacy-categories button[aria-pressed="true"]{background:var(--soft);border-color:#8ebfaf;color:var(--accent)}
+#privacy-workspace{align-items:stretch}
+#privacy-list,#privacy-inspector{padding:0;min-width:0;overflow:hidden}
+#privacy-list{display:flex;flex-direction:column;max-height:68vh}
+.privacy-list-head,.privacy-detail-head{padding:10px 14px;border-bottom:1px solid var(--line)}
+.privacy-list-head h3,.privacy-source-title h3{margin:0}
+#privacy-query{min-width:0;width:min(66%,220px);font-size:13px}
+#privacy-results{overflow:auto;overscroll-behavior:contain;min-height:0}
+#privacy-results>p,#privacy-placeholder{margin:0;padding:15px;color:var(--muted)}
+.privacy-pages{padding:7px 12px;border-top:1px solid var(--line)}
+.privacy-group h3{margin:0;padding:7px 13px;background:#f7faf8;color:var(--muted);font:600 12px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+.privacy-row{border-bottom:1px solid #ebf0ed;min-width:0}
+.privacy-open{display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto;gap:3px 9px;align-items:baseline;text-align:left;color:var(--ink);background:var(--white);border:0;border-left:3px solid transparent;border-radius:0;padding:8px 12px 9px 10px}
+.privacy-open:hover:not(:disabled){border-color:transparent;background:#f6faf7}
+.privacy-open[aria-pressed="true"],.privacy-open[aria-pressed="true"]:hover{background:var(--soft);border-left-color:var(--accent);color:var(--ink)}
+.privacy-match{grid-column:1/-1;overflow-wrap:anywhere;font-weight:650}
+.privacy-match code,.privacy-match-full{white-space:pre-wrap;overflow-wrap:anywhere}
+.privacy-meta,.privacy-match-status,.privacy-location{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.privacy-location{max-width:24ch;text-align:right}
+.privacy-match-status{display:block}
+.privacy-expand{padding:0 12px 6px 13px;color:var(--muted);font-size:12px}
+.privacy-expand summary{cursor:pointer}
+.privacy-match-full{margin:4px 0 0}
+.privacy-tool{color:#2d5147;font-weight:650}
+.privacy-source-title h3{font:650 14px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+#privacy-position{margin:0;font-size:12px}
+#privacy-record{margin-top:7px;min-width:0;max-width:100%;font-size:13px}
+.privacy-detail-body{padding:11px 14px 14px}
+#privacy-detection{padding:7px 10px;border:1px solid var(--line);border-radius:7px}
+#privacy-detection-info{margin-bottom:0;overflow-wrap:anywhere}
+#privacy-evidence{margin:0 0 10px}
+#privacy-http-modes{margin-bottom:10px}
+@media(max-width:760px){#privacy-list{max-height:43vh}}
 .detail-controls select{max-width:min(100%,440px)}
+.detail-controls [data-pretty-toggle]{margin-left:auto}
 #project-delete,#project-delete-confirm,.project-error{color:#8e383d}
 #project-delete,#project-delete-confirm{border-color:#d6bdc0}
 #project-feedback:empty,#status:empty,.project-error:empty{display:none}

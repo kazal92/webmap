@@ -83,6 +83,30 @@ def test_archived_map_keeps_exact_paths_for_js_calls_and_http(tmp_path):
     assert by_method[None]["js_paths"]["/api/items/45/report"] == ["STRING"]
 
 
+def test_template_literal_resolves_constant_base_url():
+    capture = Capture(uuid4(), SITE, EXTENSION["Origin"])
+    source = Record(
+        id=uuid4(), url=SCRIPT, document=SITE + "/shop", at=1, resource="Script",
+        method="GET", status=200, request_body={"state": "none"},
+        response_body={"state": "available", "text": """
+            const sm = "https://api.example.test/api";
+            const joined = sm + "/concat";
+            fetch(`${sm}/weather`);
+            fetch(`${sm}/items/${id}/detail`);
+            fetch(joined);
+        """},
+    )
+    capture.records = {source.id: source}
+    references = capture.snapshot()["references"]
+
+    calls = {item["path"]: item for item in references if item["kind"] == "CALL"}
+    assert calls["/api/weather"]["origin"] == "https://api.example.test:443"
+    assert calls["/api/concat"]["origin"] == "https://api.example.test:443"
+
+    dynamic = {item["path"] for item in references if item["kind"] == "DYNAMIC"}
+    assert "/api/items/{dynamic}/detail" in dynamic
+
+
 def test_shared_script_reuses_ast_with_each_document_and_counts_actual_attempts(monkeypatch):
     def record(path, document, text=None, resource="Script"):
         return Record(
@@ -951,3 +975,260 @@ def test_site_strings_merge_sessions_and_keep_file_project_site_boundaries(tmp_p
         }
         page = web.post(search, headers=ACTION, json=selected | {"asset": second_asset}).raise_for_status().json()
         assert page["total"] == 1 and page["items"][0]["positions"][0]["session"] == second["id"]
+
+
+def test_subdomain_scope_captures_and_routes_cross_origin_js_and_http(tmp_path):
+    config = tmp_path / "capture.toml"
+    config.write_text("[server]\n")
+    root_origin = "https://urbangreenfarm.co.kr"
+    api_origin = "https://smartfarmagent.urbangreenfarm.co.kr"
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as web:
+        strict = web.post(CAPTURE + "start", headers=EXTENSION, json={"origin": root_origin}).raise_for_status().json()
+        assert web.post(CAPTURE + strict["id"] + "/record", headers=EXTENSION, json={
+            "id": str(uuid4()), "url": api_origin + "/api/weather", "document": root_origin + "/",
+            "at": 1, "method": "GET", "request_body": {"state": "none"}, "response_body": {"state": "none"},
+        }).status_code == 403
+        web.post(CAPTURE + strict["id"] + "/stop", headers=EXTENSION, json={"reason": "user"}).raise_for_status()
+
+        opened = web.post(CAPTURE + "start", headers=EXTENSION, json={
+            "origin": root_origin, "scope_mode": "subdomains",
+        }).raise_for_status().json()
+        assert opened["scope_mode"] == "subdomains"
+        sid = opened["id"]
+        js_id = str(uuid4())
+        js_text = (
+            'const base = "https://smartfarmagent.urbangreenfarm.co.kr/api";'
+            'fetch(`${base}/weather`);'
+            'fetch(`${base}/market-options`);'
+        )
+        assert web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": js_id, "url": root_origin + "/assets/app.js", "document": root_origin + "/",
+            "at": 1, "resource": "Script", "method": "GET", "status": 200,
+            "request_body": {"state": "none"}, "response_body": {"state": "available", "text": js_text},
+        }).status_code == 200
+        assert web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": str(uuid4()), "url": api_origin + "/api/weather", "document": root_origin + "/",
+            "at": 2, "resource": "Fetch", "method": "GET", "status": 200,
+            "request_body": {"state": "none"}, "response_body": {"state": "available", "text": '{"ok":true}'},
+        }).status_code == 200
+        assert web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": str(uuid4()), "url": "https://other.co.kr/api/leak", "document": root_origin + "/",
+            "at": 3, "resource": "Fetch", "method": "GET",
+            "request_body": {"state": "none"}, "response_body": {"state": "none"},
+        }).status_code == 403
+        assert web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": str(uuid4()), "url": "https://outside.example.com/track", "document": root_origin + "/",
+            "at": 4, "resource": "Fetch", "method": "GET",
+            "request_body": {"state": "none"}, "response_body": {"state": "none"},
+        }).status_code == 403
+        web.post(CAPTURE + sid + "/stop", headers=EXTENSION, json={"reason": "user"}).raise_for_status()
+
+        sites = {item["origin"]: item["id"] for item in web.get(SITES).raise_for_status().json()}
+        assert root_origin + ":443" in sites
+        assert api_origin + ":443" in sites
+        api_site = sites[api_origin + ":443"]
+
+        saved_map = web.get(f"{SITES}/{api_site}/map").raise_for_status().json()
+        routes = {route["path"]: route for route in saved_map["routes"]}
+        assert "/api/weather" in routes
+        assert set(routes["/api/weather"]["sources"]) == {"CALL", "HTTP"}
+        assert "/api/market-options" in routes
+        assert routes["/api/market-options"]["sources"] == ["CALL"]
+
+        market_id = routes["/api/market-options"]["saved_id"]
+        refs = web.get(f"{SITES}/{api_site}/routes/{market_id}/references").raise_for_status().json()
+        assert len(refs) == 1 and refs[0]["asset"] == js_id
+        script_body = web.get(f"{SITES}/{api_site}/scripts/{js_id}").raise_for_status().json()
+        assert script_body["response_body"]["text"] == js_text
+
+        other = web.post("/api/v1/chrome/projects", headers=ACTION, json={"name": "격리"}).raise_for_status().json()["id"]
+        other_open = web.post(CAPTURE + "start", headers=EXTENSION,
+                              json={"origin": api_origin, "project": other}).raise_for_status().json()
+        assert web.get(f"{SITES}/{other_open['site']}/scripts/{js_id}").status_code == 404
+
+
+def test_generic_base_url_wrappers_env_objects_and_route_string_preservation():
+    from app.chrome_analysis import analyze_asset, parse_asset
+    from types import SimpleNamespace
+
+    filler = "\n".join(f'const label_{i} = "plain text {i}";' for i in range(8050))
+    source = filler + """
+        const env = { VITE_URL_API: "https://api.example.com" };
+        const client = axios.create({ baseURL: `${env.VITE_URL_API}/v1` });
+        const request = (opts) => new Promise((resolve) => {
+            const extra = { timeout: 1000 };
+            bundledClient({
+                baseURL: "https://api.example.com/api",
+                method: opts.method === void 0 ? "get" : opts.method,
+                url: opts.url,
+                ...extra,
+            }).then(resolve);
+        });
+        function apiFetch(path, init) {
+            return fetch(env.VITE_URL_API + path, init);
+        }
+        client.get("/users");
+        client({ method: "POST", url: "/sessions" });
+        request({ url: "/orders", method: "post" });
+        request({ url: "/profile" });
+        apiFetch("/health", { method: "HEAD" });
+        const streamUrl = "https://api.example.com/cctv/cam101/";
+    """
+    parsed = parse_asset(source, None)
+    row = SimpleNamespace(id="asset-1", url="https://app.example.com/assets/index.js")
+    analyzed = analyze_asset(row, ["https://app.example.com/"], parsed)
+    refs = {(r["kind"], r["method"], r["origin"], r["path"]) for r in analyzed["references"]}
+    assert ("CALL", "GET", "https://api.example.com:443", "/v1/users") in refs
+    assert ("CALL", "POST", "https://api.example.com:443", "/v1/sessions") in refs
+    assert ("CALL", "POST", "https://api.example.com:443", "/api/orders") in refs
+    assert ("CALL", "GET", "https://api.example.com:443", "/api/profile") in refs
+    assert ("CALL", "HEAD", "https://api.example.com:443", "/health") in refs
+    assert ("STRING", None, "https://api.example.com:443", "/cctv/cam101/") in refs
+
+
+def test_destructured_fetch_and_two_stage_delegated_wrappers():
+    from app.chrome_analysis import analyze_asset, parse_asset
+    from types import SimpleNamespace
+
+    source = """
+        async function request({ endpoint: e, method: t }) {
+            const opts = { method: t };
+            return await fetch(`https://studio.example.com/api/admin${e}`, opts);
+        }
+        const get = (e) => request({ ...e, method: "GET" });
+        const del = (e) => request({ ...e, method: "DELETE" });
+        const query = (p) => "?" + p;
+        get({ endpoint: "/serving/release/project" });
+        get({ endpoint: "/serving/release" + query(1) });
+        del({ endpoint: `/serving/release/${id}` });
+        window.location.href = "/admin/signout";
+    """
+    parsed = parse_asset(source, None)
+    row = SimpleNamespace(id="asset-2", url="https://studio.example.com/admin/_next/static/chunks/chunk.js")
+    analyzed = analyze_asset(row, ["https://studio.example.com/"], parsed)
+    refs = {(r["kind"], r["method"], r["origin"], r["path"]) for r in analyzed["references"]}
+    assert ("CALL", "GET", "https://studio.example.com:443", "/api/admin/serving/release/project") in refs
+    assert ("DYNAMIC", "GET", "https://studio.example.com:443", "/api/admin/serving/release{dynamic}") in refs
+    assert ("DYNAMIC", "DELETE", "https://studio.example.com:443", "/api/admin/serving/release/{dynamic}") in refs
+    assert ("NAVIGATION", None, "https://studio.example.com:443", "/admin/signout") in refs
+
+
+def test_multi_hop_object_method_and_prefix_propagation():
+    from app.chrome_analysis import analyze_asset, parse_asset
+    from types import SimpleNamespace
+
+    source = """
+        const raw = (cfg) => fetch("https://api.any-site.com" + cfg.uri, { method: cfg.m });
+        const send = (m, uri) => raw({ m, uri });
+        const scoped = (m, path) => send(m, "/v2" + path);
+        const api = {
+            post: (uri) => scoped("POST", uri),
+            get(uri) { return scoped("GET", uri); },
+        };
+        api.post("/orders");
+        api.get("/users/me");
+    """
+    parsed = parse_asset(source, None)
+    row = SimpleNamespace(id="asset-3", url="https://app.any-site.com/app.js")
+    analyzed = analyze_asset(row, ["https://app.any-site.com/"], parsed)
+    refs = {(r["kind"], r["method"], r["origin"], r["path"]) for r in analyzed["references"]}
+    assert ("CALL", "POST", "https://api.any-site.com:443", "/v2/orders") in refs
+    assert ("CALL", "GET", "https://api.any-site.com:443", "/v2/users/me") in refs
+
+
+def test_html_document_forms_links_and_inline_scripts_are_mapped(tmp_path):
+    config = tmp_path / "capture.toml"
+    config.write_text("[server]\n")
+    html = """<!doctype html>
+<html><body>
+  <form id="login" method="post" action="/api/login/process"></form>
+  <form id="noop" method="post" action="#"></form>
+  <a href="/dashboard">Dashboard</a>
+  <a href="javascript:void(0)">Skip</a>
+  <script type="application/json">{"path": "/ignored/json"}</script>
+  <script>
+    $.post("/api/session/check", {ok: 1});
+    $.get("/api/ping");
+  </script>
+</body></html>"""
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as web:
+        opened = web.post(CAPTURE + "start", headers=EXTENSION, json={"origin": SITE}).raise_for_status().json()
+        sid, site = opened["id"], opened["site"]
+        web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": str(uuid4()), "url": SITE + "/web/login", "document": SITE + "/web/login",
+            "at": 1, "resource": "Document", "media": "text/html", "method": "GET", "status": 200,
+            "request_body": {"state": "none"}, "response_body": {"state": "available", "text": html},
+        }).raise_for_status()
+        web.post(CAPTURE + sid + "/stop", headers=EXTENSION, json={"reason": "user"}).raise_for_status()
+
+        saved_map = web.get(f"{SITES}/{site}/map").raise_for_status().json()
+        routes = {(r["method"], r["path"]): r["sources"] for r in saved_map["routes"]}
+        assert "CALL" in routes["POST", "/api/login/process"]
+        assert "CALL" in routes["POST", "/api/session/check"]
+        assert "CALL" in routes["GET", "/api/ping"]
+        assert "NAVIGATION" in routes[None, "/dashboard"]
+        assert (None, "/ignored/json") not in routes
+        assert ("POST", "/web/login") not in routes
+
+        login_route_id = next(r["saved_id"] for r in saved_map["routes"] if r["path"] == "/api/login/process")
+        detail = web.get(f"{SITES}/{site}/routes/{login_route_id}").raise_for_status().json()
+        assert detail["locations"][0]["script"]["url"] == SITE + "/web/login"
+        doc_rec = web.get(f"{SITES}/{site}/records/{detail['locations'][0]['script']['asset']}").raise_for_status().json()
+        assert "/api/login/process" in doc_rec["response_body"]["text"]
+
+
+def test_reanalyze_saved_js_updates_all_scripts_html_and_subdomains(tmp_path):
+    config = tmp_path / "capture.toml"
+    config.write_text("[server]\n")
+    root_origin = "https://app.example.com"
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as web:
+        opened = web.post(CAPTURE + "start", headers=EXTENSION, json={"origin": root_origin}).raise_for_status().json()
+        sid, site = opened["id"], opened["site"]
+        web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": str(uuid4()), "url": root_origin + "/assets/main.js", "document": root_origin + "/",
+            "at": 1, "resource": "Script", "method": "GET", "status": 200,
+            "request_body": {"state": "none"},
+            "response_body": {"state": "available", "text": 'const req=(e)=>fetch("https://api.example.com/v1"+e.u,{method:e.m});req({u:"/ping",m:"POST"});'},
+        }).raise_for_status()
+        web.post(CAPTURE + sid + "/stop", headers=EXTENSION, json={"reason": "user"}).raise_for_status()
+
+        re = web.post(f"{SITES}/{site}/js/reanalyze", headers=ACTION).raise_for_status().json()
+        assert re["reanalyzed"] >= 1
+        sites = {item["origin"]: item["id"] for item in web.get(SITES).raise_for_status().json()}
+        assert "https://api.example.com:443" in sites
+        api_map = web.get(f"{SITES}/{sites['https://api.example.com:443']}/map").raise_for_status().json()
+        assert any(r["method"] == "POST" and r["path"] == "/v1/ping" for r in api_map["routes"])
+
+
+def test_vendor_and_noise_strings_filtered_while_calls_preserved():
+    from app.chrome_analysis import analyze_asset, parse_asset
+    from types import SimpleNamespace
+
+    vendor_src = 'const a = "/web/cell"; const b = "/dhxeditor_"; fetch("/api/vendor-ping");'
+    app_src = '''
+        const ns = "http://www.w3.org/2000/svg";
+        const imgs = "/resources/js/dhtmlxSuite_v51/codebase/imgs/";
+        const root = "/";
+        const real = "/api/logout/process";
+    '''
+    v_res = analyze_asset(
+        SimpleNamespace(id="v1", url="https://app.example.com/js/dhtmlx_min.js"),
+        ["https://app.example.com/"], parse_asset(vendor_src, None),
+    )
+    v_refs = {(r["kind"], r["path"]) for r in v_res["references"]}
+    assert ("CALL", "/api/vendor-ping") in v_refs
+    assert ("STRING", "/web/cell") not in v_refs
+    assert ("STRING", "/dhxeditor_") not in v_refs
+
+    a_res = analyze_asset(
+        SimpleNamespace(id="a1", url="https://app.example.com/js/app.js"),
+        ["https://app.example.com/"], parse_asset(app_src, None),
+    )
+    a_refs = {(r["kind"], r["path"]) for r in a_res["references"]}
+    assert ("STRING", "/api/logout/process") in a_refs
+    assert ("STRING", "/2000/svg") not in a_refs
+    assert ("STRING", "/resources/js/dhtmlxSuite_v51/codebase/imgs/") not in a_refs
+    assert ("STRING", "/") not in a_refs

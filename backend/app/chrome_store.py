@@ -7,11 +7,12 @@ import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from itertools import batched
 from threading import Lock
 from urllib.parse import unquote, urlsplit
 
 from .chrome_analysis import DYNAMIC, browser_path, observed_route_path, record_summary, request_fields, resource_type
-from .http_privacy import finding_fingerprint
+from .http_privacy import finding_fingerprint, matched_value
 from .js_parser import sha
 
 LABEL = re.compile(r"[\w.-]{1,64}\Z")
@@ -26,8 +27,8 @@ SENSITIVE_PARENT = {
 }
 FIXED_ACTION = {"check", "exchange", "refresh", "reset", "revoke", "validate", "verify"}
 DEFAULT_PROJECT = "legacy"
-SITE_COLUMNS = """(
 LINKED_SOURCE = "LINKED_CALL"
+SITE_COLUMNS = """(
     id TEXT PRIMARY KEY, origin TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
     project TEXT NOT NULL REFERENCES chrome_projects(id), UNIQUE(project,origin)
 )"""
@@ -407,15 +408,14 @@ class ChromeStore:
                 ON CONFLICT(route,file,line,column) DO UPDATE SET at=excluded.at,script=excluded.script
                 WHERE excluded.at > at OR (excluded.at = at AND excluded.script <> script)
             """, links)
-            if db.total_changes != before:
             if any(ref.get("linked") for ref in snapshot["references"]) or db.execute("""
                 SELECT 1 FROM chrome_routes r JOIN chrome_sources s ON s.route=r.id
                 WHERE r.site=? AND s.source=? LIMIT 1
             """, (site, LINKED_SOURCE)).fetchone():
                 self.sync_linked_routes(db, site)
+            if db.total_changes != before:
                 db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
 
-    def scripts(self, site):
     def bundle_captures(self, site):
         with self.database() as db:
             if db is None:
@@ -423,6 +423,63 @@ class ChromeStore:
             return [row[0] for row in db.execute("""
                 SELECT DISTINCT capture FROM chrome_scripts WHERE site=? ORDER BY capture
             """, (site,))]
+
+    def site_meta(self, site):
+        with self.database() as db:
+            if db is None:
+                return None
+            row = db.execute("SELECT origin, project FROM chrome_sites WHERE id=?", (site,)).fetchone()
+            return dict(row) if row else None
+
+    def reanalyze_inputs(self, site, capture):
+        with self.database() as db:
+            if db is None:
+                raise FileNotFoundError(self.path)
+            return db.execute("""
+                SELECT s.asset, a.url, b.source, json_extract(r.message,'$.document') AS document
+                FROM chrome_scripts s
+                JOIN chrome_scripts a ON a.site=s.site AND a.id=s.asset
+                JOIN chrome_script_bodies b ON b.site=a.site AND b.digest=a.digest
+                LEFT JOIN chrome_records r ON r.site=s.site AND r.id=s.id
+                WHERE s.site=? AND s.capture=? AND a.body_state='available'
+                ORDER BY s.asset
+            """, (site, capture)).fetchall()
+
+    def html_records(self, site):
+        with self.database() as db:
+            if db is None:
+                return []
+            return db.execute("""
+                SELECT id, capture, message, b.source
+                FROM chrome_records r
+                LEFT JOIN chrome_script_bodies b ON b.site=r.site AND b.digest=json_extract(r.message,'$.response_body.text')
+                WHERE r.site=? AND json_extract(r.message,'$.resource')='Document'
+            """, (site,)).fetchall()
+
+    def update_script_analyses(self, site, updates):
+        if not updates:
+            return
+        with self.database(write=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            before = db.total_changes
+            for asset, analyzed in updates.items():
+                row = db.execute("SELECT analysis FROM chrome_scripts WHERE site=? AND id=?", (site, asset)).fetchone()
+                if row is None:
+                    continue
+                existing = json.loads(row["analysis"]) if row["analysis"] else {}
+                linked = [ref for ref in existing.get("references", []) if ref.get("linked")]
+                payload = {
+                    "status": analyzed["status"],
+                    "map_status": analyzed.get("map_status"),
+                    "limited": analyzed.get("limited", False),
+                    "references": analyzed.get("references", []) + linked,
+                    "sensitive": analyzed.get("sensitive", []),
+                    "strings": analyzed.get("strings", []),
+                }
+                db.execute("UPDATE chrome_scripts SET analysis=? WHERE site=? AND id=?",
+                           (json.dumps(payload, sort_keys=True), site, asset))
+            if db.total_changes != before:
+                db.execute("UPDATE chrome_sites SET revision=revision+1 WHERE id=?", (site,))
 
     def bundle_inputs(self, site, capture):
         with self.database() as db:
@@ -513,6 +570,7 @@ class ChromeStore:
                   AND ref.value ->> '$.fragment' IS NOT NULL ORDER BY 1
             """, (site,))]
 
+    def scripts(self, site):
         with self.database() as db:
             rows = db.execute("""
                 SELECT id,capture AS session,url,method,status,wire_status,at,body_state,asset,
@@ -548,7 +606,21 @@ class ChromeStore:
                 SELECT s.body_state, b.source, a.analysis FROM chrome_scripts s
                 JOIN chrome_scripts a ON a.id=s.asset AND a.site=s.site
                 LEFT JOIN chrome_script_bodies b ON b.site=s.site AND b.digest=s.digest
-                WHERE s.site=? AND s.id=?
+                JOIN chrome_sites target ON target.id=?
+                JOIN chrome_sites owner ON owner.id=s.site
+                WHERE s.id=? AND owner.project=target.project AND (
+                    s.site=target.id
+                    OR EXISTS(
+                        SELECT 1 FROM json_each(a.analysis, '$.references') ref
+                        WHERE ref.value ->> '$.origin'=target.origin AND ref.value ->> '$.path' IS NOT NULL
+                    )
+                    OR EXISTS(
+                        SELECT 1 FROM chrome_runtime_links l
+                        JOIN chrome_routes r ON r.id=l.route
+                        WHERE l.script=s.id AND r.site=target.id
+                    )
+                )
+                ORDER BY s.site=target.id DESC LIMIT 1
             """, (site, script)).fetchone()
             if row is None:
                 return None
@@ -655,7 +727,7 @@ class ChromeStore:
                 WHERE r.site=? GROUP BY 1
             """, (engine, engine, site)))
 
-    def privacy_results(self, site, version, entities, scope, limit, offset):
+    def privacy_results(self, site, version, entities, scope, limit, offset, query=""):
         with self.database() as db:
             if db is None:
                 return {}, {}, []
@@ -705,16 +777,49 @@ class ChromeStore:
                     occurrences[key] += 1
                     entry = grouped.setdefault((*key, occurrences[key]), finding | {"evidence": []})
                     entry["evidence"].append({key: row[key] for key in ("record", "url", "method", "script_only", "at")} | {
-                        key: finding[key] for key in ("start", "end", "source", "path", "line", "column", "exact") if key in finding
+                        key: finding[key] for key in ("start", "end", "source", "path", "line", "column", "exact", "engine", "rules")
+                        if key in finding
                     } | {"partial": coverage.get(finding["section"]) == "partial"})
+        items = [{"kind": kind, "method": method, "path": path, "findings": list(grouped.values())}
+                 for (kind, method, path), grouped in groups.items()]
+        query = query.strip().casefold()
+        if query:
+            self.add_privacy_matches(site, items)
         summary = Counter()
-        items = []
-        for (kind, method, path), grouped in groups.items():
-            summary.update(entry["entity"] for entry in grouped.values())
-            findings = [entry for entry in grouped.values() if not entities or entry["entity"] in entities]
+        visible = []
+        for item in items:
+            findings = item["findings"]
+            if query and query not in f"{item['method'] or ''} {item['path']}".casefold():
+                findings = [entry for entry in findings if query in (entry["matched"] or "").casefold()
+                            or any(query in urlsplit(record["url"]).path.casefold() for record in entry["evidence"])]
+            summary.update(entry["entity"] for entry in findings)
+            findings = [entry for entry in findings if not entities or entry["entity"] in entities]
             if findings:
-                items.append({"kind": kind, "method": method, "path": path, "findings": findings})
-        return counts, dict(summary), items[offset:offset + limit]
+                visible.append(item | {"findings": findings})
+        page = visible[offset:offset + limit]
+        if not query:
+            self.add_privacy_matches(site, page)
+        return counts, dict(summary), page
+
+    def add_privacy_matches(self, site, page):
+        findings = defaultdict(list)
+        for item in page:
+            for finding in item["findings"]:
+                finding["matched"] = None
+                findings[finding["evidence"][0]["record"]].append(finding)
+        if not findings:
+            return
+        with self.database() as db:
+            if db is None:
+                return
+            for records in batched(findings, 128):
+                parameters = ",".join("?" for _ in records)
+                rows = db.execute("SELECT * FROM chrome_privacy_inputs WHERE site=? AND id IN (" + parameters + ")",
+                                  (site, *records))
+                for row in rows:
+                    message = self.privacy_message(row)
+                    for finding in findings[row["id"]]:
+                        finding["matched"] = matched_value(message, finding)
 
     @staticmethod
     def record_message(row):
@@ -750,10 +855,14 @@ class ChromeStore:
             return next((row["script"] for row in rows if archived_path(urlsplit(row["url"]).path) == path), None)
 
     @staticmethod
-    def stored_references(db, site, capture=None):
-        for row in db.execute("""
+    def stored_references(db, site, capture=None, *, include_project=False):
+        scope_sql = (
+            "site IN (SELECT id FROM chrome_sites WHERE project=(SELECT project FROM chrome_sites WHERE id=?))"
+            if include_project else "site=?"
+        )
+        for row in db.execute(f"""
             SELECT capture, analysis FROM chrome_scripts
-            WHERE site=? AND analysis IS NOT NULL AND (? IS NULL OR capture=?)
+            WHERE {scope_sql} AND analysis IS NOT NULL AND (? IS NULL OR capture=?)
         """, (site, capture, capture)):
             for ref in json.loads(row["analysis"]).get("references", []):
                 yield ref | {"session": row["capture"], "archived": True}
@@ -787,7 +896,7 @@ class ChromeStore:
             if row is None:
                 return None
             return [
-                ref for ref in self.stored_references(db, site)
+                ref for ref in self.stored_references(db, site, include_project=True)
                 if ref["origin"] == row["origin"] and ref["path"] and archived_path(ref["path"]) == row["path"]
                 and (ref["method"] is None or ref["method"] == row["method"])
             ]
@@ -845,6 +954,17 @@ class ChromeStore:
             records = defaultdict(list)
             for record in db.execute("SELECT route,summary FROM chrome_records WHERE site=? AND route IS NOT NULL ORDER BY at DESC,id", (site,)):
                 records[record["route"]].append(json.loads(record["summary"]))
+            references = defaultdict(lambda: defaultdict(set))
+            for path, method, kind in db.execute("""
+                SELECT DISTINCT ref.value ->> '$.path', ref.value ->> '$.method', ref.value ->> '$.kind'
+                FROM chrome_scripts s, json_each(s.analysis, '$.references') ref
+                WHERE s.site IN (SELECT id FROM chrome_sites WHERE project=(SELECT project FROM chrome_sites WHERE id=?))
+                  AND ref.value ->> '$.origin'=? AND ref.value ->> '$.path' IS NOT NULL
+                  AND ref.value ->> '$.kind' IN ('CALL','NAVIGATION','STRING','DYNAMIC')
+            """, (site, scope["origin"])):
+                references[archive_route_id(site, archived_path(path), method)][path].add(
+                    "TEMPLATE" if kind == "DYNAMIC" else kind
+                )
             rows = db.execute("""
                 SELECT r.id,r.path,r.method,r.last_seen,
                        EXISTS(SELECT 1 FROM chrome_reviews WHERE route=r.id) AS has_review,
@@ -875,24 +995,30 @@ class ChromeStore:
                 }
                 for row in db.execute("""
                     SELECT l.file,l.line,l.column,s.id,s.url,s.capture FROM chrome_runtime_links l
-                    JOIN chrome_scripts s ON l.script=s.id AND s.site=? WHERE l.route=?
+                    JOIN chrome_scripts s ON l.script=s.id
+                     AND s.site IN (SELECT id FROM chrome_sites WHERE project=(SELECT project FROM chrome_sites WHERE id=?))
+                    WHERE l.route=?
                 """, (site, route))
             }
+            doc_records = {}
+            for row in db.execute("""
+                SELECT id, capture, json_extract(message,'$.url') AS url
+                FROM chrome_records
+                WHERE site=? AND json_extract(message,'$.resource')='Document'
+                ORDER BY at DESC, id
+            """, (site,)):
+                file_key = location_file(row["url"])
+                if file_key not in doc_records:
+                    doc_records[file_key] = {
+                        "asset": row["id"], "url": row["url"], "session": row["capture"], "archived": True,
+                    }
             for position in locations:
                 if position["kind"] == "RUNTIME":
                     key = position["file"], position["line"], position["column"]
                     if key in scripts:
                         position["script"] = scripts[key]
-            references = defaultdict(lambda: defaultdict(set))
-            for path, method, kind in db.execute("""
-                SELECT DISTINCT ref.value ->> '$.path', ref.value ->> '$.method', ref.value ->> '$.kind'
-                FROM chrome_scripts s, json_each(s.analysis, '$.references') ref
-                WHERE s.site=? AND ref.value ->> '$.origin'=? AND ref.value ->> '$.path' IS NOT NULL
-                  AND ref.value ->> '$.kind' IN ('CALL','NAVIGATION','STRING','DYNAMIC')
-            """, (site, scope["origin"])):
-                references[archive_route_id(site, archived_path(path), method)][path].add(
-                    "TEMPLATE" if kind == "DYNAMIC" else kind
-                )
+                elif position["file"] in doc_records:
+                    position["script"] = doc_records[position["file"]]
             return {
                 "review": dict(review) if review else {"state": "UNREVIEWED", "note": "", "version": 0},
                 "statuses": [dict(row) for row in statuses], "locations": locations,

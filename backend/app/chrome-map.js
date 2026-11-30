@@ -54,6 +54,7 @@ let recordId = "";
 let jsPath = "";
 let jsRecord = "";
 let jsFocus = null;
+let prettyPrint = false;
 let jsGeneration = 0;
 let jsLoaded = null;
 let jsEvidenceSignature = "";
@@ -65,9 +66,9 @@ let stringAsset = null;
 let stringLoading = false;
 let stringTotal = null;
 let selectedString = "";
-let privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set()};
+let privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set(),selected:""};
+let privacySearchTimer;
 let installingBetterleaks = false;
-const privacyPriorities = {high:"관련 필드",normal:"형식 일치",low:"검토 후보"};
 const privacyCoverage = {
   pending:"미분석",complete:"본문 분석",partial:"확보한 일부 본문만 분석",
   text_fallback:"텍스트로 분석",none:"본문 없음",unavailable:"본문 미수집",
@@ -819,6 +820,211 @@ function observedBodyState(body) {
   return body.state === "available" && body.text == null ? "unavailable" : body.state;
 }
 
+function formatJsonBody(text) {
+  const trimmed = text.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return null;
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+function formatFormBody(text) {
+  if (!text || text.includes("\n") || !text.includes("=")) return null;
+  return text.split("&").join("&\n");
+}
+
+function formatMarkupBody(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("<") || !trimmed.endsWith(">")) return null;
+  const tokens = trimmed.replace(/>\s+</g, "><").split(/(<[^>]+>)/g).filter(Boolean);
+  const voidTags = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
+  const out = [];
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.startsWith("</")) {
+      depth = Math.max(0, depth - 1);
+      out.push("  ".repeat(depth) + token);
+    } else if (token.startsWith("<!") || token.startsWith("<?")) {
+      out.push("  ".repeat(depth) + token);
+    } else if (token.startsWith("<")) {
+      const nameMatch = token.match(/^<([A-Za-z0-9:-]+)/);
+      const tag = nameMatch ? nameMatch[1] : "";
+      const selfClose = token.endsWith("/>") || voidTags.test(tag);
+      const next = tokens[i + 1];
+      const close = tokens[i + 2];
+      if (!selfClose && next && !next.startsWith("<") && close === `</${tag}>` && next.length <= 120) {
+        out.push("  ".repeat(depth) + token + next + close);
+        i += 2;
+      } else {
+        out.push("  ".repeat(depth) + token);
+        if (!selfClose) depth++;
+      }
+    } else {
+      out.push("  ".repeat(depth) + token.trim());
+    }
+  }
+  return out.join("\n");
+}
+
+function formatJavaScriptBody(text) {
+  const limit = 1_500_000;
+  const src = text.length > limit ? text.slice(0, limit) : text;
+  const rest = text.length > limit ? "\n" + text.slice(limit) : "";
+  const out = [];
+  let depth = 0;
+  let paren = 0;
+  let lineStart = true;
+  let lastSig = "";
+  const pushIndent = () => {
+    if (lineStart) {
+      out.push("  ".repeat(depth));
+      lineStart = false;
+    }
+  };
+  const newline = () => {
+    if (!lineStart) {
+      out.push("\n");
+      lineStart = true;
+    }
+  };
+  const regexAllowed = () => !lastSig || "([{:;,=!?&|+-*%^~<>".includes(lastSig);
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      pushIndent();
+      const quote = ch;
+      let j = i + 1;
+      while (j < src.length) {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === quote) { j++; break; }
+        j++;
+      }
+      out.push(src.slice(i, j));
+      lastSig = quote;
+      i = j - 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      pushIndent();
+      const end = src.indexOf("\n", i);
+      const j = end === -1 ? src.length : end;
+      out.push(src.slice(i, j));
+      newline();
+      i = j;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      pushIndent();
+      const end = src.indexOf("*/", i + 2);
+      const j = end === -1 ? src.length : end + 2;
+      out.push(src.slice(i, j));
+      if (src.slice(i, j).includes("\n")) newline();
+      i = j - 1;
+      continue;
+    }
+    if (ch === "/" && regexAllowed()) {
+      pushIndent();
+      let j = i + 1;
+      let inClass = false;
+      while (j < src.length) {
+        const c = src[j];
+        if (c === "\\") { j += 2; continue; }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) { j++; break; }
+        else if (c === "\n") break;
+        j++;
+      }
+      while (j < src.length && /[a-z]/i.test(src[j])) j++;
+      out.push(src.slice(i, j));
+      lastSig = "/";
+      i = j - 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      if (!lineStart && out[out.length - 1] !== " ") out.push(" ");
+      continue;
+    }
+    if (ch === "\n") {
+      newline();
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    if (ch === "{") {
+      pushIndent();
+      if (out.length && out[out.length - 1] !== " " && !lineStart) out.push(" ");
+      out.push("{");
+      depth++;
+      newline();
+      lastSig = "{";
+      continue;
+    }
+    if (ch === "}") {
+      depth = Math.max(0, depth - 1);
+      newline();
+      pushIndent();
+      out.push("}");
+      if (next !== ";" && next !== "," && next !== ")" && next !== ".") newline();
+      lastSig = "}";
+      continue;
+    }
+    if (ch === ";" && paren === 0) {
+      pushIndent();
+      out.push(";");
+      newline();
+      lastSig = ";";
+      continue;
+    }
+    pushIndent();
+    out.push(ch);
+    lastSig = ch;
+  }
+  return out.join("") + rest;
+}
+
+function formatPrettyBody(text, contentType = "", isScript = false) {
+  if (!prettyPrint || !text) return text;
+  const ct = contentType.toLowerCase();
+  if (ct.includes("json")) return formatJsonBody(text) ?? text;
+  if (ct.includes("x-www-form-urlencoded")) return formatFormBody(text) ?? text;
+  if (ct.includes("html") || ct.includes("xml") || ct.includes("svg")) return formatMarkupBody(text) ?? text;
+  if (isScript || ct.includes("javascript") || ct.includes("ecmascript")) return formatJavaScriptBody(text);
+  return formatJsonBody(text) ?? formatMarkupBody(text) ?? text;
+}
+
+function remapRange(rawText, formattedText, range) {
+  if (!range || rawText === formattedText) return range;
+  if (range[0] < 0 || range[1] <= range[0] || range[1] > rawText.length) return null;
+  const snippet = rawText.slice(range[0], range[1]);
+  const direct = formattedText.indexOf(snippet);
+  if (direct >= 0) return [direct, direct + snippet.length];
+  const compact = snippet.replace(/\s+/g, "");
+  if (!compact) return null;
+  let fi = 0;
+  let start = -1;
+  let ci = 0;
+  while (fi < formattedText.length) {
+    const ch = formattedText[fi];
+    if (/\s/.test(ch)) { fi++; continue; }
+    if (ch === compact[ci]) {
+      if (ci === 0) start = fi;
+      ci++;
+      if (ci === compact.length) return [start, fi + 1];
+    } else if (ci > 0) {
+      fi = start;
+      ci = 0;
+      start = -1;
+    }
+    fi++;
+  }
+  return null;
+}
+
 function renderExchange(record, prefix = "", range = null, highlightSide = "response") {
   const part = name => el(prefix + name);
   const url = new URL(record.url);
@@ -843,7 +1049,9 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
     labels[requestState], encodable ? "" : "압축 요청 본문 · 복사 불가",
     multipart ? "파일 업로드 본문 미확인 · 복사 불가" : ""].filter(Boolean).join(" · ");
   const requestHead = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,"");
-  const requestMark = renderSourceText(part("request-raw"),requestHead,requestText,highlightSide === "request" ? range : null);
+  const displayRequest = formatPrettyBody(requestText, contentType, false);
+  const requestRange = highlightSide === "request" ? remapRange(requestText, displayRequest, range) : null;
+  const requestMark = renderSourceText(part("request-raw"),requestHead,displayRequest,requestRange);
   part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(requestState);
 
   const body = record.response_body;
@@ -851,6 +1059,7 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   const status = record.status ?? record.wire_status;
   const wireMatches = record.wire_status == null || record.wire_status === status;
   const responseHeaders = (wireMatches && record.wire_response_headers) || record.response_headers;
+  const responseType = Object.entries(responseHeaders).find(([name]) => name.toLowerCase() === "content-type")?.[1] || "";
   const responseLines = messageHeaders(responseHeaders,[...framing,"content-encoding"]);
   const hasBody = record.method !== "HEAD" && ![204,205,304].includes(status) && status >= 200;
   const responseText = hasBody ? body.text ?? "" : "";
@@ -864,8 +1073,9 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   const responseCopy = part("response-copy");
   responseCopy.textContent = complete ? "복사" : responseText ? "부분 응답 복사" : "응답 헤더 복사";
   responseCopy.disabled = !status;
-  const responseMark = renderSourceText(part("response-raw"),head,status ? responseText : "",
-    highlightSide === "response" ? range : null);
+  const displayResponse = status ? formatPrettyBody(responseText, responseType, prefix === "js-") : "";
+  const responseRange = highlightSide === "response" ? remapRange(responseText, displayResponse, range) : null;
+  const responseMark = renderSourceText(part("response-raw"),head,displayResponse,responseRange);
   return requestMark || responseMark;
 }
 
@@ -1052,11 +1262,14 @@ function bindExchangeModes(controlsId, exchangeId) {
   function render(archived = sourceOnly) {
     sourceOnly = archived;
     const mode = archived ? "response" : modes.get(currentView) || "compare";
-    toolbar.hidden = archived;
+    toolbar.hidden = false;
+    for (const control of controls) {
+      control.hidden = archived;
+      control.setAttribute("aria-pressed",String(control.dataset.messageMode === mode));
+    }
     exchange.classList.toggle("single-exchange",mode !== "compare");
     request.hidden = mode === "response";
     response.hidden = mode === "request";
-    for (const control of controls) control.setAttribute("aria-pressed",String(control.dataset.messageMode === mode));
   }
   for (const control of controls) {
     control.addEventListener("click",() => {
@@ -1066,6 +1279,9 @@ function bindExchangeModes(controlsId, exchangeId) {
   }
   return {
     render,
+    reset() {
+      modes.delete(currentView);
+    },
     revealResponse(view) {
       if (modes.get(view) === "request") modes.set(view,"response");
     },
@@ -1338,10 +1554,10 @@ function renderJsReferences(entries, captured, observed) {
       !ref.method || ref.method === route.method) : [];
     for (const match of matches) {
       button(row,"HTTP 관찰 · " + match.method,() => {
+        if (routeSource === "js") setRouteSource("http");
         setView("routes");
         pickRoute(match.id);
       });
-        if (routeSource === "js") setRouteSource("http");
     }
     if (!matches.length && ref.path && !ref.dynamic) add(row,"span","이 지도에서 HTTP 미관찰","tag");
     if (!matches.length && ref.dynamic) add(row,"span","실행 시 주소 확인 필요","tag");
@@ -1405,10 +1621,13 @@ function showJsExchange(record, captured, focus) {
   let mark;
   if (captured.archived && !captured.has_http) {
     const body = record.response_body;
+    const rawText = body.text ?? "";
+    const displayText = formatPrettyBody(rawText, "application/javascript", true);
+    const displayRange = remapRange(rawText, displayText, range);
     el("js-response-meta").textContent = "저장된 JS 소스 · " + labels[observedBodyState(body)];
     el("js-response-copy").textContent = "JS 소스 복사";
     el("js-response-copy").disabled = body.text == null;
-    mark = renderSourceText(el("js-response-raw"),"",body.text ?? "",range);
+    mark = renderSourceText(el("js-response-raw"),"",displayText,displayRange);
   } else {
     showHttpStatus("js-http-status",record.status ?? record.wire_status,record.status_phrase);
     mark = renderExchange(record,"js-",range);
@@ -1417,7 +1636,7 @@ function showJsExchange(record, captured, focus) {
   message.hidden = !focus || Boolean(mark);
   message.textContent = message.hidden ? "" : "캡처한 JS 응답 본문에서 이 위치를 확인할 수 없습니다.";
   if (mark) mark.scrollIntoView({block:"center",inline:"nearest"});
-  jsLoaded = {id:captured.id,session:captured.session,archived:captured.archived,record,focus};
+  jsLoaded = {id:captured.id,session:captured.session,archived:captured.archived,captured,record,focus};
 }
 
 async function renderJsDetail() {
@@ -1430,6 +1649,49 @@ async function renderJsDetail() {
   el("js-detail").hidden = !captured;
   el("js-detail-tools").hidden = !captured;
   if (!captured) {
+    if (jsRecord && jsFocus && !(jsFocus.runtime && !jsFocus.asset && !jsFocus.expired)) {
+      const targetUrl = jsFocus.archived !== false || !jsFocus.session ?
+        siteURL() + "/scripts/" + jsRecord : sessionURL(jsFocus.session) + "/records/" + jsRecord;
+      try {
+        loadExchange("js-");
+        el("js-position-message").hidden = true;
+        clearJsEvidence();
+        let record;
+        let isHttpRecord = false;
+        try {
+          record = await load(targetUrl);
+        } catch (firstErr) {
+          if (firstErr.status === 404 && (jsFocus.archived !== false || !jsFocus.session)) {
+            record = await load(siteURL() + "/records/" + jsRecord);
+            isHttpRecord = true;
+          } else {
+            throw firstErr;
+          }
+        }
+        if (!isActive(site,generation,jsGeneration) || currentView !== "scripts") return;
+        const fallback = {
+          id:jsRecord, asset:jsRecord, session:jsFocus.session || "",
+          archived:jsFocus.archived !== false || !jsFocus.session, has_http:isHttpRecord,
+          url:jsFocus.url || record.url, method:record.method || "GET", at:record.at || 0,
+        };
+        el("js-detail").hidden = false;
+        el("js-detail-tools").hidden = false;
+        el("js-location").hidden = false;
+        el("js-location").textContent = "위치 " + formatLocation(jsFocus) + (jsFocus.original ?
+          " · 원본 " + [jsFocus.original.file,jsFocus.original.line,jsFocus.original.column].join(":") : "");
+        el("js-status").textContent = isHttpRecord ? "연결된 HTML 문서 원문" : "연결된 외부 출처 JS";
+        updateOptions("js-requests",[[jsRecord, fallback.url || jsPath]],jsRecord);
+        el("js-open-strings").disabled = true;
+        jsMessages.render(!isHttpRecord);
+        showJsExchange(record,fallback,jsFocus);
+        const sensitive = (record.sensitive || []).map(item => ({...item,session:fallback.session,archived:true}));
+        renderJsEvidence(record.references || [],sensitive,fallback);
+        return;
+      } catch (error) {
+        if (!isActive(site,generation,jsGeneration) || currentView !== "scripts") return;
+        if (error.status !== 404) throw error;
+      }
+    }
     showHttpStatus("js-http-status",null);
     const missing = jsFocus?.runtime && !jsFocus.asset && !jsFocus.expired ?
       "이 요청에 연결되는 JS 캡처가 없습니다." : "원문 보관 시간이 지났습니다.";
@@ -1540,7 +1802,6 @@ async function renderOccurrences(reset) {
 }
 
 function privacyField(path) {
-  if (!path.length) return "응답 본문";
   return "$" + path.map(part => typeof part === "string" && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(part)
     ? "." + part : "[" + JSON.stringify(part) + "]").join("");
 }
@@ -1558,8 +1819,31 @@ function privacyRange(text, start, end) {
   return index === end ? [first,length] : null;
 }
 
-function privacyPosition(finding) {
-  return finding.section === "script" ? finding.line + "행 " + finding.column + "열" : privacyField(finding.path);
+function privacyPosition(finding, sectionLabel) {
+  if (finding.section === "script") return finding.line + "행 " + finding.column + "열";
+  return [sectionLabel,finding.path.length ? privacyField(finding.path) : ""].filter(Boolean).join(" · ");
+}
+
+function privacyTool(finding) {
+  if (finding.engine) return finding.engine.split(" ",1)[0];
+  if (finding.entity === "SECRET_CANDIDATE") return "Betterleaks";
+  return ["HARDCODED_CREDENTIAL","PRIVATE_KEY_HEADER"].includes(finding.entity) ? "WebMap" : "Presidio";
+}
+
+function showPrivacyMatch(host, row, finding) {
+  const value = finding.matched;
+  if (typeof value !== "string") {
+    add(host,"span","매칭값을 불러올 수 없습니다.","privacy-match-status");
+    return;
+  }
+  const preview = value.match(/^[^\r\n]{0,96}/u)[0];
+  add(host,"code",preview === value ? value : preview + "…");
+  if (preview !== value) {
+    const details = add(row,"details",undefined,"privacy-expand");
+    add(details,"summary","전체 값");
+    add(details,"pre",value,"privacy-match-full");
+  }
+  if (finding.exact === false) add(host,"span","규칙 일치 구간","privacy-match-status");
 }
 
 function describeSecretScanner(scanner) {
@@ -1578,11 +1862,20 @@ function describeSecretScanner(scanner) {
 async function openPrivacyRecord(item, finding, sectionLabel) {
   const state = privacyState;
   const detail = ++state.detail;
-  el("privacy-position").textContent = sectionLabel + " · " + privacyPosition(finding);
-  if (finding.exact === false) el("privacy-position").textContent += " · 규칙 일치 범위";
+  const sourceOnly = finding.section === "script" || item.script_only;
+  const method = el("privacy-method");
+  method.hidden = sourceOnly;
+  method.dataset.method = method.textContent = item.method || "?";
+  el("privacy-title").textContent = new URL(item.url).pathname;
+  el("privacy-position").textContent = privacyPosition(finding,sectionLabel);
+  el("privacy-detection-info").textContent = [item.engine || privacyTool(finding),...(item.rules || []),
+    item.exact === false ? "규칙 일치 구간" : "",item.partial ? privacyCoverage.partial : ""].filter(Boolean).join(" · ");
   el("privacy-detail").hidden = false;
+  el("privacy-placeholder").hidden = true;
   const evidence = el("privacy-evidence");
-  el("privacy-exchange").hidden = Boolean(item.script_only);
+  el("privacy-exchange").hidden = sourceOnly;
+  el("privacy-http-modes").hidden = sourceOnly;
+  if (!sourceOnly) privacyMessages.render(false);
   evidence.hidden = true;
   evidence.replaceChildren();
   loadExchange("privacy-");
@@ -1591,8 +1884,8 @@ async function openPrivacyRecord(item, finding, sectionLabel) {
     if (state !== privacyState || detail !== state.detail) return;
     const range = text => privacyRange(text,finding.start,finding.end);
     let mark;
-    if (item.script_only || finding.section === "request_query" || finding.source) {
-      if (!item.script_only) renderExchange(record,"privacy-");
+    if (sourceOnly || finding.section === "request_query" || finding.source) {
+      if (!sourceOnly) renderExchange(record,"privacy-");
       const header = finding.path[0];
       const text = finding.source ? record[finding.source]?.[header] ?? "" :
         finding.section === "request_query" ? item.url : record.response_body.text ?? "";
@@ -1607,17 +1900,26 @@ async function openPrivacyRecord(item, finding, sectionLabel) {
         mark = renderSourceText(evidence,"",text,range(text));
       }
     }
-    mark?.scrollIntoView({block:"center",inline:"nearest"});
+    const viewport = mark?.closest("pre");
+    if (viewport) {
+      const bounds = viewport.getBoundingClientRect();
+      const focus = mark.getBoundingClientRect();
+      viewport.scrollBy({top:focus.top - bounds.top - bounds.height / 2,
+        left:focus.left - bounds.left - bounds.width / 3});
+    }
     if (!mark) el("privacy-position").textContent += " · 원문 위치를 표시할 수 없습니다.";
   } catch (error) {
     if (state !== privacyState || detail !== state.detail) return;
-    el("privacy-detail").hidden = true;
+    clearPrivacySelection();
     el("privacy-progress").textContent = error.message;
   }
 }
 
 function selectPrivacyFinding(finding, sectionLabel) {
   const select = el("privacy-record");
+  privacyMessages.reset();
+  select.hidden = finding.evidence.length < 2;
+  el("privacy-detection").open = false;
   updateOptions("privacy-record",finding.evidence.map(item => {
     const url = new URL(item.url);
     return [item.record,[item.method,url.pathname,new Date(item.at).toLocaleString()].filter(Boolean).join(" · ")];
@@ -1674,10 +1976,12 @@ async function renderPrivacy() {
   const state = privacyState;
   const query = ++state.query;
   const entity = [...state.entities].join(",");
-  const filter = new URLSearchParams({entity,scope:el("privacy-scope").value,offset:state.offset});
+  const filters = {entity,scope:el("privacy-scope").value,offset:state.offset};
+  const term = el("privacy-query").value.trim();
+  const endpoint = siteURL() + "/privacy";
   let data;
   try {
-    data = await load(siteURL() + "/privacy?" + filter);
+    data = term ? await load(endpoint + "/search",{...filters,query:term}) : await load(endpoint + "?" + new URLSearchParams(filters));
   } catch (error) {
     if (state !== privacyState || query !== state.query) return;
     if (error.status !== 404) {
@@ -1699,33 +2003,50 @@ async function renderPrivacy() {
   el("privacy-install").hidden = !data.betterleaks?.installable || data.betterleaks.status === "ready";
   el("privacy-install").disabled = installingBetterleaks;
   const list = el("privacy-results");
+  const scrollTop = list.scrollTop;
   list.replaceChildren();
-  if (!data.items.length && Object.keys(data.coverage).some(key => key !== "pending")) {
-    add(list,"p","현재 보기에서 발견된 후보가 없습니다.");
-  }
+  if (!data.items.length) add(list,"p",term ? "조건에 맞는 결과가 없습니다." : "현재 보기에서 발견된 후보가 없습니다.");
   for (const item of data.items) {
     const group = add(list,"section",undefined,"privacy-group");
     add(group,"h3",[item.method,item.path].filter(Boolean).join(" "));
     for (const finding of item.findings) {
-      const row = add(group,"div",undefined,"row");
+      const row = add(group,"div",undefined,"privacy-row");
+      row.dataset.entity = finding.entity;
       const sectionLabel = data.sections[finding.section];
-      const label = data.entities[finding.entity] + " · " + privacyPosition(finding);
-      button(row,label,() => selectPrivacyFinding(finding,sectionLabel));
-      add(row,"span",sectionLabel,"tag");
-      add(row,"span",privacyPriorities[finding.priority],"tag");
-      if (finding.engine) add(row,"span",finding.engine,"tag");
-      if (finding.rules?.length) add(row,"span",finding.rules.join(", "),"tag");
-      if (finding.evidence.some(item => item.partial)) add(row,"span",privacyCoverage.partial,"tag");
+      const label = data.entities[finding.entity];
+      const position = privacyPosition(finding,sectionLabel);
+      const key = JSON.stringify([finding.evidence[0].record,finding.entity,finding.section,finding.source,finding.path,finding.start,finding.end]);
+      const control = button(row,undefined,() => {
+        list.querySelector('.privacy-open[aria-pressed="true"]')?.setAttribute("aria-pressed","false");
+        control.setAttribute("aria-pressed","true");
+        state.selected = key;
+        selectPrivacyFinding(finding,sectionLabel);
+      },"privacy-open");
+      control.setAttribute("aria-pressed",String(state.selected === key));
+      showPrivacyMatch(add(control,"span",undefined,"privacy-match"),row,finding);
+      const meta = add(control,"span",label + " · ","privacy-meta");
+      add(meta,"span",privacyTool(finding),"privacy-tool");
+      add(control,"span",position,"privacy-location");
     }
   }
+  list.scrollTop = scrollTop;
+  if (state.selected && !list.querySelector('.privacy-open[aria-pressed="true"]')) clearPrivacySelection();
   el("privacy-prev").disabled = state.offset === 0;
   el("privacy-next").disabled = !data.more;
 }
 
+function clearPrivacySelection() {
+  privacyState.detail++;
+  privacyState.selected = "";
+  el("privacy-placeholder").hidden = false;
+  el("privacy-detail").hidden = true;
+  el("privacy-results").querySelector('.privacy-open[aria-pressed="true"]')?.setAttribute("aria-pressed","false");
+}
+
 function pagePrivacy(offset) {
   privacyState.offset = offset;
-  privacyState.detail++;
-  el("privacy-detail").hidden = true;
+  clearPrivacySelection();
+  el("privacy-results").scrollTop = 0;
   void renderPrivacy();
 }
 
@@ -1771,7 +2092,6 @@ function setView(view) {
     node.setAttribute("aria-pressed", String(node.dataset.view === view));
     el(node.dataset.view).hidden = node.dataset.view !== view;
   }
-  el("reanalyze-js-status").textContent = "";
   if (view !== "graph") void leaveGraphFullscreen().catch(statusError);
   closePreview();
   if (view === "strings" && stringOffset === 0) void renderStrings().catch(statusError);
@@ -1799,14 +2119,17 @@ function setView(view) {
 function changeSite(id, origin = "") {
   siteId = id;
   siteOrigin = origin;
-  privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set()};
+  el("reanalyze-js-status").textContent = "";
+  privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set(),selected:""};
+  clearTimeout(privacySearchTimer);
+  el("privacy-query").value = "";
   el("privacy-progress").textContent = "";
   el("privacy-coverage").textContent = "";
   el("privacy-secret-status").textContent = "";
   el("privacy-install").hidden = true;
   el("privacy-categories").replaceChildren();
   el("privacy-results").replaceChildren();
-  el("privacy-detail").hidden = true;
+  clearPrivacySelection();
   el("privacy-scan").disabled = false;
   el("privacy-prev").disabled = el("privacy-next").disabled = true;
   const savedSource = id && localStorage.getItem(routeSourceStorageKey());
@@ -1834,6 +2157,55 @@ function changeSite(id, origin = "") {
   el("string-query").value = "";
   resetStrings();
   el("workspace").hidden = true;
+}
+
+function jsOnlyRoutes(archived, captures) {
+  const references = new Map();
+  const observed = new Set();
+  const observedPaths = new Set();
+  const knownPaths = new Set();
+  const linkedFragments = new Set([...(archived.linked_fragments || []),
+    ...captures.flatMap(([,map]) => map.linked_fragments || [])]);
+  const key = (method,path) => JSON.stringify([method,path]);
+
+  function addHttp(method,path) {
+    observed.add(key(method,path));
+    observedPaths.add(path);
+  }
+
+  function addReference(route, path, sources, session) {
+    const target = key(route.method,path);
+    if (!references.has(target)) references.set(target,{
+      id:"js-route:" + target, path, method:route.method, sources:[], records:[], captures:[],
+      saved_id:route.saved_id, saved_path:route.saved_path, archived:false, jsOnly:true,
+    });
+    const reference = references.get(target);
+    reference.sources = [...new Set([...reference.sources,...sources])];
+    reference.hasReview ||= Boolean(route.has_review);
+    if (route.method) knownPaths.add(path);
+    if (session) {
+      reference.captures.push(session);
+      reference.liveId = route.id;
+    } else reference.archived = true;
+  }
+  for (const route of archived.routes) {
+    for (const path of route.http_paths) addHttp(route.method,path);
+    const paths = Object.entries(route.js_paths);
+    for (const [path,sources] of paths) addReference(route,path,sources);
+    if (!paths.length && !isObservedRoute(route)) addReference(route,route.path,route.sources);
+  }
+  for (const [session,map] of captures) {
+    for (const route of map.routes) {
+      if (isObservedRoute(route)) addHttp(route.method,route.path);
+      else addReference(route,route.path,route.sources,session);
+    }
+  }
+  return [...references.values()].filter(route => {
+    if (route.method) return !observed.has(key(route.method,route.path));
+    if (observedPaths.has(route.path)) return false;
+    if (!route.hasReview && linkedFragments.has(route.path) && route.sources.every(source => source === "STRING")) return false;
+    return !knownPaths.has(route.path) || route.sources.some(source => source !== "STRING");
+  });
 }
 
 function combineMaps(archived, captures) {
@@ -1901,55 +2273,6 @@ function showCaptureStatus(capture) {
 let refreshQueued = false;
 async function refresh() {
   if (refreshRunning) {
-function jsOnlyRoutes(archived, captures) {
-  const references = new Map();
-  const observed = new Set();
-  const observedPaths = new Set();
-  const knownPaths = new Set();
-  const linkedFragments = new Set([...(archived.linked_fragments || []),
-    ...captures.flatMap(([,map]) => map.linked_fragments || [])]);
-  const key = (method,path) => JSON.stringify([method,path]);
-
-  function addHttp(method,path) {
-    observed.add(key(method,path));
-    observedPaths.add(path);
-  }
-
-  function addReference(route, path, sources, session) {
-    const target = key(route.method,path);
-    if (!references.has(target)) references.set(target,{
-      id:"js-route:" + target, path, method:route.method, sources:[], records:[], captures:[],
-      saved_id:route.saved_id, saved_path:route.saved_path, archived:false, jsOnly:true,
-    });
-    const reference = references.get(target);
-    reference.sources = [...new Set([...reference.sources,...sources])];
-    reference.hasReview ||= Boolean(route.has_review);
-    if (route.method) knownPaths.add(path);
-    if (session) {
-      reference.captures.push(session);
-      reference.liveId = route.id;
-    } else reference.archived = true;
-  }
-  for (const route of archived.routes) {
-    for (const path of route.http_paths) addHttp(route.method,path);
-    const paths = Object.entries(route.js_paths);
-    for (const [path,sources] of paths) addReference(route,path,sources);
-    if (!paths.length && !isObservedRoute(route)) addReference(route,route.path,route.sources);
-  }
-  for (const [session,map] of captures) {
-    for (const route of map.routes) {
-      if (isObservedRoute(route)) addHttp(route.method,route.path);
-      else addReference(route,route.path,route.sources,session);
-    }
-  }
-  return [...references.values()].filter(route => {
-    if (route.method) return !observed.has(key(route.method,route.path));
-    if (observedPaths.has(route.path)) return false;
-    if (!route.hasReview && linkedFragments.has(route.path) && route.sources.every(source => source === "STRING")) return false;
-    return !knownPaths.has(route.path) || route.sources.some(source => source !== "STRING");
-  });
-}
-
     refreshQueued = true;
     return;
   }
@@ -2005,6 +2328,8 @@ function jsOnlyRoutes(archived, captures) {
     if (generation !== projectGeneration || siteId !== sid) return;
     const previousRoute = selectedRoute();
     const retained = captures.filter(([,data]) => data);
+    if (!localStorage.getItem(routeSourceStorageKey()) && (archived?.linked_fragments?.length ||
+        retained.some(([,data]) => data.linked_fragments?.length))) setRouteSource("all");
     sessionData = combineMaps(archived || {routes:[]},retained);
     const stringAssets = sessionData.assets.filter(row => row.status === "OK" && (!row.archived || row.indexed));
     const index = stringAssets.map(row => row.id).sort().join();
@@ -2070,8 +2395,6 @@ for (const [dialog,cancel] of [[createProjectDialog,"project-create-cancel"],
 }
 
 el("projects").addEventListener("change",() => {
-    if (!localStorage.getItem(routeSourceStorageKey()) && (archived?.linked_fragments?.length ||
-        retained.some(([,data]) => data.linked_fragments?.length))) setRouteSource("all");
   el("project-feedback").textContent = "";
   chooseProject(el("projects").value);
 });
@@ -2300,6 +2623,15 @@ el("occurrences-more").addEventListener("click", () => {
 });
 el("privacy-scan").addEventListener("click",() => void scanPrivacy());
 el("privacy-install").addEventListener("click",() => void installBetterleaks());
+el("privacy-status-toggle").addEventListener("click",event => {
+  const status = el("privacy-status");
+  status.hidden = !status.hidden;
+  event.currentTarget.setAttribute("aria-expanded",String(!status.hidden));
+});
+el("privacy-query").addEventListener("input",() => {
+  clearTimeout(privacySearchTimer);
+  privacySearchTimer = setTimeout(() => pagePrivacy(0),140);
+});
 el("privacy-scope").addEventListener("change",() => pagePrivacy(0));
 el("privacy-prev").addEventListener("click",() => pagePrivacy(Math.max(0,privacyState.offset - pageSize)));
 el("privacy-next").addEventListener("click",() => pagePrivacy(privacyState.offset + pageSize));
@@ -2343,6 +2675,7 @@ function bindSplitDivider(id, storageKey) {
 }
 bindSplitDivider("route-divider","chrome-map-route-width");
 bindSplitDivider("js-divider","chrome-map-js-width");
+bindSplitDivider("privacy-divider","chrome-map-privacy-width");
 mountExchange(el("exchange"),"");
 mountExchange(el("js-exchange"),"js-");
 mountExchange(el("privacy-exchange"),"privacy-");
@@ -2350,8 +2683,17 @@ const setRouteDetailTab = bindInspectorTabs("route-detail-tabs");
 const setJsDetailTab = bindInspectorTabs("js-detail-tabs");
 const routeMessages = bindExchangeModes("route-http-modes","exchange");
 const jsMessages = bindExchangeModes("js-http-modes","js-exchange");
-void refresh();
-setInterval(refresh,2000);
+for (const toggle of document.querySelectorAll("[data-pretty-toggle]")) {
+  toggle.addEventListener("click",() => {
+    prettyPrint = !prettyPrint;
+    for (const button of document.querySelectorAll("[data-pretty-toggle]")) {
+      button.setAttribute("aria-pressed",String(prettyPrint));
+    }
+    if (currentView === "scripts" && jsLoaded) showJsExchange(jsLoaded.record,jsLoaded.captured,jsLoaded.focus);
+    else if (isRouteView() && latestDetail) renderExchange(latestDetail);
+  });
+}
+const privacyMessages = bindExchangeModes("privacy-http-modes","privacy-exchange");
 el("reanalyze-js").addEventListener("click", async () => {
   const site = siteId;
   if (!site) return;
@@ -2372,3 +2714,5 @@ el("reanalyze-js").addEventListener("click", async () => {
     if (site !== siteId) status.textContent = "";
   }
 });
+void refresh();
+setInterval(refresh,2000);

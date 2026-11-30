@@ -84,6 +84,7 @@
               <button type="button" data-message-mode="request" aria-pressed="false">요청</button>
               <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
               <button type="button" data-message-mode="compare" aria-pressed="true">나란히</button>
+              <button type="button" data-pretty-toggle aria-pressed="false">들여쓰기</button>
             </div>
             <p id="exchange-empty" role="status" hidden></p>
             <div id="exchange" class="exchange" role="region" aria-label="HTTP 요청·응답"></div>
@@ -150,6 +151,7 @@
               <button type="button" data-message-mode="request" aria-pressed="false">요청</button>
               <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
               <button type="button" data-message-mode="compare" aria-pressed="true">나란히</button>
+              <button type="button" data-pretty-toggle aria-pressed="false">들여쓰기</button>
             </div>
             <p id="js-location" hidden></p>
             <p id="js-position-message" class="exchange-meta" hidden></p>
@@ -211,37 +213,64 @@
       </div>
       <button id="graph-detail-restore" type="button" hidden></button>
     </section>
-    <section id="privacy" class="card" hidden>
-      <div class="panel-heading"><h2>개인정보·민감정보 후보</h2></div>
-      <div class="filters">
-        <button id="privacy-scan" type="button">저장 기록 분석</button>
-        <select id="privacy-scope" aria-label="발견 위치">
-          <option value="">모든 위치</option>
-          <option value="request">요청</option>
-          <option value="response">응답</option>
-          <option value="script">JS 원문</option>
-        </select>
-        <span id="privacy-secret-status" role="status"></span>
-        <button id="privacy-install" type="button" hidden>Betterleaks 설치</button>
-      </div>
+    <section id="privacy" hidden>
+      <header class="privacy-toolbar">
+        <h2>민감정보</h2>
+        <div class="detail-controls">
+          <select id="privacy-scope" aria-label="발견 위치">
+            <option value="">모든 위치</option>
+            <option value="request">요청</option>
+            <option value="response">응답</option>
+            <option value="script">JS</option>
+          </select>
+          <button id="privacy-status-toggle" type="button" aria-controls="privacy-status" aria-expanded="false">분석 상태</button>
+          <button id="privacy-install" type="button" hidden>Betterleaks 설치</button>
+          <button id="privacy-scan" type="button">저장 기록 분석</button>
+        </div>
+      </header>
       <p id="privacy-install-result" role="status" hidden></p>
       <p id="privacy-progress" role="status"></p>
-      <p id="privacy-coverage"></p>
-      <div id="privacy-categories" class="filters" role="group" aria-label="유형별 탐지 후보"></div>
-      <div id="privacy-results" class="scroll" aria-label="탐지 후보"></div>
-      <div class="detail-controls privacy-pages">
-        <button id="privacy-prev" type="button" disabled>이전</button>
-        <button id="privacy-next" type="button" disabled>다음</button>
+      <div id="privacy-status" hidden>
+        <p id="privacy-coverage"></p>
+        <p id="privacy-secret-status" role="status"></p>
       </div>
-      <section id="privacy-detail" class="http-pane" hidden>
-        <div class="filters">
-          <h3>원문</h3>
-          <select id="privacy-record" aria-label="원문 기록"></select>
-        </div>
-        <p id="privacy-position"></p>
-        <pre id="privacy-evidence" aria-label="발견 위치 원문" hidden></pre>
-        <div id="privacy-exchange" class="exchange"></div>
-      </section>
+      <div id="privacy-categories" class="filters" role="group" aria-label="유형별 탐지 후보"></div>
+      <div id="privacy-workspace" class="split">
+        <section id="privacy-list" class="card">
+          <header class="privacy-list-head">
+            <h3>결과</h3>
+            <input id="privacy-query" type="search" placeholder="값 또는 경로 검색" aria-label="값 또는 경로 검색" maxlength="512">
+          </header>
+          <div id="privacy-results" aria-label="탐지 후보"></div>
+          <div class="detail-controls privacy-pages">
+            <button id="privacy-prev" type="button" disabled>이전</button>
+            <button id="privacy-next" type="button" disabled>다음</button>
+          </div>
+        </section>
+        <div id="privacy-divider" class="split-divider" role="separator" aria-label="민감정보 결과 너비" aria-orientation="vertical" aria-controls="privacy-list privacy-inspector" aria-valuemin="24" aria-valuemax="65" aria-valuenow="40" tabindex="0"></div>
+        <section id="privacy-inspector" class="card http-pane" aria-label="선택한 결과의 원문">
+          <p id="privacy-placeholder">결과를 선택하면 원문을 볼 수 있습니다.</p>
+          <div id="privacy-detail" hidden>
+            <header class="privacy-detail-head">
+              <div class="privacy-source-title"><span class="method-badge" id="privacy-method" hidden></span><h3 id="privacy-title"></h3><p id="privacy-position"></p></div>
+              <select id="privacy-record" aria-label="원문 기록"></select>
+            </header>
+            <div class="privacy-detail-body">
+              <div id="privacy-http-modes" class="detail-controls" role="group" aria-label="민감정보 HTTP 원문 표시 방식" hidden>
+                <button type="button" data-message-mode="request" aria-pressed="false">요청</button>
+                <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
+                <button type="button" data-message-mode="compare" aria-pressed="true">나란히</button>
+              </div>
+              <pre id="privacy-evidence" aria-label="발견 위치 원문" hidden></pre>
+              <div id="privacy-exchange" class="exchange" hidden></div>
+              <details id="privacy-detection">
+                <summary>탐지 근거</summary>
+                <p id="privacy-detection-info"></p>
+              </details>
+            </div>
+          </div>
+        </section>
+      </div>
     </section>
     <section class="card" id="source-preview" hidden>
       <div class="panel-heading">

@@ -6,6 +6,50 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_PORT = 8888
+TWO_PART_PUBLIC_SUFFIXES = frozenset({
+    "co.kr", "or.kr", "ne.kr", "re.kr", "pe.kr", "go.kr", "ac.kr", "hs.kr", "ms.kr", "es.kr", "sc.kr", "kg.kr",
+    "seoul.kr", "busan.kr", "daegu.kr", "incheon.kr", "gwangju.kr", "daejeon.kr", "ulsan.kr", "gyeonggi.kr",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "ad.jp", "ed.jp", "go.jp", "gr.jp", "lg.jp",
+    "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "com.tw", "org.tw", "net.tw", "com.hk", "org.hk", "net.hk",
+    "com.br", "net.br", "org.br", "co.nz", "net.nz", "org.nz",
+    "co.in", "net.in", "org.in", "com.sg", "co.id", "co.th", "com.vn", "com.my", "com.ph", "com.tr", "co.za",
+})
+
+
+def site_domain(hostname):
+    host = (hostname or "").strip(".").lower()
+    if not host or "." not in host:
+        return None
+    if host.startswith("[") and host.endswith("]"):
+        return None
+    try:
+        ip_address(host)
+        return None
+    except ValueError:
+        pass
+    parts = host.split(".")
+    if any(not part for part in parts) or len(parts) < 2:
+        return None
+    tail = ".".join(parts[-2:])
+    if tail in TWO_PART_PUBLIC_SUFFIXES:
+        return ".".join(parts[-3:]) if len(parts) >= 3 else None
+    return tail
+
+
+def in_capture_scope(target_origin, scope, scope_mode="origin"):
+    if target_origin == scope:
+        return True
+    if scope_mode != "subdomains":
+        return False
+    target = urlsplit(target_origin)
+    base = urlsplit(scope)
+    if target.scheme != base.scheme:
+        return False
+    base_domain = site_domain(base.hostname)
+    return bool(base_domain and site_domain(target.hostname) == base_domain)
 
 
 def loopback(address):

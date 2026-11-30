@@ -1,6 +1,7 @@
 """로컬 Chrome 캡처 세션의 메모리 보관 및 조회."""
 
 import hmac
+import json
 import os
 import re
 import sqlite3
@@ -23,8 +24,8 @@ from starlette.concurrency import run_in_threadpool
 
 from . import betterleaks
 from .chrome_analysis import (
-    analyze_asset, catalog, find_references, linked_references, observed_route_path, parse_asset, record_summary, request_fields,
-    resource_type, script_key, source_map_for,
+    analyze_asset, analyze_html_document, catalog, find_references, is_html_document, linked_references,
+    observed_route_path, parse_asset, record_summary, request_fields, resource_type, script_key, source_map_for,
 )
 from .chrome_projects import DATABASE_NAME, PROJECTS_DIR, ChromeProjects
 from .chrome_store import DEFAULT_PROJECT, ReviewConflict, archive_route, archive_site_id, location_file
@@ -32,16 +33,16 @@ from .betterleaks import discover as discover_secret_scanner
 from .http_privacy import ENTITIES, RULE_VERSION, SECTIONS, analyze_record, analyze_secrets, fingerprint_findings
 from .js_parser import parser, sha
 from .launcher_config import options_path, save_browser_token
-from .settings import loopback, origin
+from .settings import in_capture_scope, loopback, origin
 
 CAPTURE_PREFIX = "/api/v1/chrome/capture/"
 VIEW_PREFIX = "/api/v1/chrome/sessions"
 SAVED_PREFIX = "/api/v1/chrome/sites"
 PROJECTS = "/api/v1/chrome/projects"
 SETTINGS = "/api/v1/chrome/settings"
-MAX_RECORDS = 300
-MAX_SESSION_BYTES = 32 * 1024 * 1024
-MAX_UPLOAD = 4 * 1024 * 1024
+MAX_RECORDS = 1500
+MAX_SESSION_BYTES = 128 * 1024 * 1024
+MAX_UPLOAD = 8 * 1024 * 1024
 SESSION_TTL = 3600
 PAGE_SIZE = 80
 PRIVACY_BATCH = 12
@@ -53,6 +54,7 @@ class Start(BaseModel):
     project: str = Field(default=DEFAULT_PROJECT, max_length=32)
     resume: bool | Literal["auto"] = False
     resume_session: UUID | None = None
+    scope_mode: Literal["origin", "subdomains"] = "origin"
 
 
 class ProjectInput(BaseModel):
@@ -65,7 +67,7 @@ class BrowserKeyInput(BaseModel):
 
 class Body(BaseModel):
     state: Literal["none", "available", "unavailable", "truncated", "binary", "interrupted"]
-    text: str | None = Field(default=None, max_length=512 * 1024)
+    text: str | None = Field(default=None, max_length=4 * 1024 * 1024)
 
 
 class Frame(BaseModel):
@@ -115,6 +117,13 @@ class PrivacyScan(BaseModel):
     after: int | None = Field(default=None, ge=-(2**53 - 1), le=2**53 - 1)
 
 
+class PrivacySearch(BaseModel):
+    query: str = Field(max_length=512)
+    entity: str = Field(default="", max_length=800)
+    scope: Literal["", "request", "response", "script"] = ""
+    offset: int = Field(default=0, ge=0, le=2**53 - 1)
+
+
 class Review(BaseModel):
     state: Literal["UNREVIEWED", "NEEDS_REVIEW", "REVIEWED"]
     note: str = Field(max_length=2000)
@@ -149,13 +158,6 @@ def resolve_initiator(frame, at, rows):
     return {"asset": str(script.id), "original": original}
 
 
-@dataclass
-class Capture:
-    id: UUID
-    scope: str
-    owner: str
-    project: str = DEFAULT_PROJECT
-    touched: float = field(default_factory=monotonic)
 def archived_bundle_references(project, site, live):
     updates = {}
     skipped = 0
@@ -199,6 +201,79 @@ def archived_bundle_references(project, site, live):
     return updates, skipped
 
 
+def reanalyze_saved_site(project, site, live):
+    meta = project.site_meta(site)
+    if meta is None:
+        return 0
+    site_origin, project_id = meta["origin"], meta["project"]
+    all_references = []
+    parsed_cache = {}
+    script_updates = {}
+    reanalyzed = 0
+    for capture in project.bundle_captures(site):
+        if capture in live:
+            continue
+        scripts = {}
+        for row in project.reanalyze_inputs(site, capture):
+            asset = row["asset"]
+            if asset not in scripts:
+                scripts[asset] = (row["url"], set(), row["source"])
+            if row["document"]:
+                scripts[asset][1].add(urlsplit(row["document"])._replace(query="", fragment="").geturl())
+        if not scripts:
+            continue
+        maps = defaultdict(dict)
+        for item in project.bundle_maps(site, capture):
+            if urlsplit(item["url"]).path.lower().endswith(".map"):
+                body = SimpleNamespace(**item["response_body"])
+                maps[item["url"]][body.text] = SimpleNamespace(response_body=body)
+        for asset, (url, documents, source) in scripts.items():
+            script = SimpleNamespace(id=asset, url=url, response_body=SimpleNamespace(text=source))
+            source_map, map_state = source_map_for(script, maps)
+            key = (sha(source), sha(str(source_map)) if source_map else None)
+            if key not in parsed_cache:
+                parsed_cache[key] = parse_asset(source, source_map)
+            parsed = parsed_cache[key]
+            if parsed.get("status") != "OK":
+                continue
+            analyzed = analyze_asset(script, documents or {site_origin}, parsed)
+            analyzed["map_status"] = map_state
+            script_updates[asset] = analyzed
+            all_references.extend(analyzed.get("references", []))
+            reanalyzed += 1
+    for row in project.html_records(site):
+        if row["capture"] in live:
+            continue
+        msg = json.loads(row["message"])
+        doc = SimpleNamespace(
+            id=row["id"], url=msg["url"], resource=msg.get("resource", "Document"),
+            media=msg.get("media", "text/html"), response_body=SimpleNamespace(**msg["response_body"]),
+        )
+        html_refs = analyze_html_document(doc)
+        if html_refs:
+            all_references.extend(html_refs)
+            reanalyzed += 1
+    if script_updates:
+        project.update_script_analyses(site, script_updates)
+    target_origins = {site_origin}
+    target_origins.update(
+        ref["origin"] for ref in all_references
+        if ref.get("origin") and in_capture_scope(ref["origin"], site_origin, "subdomains")
+    )
+    for target_origin in sorted(target_origins):
+        routes = catalog([], all_references, target_origin)
+        project.save_analysis(target_origin, all_references, routes, project_id)
+    return reanalyzed
+
+
+@dataclass
+class Capture:
+    id: UUID
+    scope: str
+    owner: str
+    project: str = DEFAULT_PROJECT
+    scope_mode: Literal["origin", "subdomains"] = "origin"
+    touched: float = field(default_factory=monotonic)
     state: str = "active"
     revision: int = 0
     generation: int = 1
@@ -209,7 +284,9 @@ def archived_bundle_references(project, site, live):
     archive_lock: Lock = field(default_factory=Lock)
     records: dict = field(default_factory=dict)
     parsed: dict = field(default_factory=dict)
+    html_parsed: dict = field(default_factory=dict)
     resolved: dict = field(default_factory=dict)
+    linked: dict = field(default_factory=dict)
     analysis: tuple = (-1, None)
     archive_revision: int = -1
     archive_error: bool = False
@@ -217,11 +294,13 @@ def archived_bundle_references(project, site, live):
     deleted: bool = False
     priority: set = field(default_factory=set)
     analysis_version: int = 0
-    linked: dict = field(default_factory=dict)
+
+    def allows(self, candidate_origin):
+        return in_capture_scope(candidate_origin, self.scope, self.scope_mode)
 
     def summary(self):
         return {
-            "id": str(self.id), "origin": self.scope, "state": self.state,
+            "id": str(self.id), "origin": self.scope, "scope_mode": self.scope_mode, "state": self.state,
             "revision": self.revision, "record_count": len(self.records), "omitted": self.omitted,
             "site": archive_site_id(self.scope, self.project), "project": self.project,
             "archive_error": self.archive_error, "analysis_version": self.analysis_version,
@@ -229,11 +308,13 @@ def archived_bundle_references(project, site, live):
             "generation": self.generation,
         }
 
-    def route_index(self, rows, references):
+    def route_index(self, rows, references, scope=None):
+        target_scope = scope or self.scope
+        scoped_rows = [row for row in rows if origin(row.url) == target_scope]
         indexed = {}
-        for entry in catalog(rows, references, self.scope):
+        for entry in catalog(scoped_rows, references, target_scope):
             entry["id"] = sha((entry["method"] or "") + "\n" + entry["path"])
-            entry.update(archive_route(self.scope, entry["path"], entry["method"], self.project))
+            entry.update(archive_route(target_scope, entry["path"], entry["method"], self.project))
             indexed[entry["id"]] = entry
         return indexed
 
@@ -290,7 +371,7 @@ def archived_bundle_references(project, site, live):
             path = observed_route_path(row)
             if path is None:
                 continue
-            route = archive_route(self.scope, path, row.method, self.project)["saved_id"]
+            route = archive_route(origin(row.url), path, row.method, self.project)["saved_id"]
             for frame in row.initiator:
                 script = script_at(versions, frame, row.at)
                 if script and script.response_body.text and script.response_body.state in {"available", "truncated"}:
@@ -322,6 +403,7 @@ def archived_bundle_references(project, site, live):
             assets, references, sensitive, strings = [], [], [], {}
             current_cache = {}
             current_resolved = {}
+            bundle_assets = []
             new, pending = 0, 0
             ordered = sorted(scripts.values(), key=lambda item: item[0].url not in priority)
             for row, documents in ordered:
@@ -329,7 +411,6 @@ def archived_bundle_references(project, site, live):
                 asset = {"id": str(row.id), "url": row.url, "status": body.state}
                 if body.state == "available" and body.text is not None:
                     source_map, map_state = source_map_for(row, maps)
-            bundle_assets = []
                     map_version = sha(str(source_map)) if source_map else None
                     key = (sha(body.text), map_version)
                     if key not in current_cache and key not in self.parsed and budget is not None and new >= budget:
@@ -342,6 +423,9 @@ def archived_bundle_references(project, site, live):
                             else:
                                 new += 1
                                 current_cache[key] = parse_asset(body.text, source_map)
+                        bundle = current_cache[key].get("bundle")
+                        if bundle and (bundle["exports"] or bundle["calls"]):
+                            bundle_assets.append((str(row.id), row.url, documents, bundle))
                         context = (row.id, key, frozenset(documents))
                         if context not in self.resolved:
                             result = analyze_asset(row, documents, current_cache[key])
@@ -349,9 +433,6 @@ def archived_bundle_references(project, site, live):
                             result = self.resolved[context]
                         current_resolved[context] = result
                         asset.update(status=result["status"], map_status=map_state,
-                        bundle = current_cache[key].get("bundle")
-                        if bundle and (bundle["exports"] or bundle["calls"]):
-                            bundle_assets.append((str(row.id), row.url, documents, bundle))
                                      limited=result.get("limited", False))
                         references.extend(result.get("references", []))
                         sensitive.extend(result.get("sensitive", []))
@@ -367,6 +448,23 @@ def archived_bundle_references(project, site, live):
                 assets.append(asset)
             self.parsed = current_cache
             self.resolved = current_resolved
+            current_html = {}
+            for row in rows:
+                if not is_html_document(row):
+                    continue
+                html_key = (row.id, sha(row.response_body.text))
+                if html_key in self.html_parsed:
+                    html_refs = self.html_parsed[html_key]
+                elif budget is not None and new >= budget:
+                    pending += 1
+                    continue
+                else:
+                    new += 1
+                    html_refs = analyze_html_document(row)
+                current_html[html_key] = html_refs
+                references.extend(html_refs)
+            self.html_parsed = current_html
+            references.extend(linked_references(bundle_assets, self.linked))
             existing_strings = [strings.pop(item["value"]) for item in old_strings if item["value"] in strings]
             snapshot = {
                 "assets": assets, "references": references, "sensitive": sensitive,
@@ -374,7 +472,6 @@ def archived_bundle_references(project, site, live):
                 "routes": self.route_index(rows, references), "revision": revision, "pending": pending,
             }
             with self.lock:
-            references.extend(linked_references(bundle_assets, self.linked))
                 self.analysis_version += 1
                 snapshot["version"] = self.analysis_version
                 self.analysis = revision, snapshot
@@ -415,7 +512,17 @@ def router(token, config, *, host, port, token_override=False):
                     project = store.project(session.project)
                     if project is None:
                         return
-                    project.save_analysis(session.scope, snapshot["references"], snapshot["routes"].values(), session.project)
+                    with session.lock:
+                        rows = list(session.records.values())
+                    target_origins = {session.scope}
+                    target_origins.update(origin(row.url) for row in rows)
+                    target_origins.update(
+                        ref["origin"] for ref in snapshot["references"]
+                        if ref.get("origin") and session.allows(ref["origin"])
+                    )
+                    for target_origin in sorted(target_origins):
+                        origin_routes = session.route_index(rows, snapshot["references"], scope=target_origin)
+                        project.save_analysis(target_origin, snapshot["references"], origin_routes.values(), session.project)
                     project.save_scripts(archive_site_id(session.scope, session.project), str(session.id),
                                          session.scripts(), snapshot, session.runtime_links())
                 except (OSError, sqlite3.Error):
@@ -476,7 +583,8 @@ def router(token, config, *, host, port, token_override=False):
             project = store_call(store.project, session.project)
             if project is None:
                 raise HTTPException(404, "Chrome 프로젝트를 찾을 수 없습니다.")
-            stored = store_call(project.observe, session.scope, row, session.project, str(session.id))
+            target_origin = origin(row.url)
+            stored = store_call(project.observe, target_origin, row, session.project, str(session.id))
             if stored is not False:
                 session.records[row.id] = row
                 session.size += size
@@ -653,7 +761,9 @@ def router(token, config, *, host, port, token_override=False):
                 raise HTTPException(404, "Chrome 지도에서 프로젝트를 확인하세요.")
             if item.resume:
                 for session in reversed(sessions.values()):
-                    if (session.project, session.scope, session.owner) != (item.project, scope, owner):
+                    if (session.project, session.scope, session.owner, session.scope_mode) != (
+                        item.project, scope, owner, item.scope_mode
+                    ):
                         continue
                     with session.lock:
                         if session.state in {"detached", "paused"} or (session.state == "active" and session.id == item.resume_session):
@@ -668,7 +778,7 @@ def router(token, config, *, host, port, token_override=False):
                 if not stopped:
                     raise HTTPException(409, "진행 중인 Chrome 세션을 종료하세요.")
                 del sessions[min(stopped, key=lambda s: s.touched).id]
-            session = Capture(uuid4(), scope, owner, item.project)
+            session = Capture(uuid4(), scope, owner, item.project, scope_mode=item.scope_mode)
             sessions[session.id] = session
         return session.summary()
 
@@ -677,16 +787,16 @@ def router(token, config, *, host, port, token_override=False):
         session = existing(sid, owner)
         row, size = await payload(request, Record, MAX_UPLOAD)
         try:
-            in_scope = origin(row.url) == origin(row.document) == session.scope
+            in_scope = session.allows(origin(row.url)) and session.allows(origin(row.document))
         except ValueError:
             in_scope = False
         if not in_scope:
             raise HTTPException(403, "수집 범위 밖 요청입니다.")
-        # 실행 위치는 동일 출처 스크립트만 보관한다.
+        # 실행 위치는 허용 범위 내 스크립트만 보관한다.
         frames = []
         for frame in row.initiator:
             try:
-                if origin(frame.url) == session.scope:
+                if session.allows(origin(frame.url)):
                     frames.append(frame)
             except ValueError:
                 continue
@@ -694,7 +804,7 @@ def router(token, config, *, host, port, token_override=False):
         generation = request.headers.get("x-webmap-capture-generation", "1")
         accepted = await run_in_threadpool(accept, session, row, size, generation,
                                            request.headers.get("x-webmap-browser-key"))
-        if accepted["accepted"] and (row.initiator or resource_type(row) in {"map", "script"}):
+        if accepted["accepted"] and (row.initiator or resource_type(row) in {"map", "script"} or is_html_document(row)):
             schedule(session, background)
         return accepted
 
@@ -727,6 +837,8 @@ def router(token, config, *, host, port, token_override=False):
             "routes": list(analysis["routes"].values()), "assets": analysis["assets"],
             "scripts": session.scripts(),
             "sensitive": analysis["sensitive"],
+            "linked_fragments": sorted({ref["fragment"] for ref in analysis["references"]
+                                        if ref.get("fragment") and ref["origin"] == session.scope}),
         }
 
     @api.get(VIEW_PREFIX + "/{sid}/records/{rid}")
@@ -734,8 +846,6 @@ def router(token, config, *, host, port, token_override=False):
         row = record_for(existing(sid), rid)
         return with_status_phrase(row.model_dump(mode="json") | {"fields": request_fields(row)})
 
-            "linked_fragments": sorted({ref["fragment"] for ref in analysis["references"]
-                                        if ref.get("fragment") and ref["origin"] == session.scope}),
     def with_status_phrase(row):
         try:
             phrase = HTTPStatus(row["status"] or row["wire_status"]).phrase
@@ -864,10 +974,11 @@ def router(token, config, *, host, port, token_override=False):
             live = {str(session.id) for session in sessions.values()
                     if archive_site_id(session.scope, session.project) == site
                     and (session.state in {"active", "paused"} or session.scheduled)}
-        updates, skipped = store_call(archived_bundle_references, project, site, live)
         with analysis_gate:
+            reanalyzed = store_call(reanalyze_saved_site, project, site, live)
+            updates, skipped = store_call(archived_bundle_references, project, site, live)
             count = store_call(project.save_linked_references, site, updates)
-        return {"resolved": count, "skipped": skipped}
+        return {"resolved": count, "skipped": skipped, "reanalyzed": reanalyzed}
 
     def project_for_site(site):
         project = store_call(store.site, site)
@@ -945,12 +1056,19 @@ def router(token, config, *, host, port, token_override=False):
     def saved_privacy(request: Request, site: str, entity: str = Query(default="", max_length=800),
                       scope: Literal["", "request", "response", "script"] = "",
                       offset: int = Query(default=0, ge=0, le=2**53 - 1)):
+        return privacy_page(request, site, entity, scope, offset)
+
+    @api.post(SAVED_PREFIX + "/{site}/privacy/search")
+    def search_privacy(request: Request, site: str, search: PrivacySearch):
+        return privacy_page(request, site, search.entity, search.scope, search.offset, search.query)
+
+    def privacy_page(request, site, entity, scope, offset, query=""):
         entities = set(entity.split(",")) if entity else set()
         if entities.difference(ENTITIES):
             raise HTTPException(422, "지원하는 탐지 유형을 선택하세요.")
         project = project_for_site(site)
         availability, scanner = discover_secret_scanner(managed_scanner)
-        counts, summary, items = store_call(project.privacy_results, site, RULE_VERSION, entities, scope, PAGE_SIZE + 1, offset)
+        counts, summary, items = store_call(project.privacy_results, site, RULE_VERSION, entities, scope, PAGE_SIZE + 1, offset, query)
         secret_counts = store_call(project.secret_coverage, site, scanner.key if scanner else None)
         return {"coverage": counts, "summary": summary, "items": items[:PAGE_SIZE], "more": len(items) > PAGE_SIZE,
                 "entities": ENTITIES, "sections": SECTIONS, "betterleaks": {

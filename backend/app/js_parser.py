@@ -22,11 +22,11 @@ def parser(text, source_map, *, strings=False, position=None, bundle_only=False)
         payload["position"] = position
     try:
         result = subprocess.run(
-            ["node", "--max-old-space-size=192", str(FILE)],
+            ["node", "--max-old-space-size=1536", str(FILE)],
             input=json.dumps(payload),
             encoding="utf-8",
             capture_output=True,
-            timeout=12,
+            timeout=20,
             check=True,
         )
         return json.loads(result.stdout)

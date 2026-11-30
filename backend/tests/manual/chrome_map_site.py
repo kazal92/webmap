@@ -110,8 +110,9 @@ window.savedFilterProof = () => fetch('/api/items/73/filter-proof', {method:'POS
 }]);
 """)
     value = "Qw7Qz1eT45jX8fM6vK9nB2rU5cP3pJ1L"
+    long_url = "https://assets.example.com/" + "x" * 112
     (public / "secret-probe.js").write_text(
-        f'window.probe={{title:"한글🧪",apiKey:"{value}",backupToken:"{value}"}};',
+        f'window.probe={{title:"한글🧪",apiKey:"{value}",backupToken:"{value}",assetUrl:"{long_url}"}};',
         encoding="utf-8",
     )
     api = app / "api" / "items" / "[...path]"

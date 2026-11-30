@@ -24,6 +24,12 @@ button{padding:6px 9px;margin:3px 3px 3px 0}
   <label>프로젝트 <select id="project"></select></label>
 </div>
 <p>수집 출처 <output id="scope">확인 중</output></p>
+<label>수집 범위
+  <select id="scope-mode">
+    <option value="origin">동일 출처만</option>
+    <option value="subdomains">서브도메인 포함</option>
+  </select>
+</label>
 <div class="controls">
   <button id="start" type="button" disabled>캡처 시작</button>
   <button id="pause" type="button" disabled>일시 중지</button>

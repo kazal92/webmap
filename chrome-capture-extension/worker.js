@@ -1,5 +1,5 @@
 const API = "/api/v1/chrome/capture/";
-const BODY_LIMIT = 512 * 1024;
+const BODY_LIMIT = 4 * 1024 * 1024;
 const UPLOAD_BATCH = 32;
 const MAX_PENDING_RESULTS = 96;
 const WIRE_WAIT = 400;
@@ -19,7 +19,7 @@ const statusPorts = new Set();
 function captureStatus() {
   const session = active;
   return {starting, previous, active:session ? {
-    id:session.id, origin:session.scope, server:session.server, project:session.project,
+    id:session.id, origin:session.scope, scope_mode:session.scopeMode, server:session.server, project:session.project,
     saved:session.saved, pending:session.pending.size, dropped:session.dropped + session.omitted,
     closing:session.closing, stopping:session.stopping, error:session.closeError || session.error,
   } : null};
@@ -42,6 +42,46 @@ function localhostServer(value) {
   return port >= 1 && port <= 65535;
 }
 
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  "co.kr", "or.kr", "ne.kr", "re.kr", "pe.kr", "go.kr", "ac.kr", "hs.kr", "ms.kr", "es.kr", "sc.kr", "kg.kr",
+  "seoul.kr", "busan.kr", "daegu.kr", "incheon.kr", "gwangju.kr", "daejeon.kr", "ulsan.kr", "gyeonggi.kr",
+  "co.jp", "ne.jp", "or.jp", "ac.jp", "ad.jp", "ed.jp", "go.jp", "gr.jp", "lg.jp",
+  "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "com.tw", "org.tw", "net.tw", "com.hk", "org.hk", "net.hk",
+  "com.br", "net.br", "org.br", "co.nz", "net.nz", "org.nz",
+  "co.in", "net.in", "org.in", "com.sg", "co.id", "co.th", "com.vn", "com.my", "com.ph", "com.tr", "co.za",
+]);
+
+function siteDomain(hostname) {
+  const host = (hostname || "").replace(/^\.+|\.+$/g, "").toLowerCase();
+  if (!host || !host.includes(".") || (host.startsWith("[") && host.endsWith("]"))) return null;
+  if (/^[0-9.]+$/.test(host)) return null;
+  const parts = host.split(".");
+  if (parts.some(part => !part) || parts.length < 2) return null;
+  const tail = parts.slice(-2).join(".");
+  if (TWO_PART_PUBLIC_SUFFIXES.has(tail)) {
+    return parts.length >= 3 ? parts.slice(-3).join(".") : null;
+  }
+  return tail;
+}
+
+function inCaptureScope(targetOrigin, scope, scopeMode = "origin") {
+  if (!targetOrigin) return false;
+  if (targetOrigin === scope) return true;
+  if (scopeMode !== "subdomains") return false;
+  try {
+    const target = new URL(targetOrigin);
+    const base = new URL(scope);
+    if (target.protocol !== base.protocol) return false;
+    const baseDomain = siteDomain(base.hostname);
+    return Boolean(baseDomain && siteDomain(target.hostname) === baseDomain);
+  } catch {
+    return false;
+  }
+}
+
 function webOrigin(value) {
   try {
     const url = new URL(value);
@@ -62,11 +102,11 @@ function headers(entries = {}) {
     [key, String(value).slice(0, 8192)]));
 }
 
-function frames(initiator, scope) {
+function frames(initiator, scope, scopeMode = "origin") {
   const found = [];
   for (let stack = initiator?.stack; stack && found.length < 16; stack = stack.parent) {
     for (const frame of stack.callFrames || []) {
-      if (webOrigin(frame.url) === scope && frame.url.length <= 4096) {
+      if (inCaptureScope(webOrigin(frame.url), scope, scopeMode) && frame.url.length <= 4096) {
         found.push({
           url:frame.url, function:frame.functionName.slice(0, 256),
           line:frame.lineNumber + 1, column:frame.columnNumber + 1,
@@ -314,10 +354,11 @@ async function start(message) {
   if (!scope || scope !== message.origin || scope === message.server || active || starting) {
     throw new Error("표시된 수집 출처와 일치하는 웹 탭을 선택하세요.");
   }
+  const scopeMode = message.scope_mode === "subdomains" ? "subdomains" : "origin";
   starting = true;
   publishStatus();
   const session = {
-    ...connection, tab:message.tab, scope,
+    ...connection, tab:message.tab, scope, scopeMode,
     project:message.project,
     requests:new Map(), wire:new Map(), pending:new Set(), dropped:0, saved:0, omitted:0,
   };
@@ -325,8 +366,9 @@ async function start(message) {
     const {resumeSession} = await chrome.storage.local.get("resumeSession");
     const resumeId = resumeSession?.server === session.server ? resumeSession.id : null;
     const created = await send(session, "start", {origin:scope, project:session.project,
-      resume:"auto", resume_session:resumeId});
+      scope_mode:scopeMode, resume:"auto", resume_session:resumeId});
     session.id = created.id;
+    session.scopeMode = created.scope_mode || scopeMode;
     session.generation = created.generation;
     session.saved = created.record_count;
     session.omitted = created.omitted;
@@ -381,18 +423,19 @@ function requestStarted(session, data) {
   const {request} = data;
   const mainDocument = data.type === "Document" && data.frameId === session.main;
   const key = webOrigin(request.url);
-  if (mainDocument && key !== session.scope) {
+  if (mainDocument && !inCaptureScope(key, session.scope, session.scopeMode)) {
     void stop("outside_scope").catch(() => {});
     return;
   }
   const document = mainDocument ? request.url : data.documentURL;
   const hop = {};
   if (trace && !trace.discard) trace.hops.push(hop);
-  if (key !== session.scope || webOrigin(document) !== session.scope ||
+  if (!inCaptureScope(key, session.scope, session.scopeMode) ||
+      !inCaptureScope(webOrigin(document), session.scope, session.scopeMode) ||
       request.url.length > 4096 || document.length > 4096) return;
   const path = new URL(request.url).pathname;
   if (SKIP_TYPES.has(data.type) || SKIP_PATH.test(path)) return;
-  if (session.requests.size >= 300) {
+  if (session.requests.size >= 1500) {
     session.dropped++;
     publishStatus();
     return;
@@ -400,7 +443,7 @@ function requestStarted(session, data) {
   const row = {
     id:crypto.randomUUID(), url:request.url, document, method:request.method,
     at:data.wallTime * 1000, resource:data.type || "Other",
-    request_headers:headers(request.headers), initiator:frames(data.initiator, session.scope),
+    request_headers:headers(request.headers), initiator:frames(data.initiator, session.scope, session.scopeMode),
     response_headers:{}, media:"", status:null, cached:false, failed:false,
   };
   let requestBody = Promise.resolve(missing("none"));
@@ -419,7 +462,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!session || session.closing || source.tabId !== session.tab) return;
   if (method === "Page.frameNavigated" && !params.frame.parentId) {
     session.main = params.frame.id;
-    if (webOrigin(params.frame.url) !== session.scope) void stop("outside_scope").catch(() => {});
+    if (!inCaptureScope(webOrigin(params.frame.url), session.scope, session.scopeMode)) void stop("outside_scope").catch(() => {});
   }
   if (method === "Network.requestWillBeSent") return requestStarted(session, params);
   for (const [side,{event}] of Object.entries(WIRE_LANES)) {

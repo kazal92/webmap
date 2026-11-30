@@ -120,3 +120,23 @@ test("buffers 33 results completed in one event burst", async () => {
   assert.equal(h.records().length,33);
   assert.equal(h.sent.at(-1).data.dropped,0);
 });
+
+test("captures sibling subdomains only when scopeMode is subdomains", async () => {
+  const ctx = vm.createContext({
+    URL, TextEncoder, TextDecoder, AbortSignal, crypto, setTimeout, clearTimeout,
+    fetch: async () => ({ok: true, json: async () => ({accepted: true, record_count: 1, omitted: 0, state: "user"})}),
+    chrome: {
+      debugger: {
+        onEvent: {addListener() {}}, onDetach: {addListener() {}},
+        sendCommand: async () => ({body: "", base64Encoded: false}), detach: async () => {},
+      },
+      runtime: {onMessage: {addListener() {}}, onConnect: {addListener() {}}},
+    },
+  });
+  vm.runInContext(worker, ctx);
+  assert.equal(vm.runInContext('inCaptureScope("https://smartfarmagent.urbangreenfarm.co.kr", "https://urbangreenfarm.co.kr", "origin")', ctx), false);
+  assert.equal(vm.runInContext('inCaptureScope("https://smartfarmagent.urbangreenfarm.co.kr", "https://urbangreenfarm.co.kr", "subdomains")', ctx), true);
+  assert.equal(vm.runInContext('inCaptureScope("https://api.example.com", "https://app.example.com", "subdomains")', ctx), true);
+  assert.equal(vm.runInContext('inCaptureScope("https://other.co.kr", "https://urbangreenfarm.co.kr", "subdomains")', ctx), false);
+  assert.equal(vm.runInContext('inCaptureScope("http://smartfarmagent.urbangreenfarm.co.kr", "https://urbangreenfarm.co.kr", "subdomains")', ctx), false);
+});

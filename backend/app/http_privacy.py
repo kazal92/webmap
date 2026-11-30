@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib.metadata import version
 from urllib.parse import unquote_plus
 
 import phonenumbers
@@ -70,6 +71,11 @@ CONTEXT = {
     "IP_ADDRESS": {"ip", "아이피"},
 }
 IDENTIFIERS = {"id", "order", "sku", "identifier", "주문번호"}
+
+
+@lru_cache(maxsize=1)
+def presidio_engine():
+    return "Presidio " + version("presidio-analyzer")
 
 
 @lru_cache(maxsize=1)
@@ -200,7 +206,7 @@ def analyze_values(values, section, *, source=None, units=STRING_UNIT):
                 start, end = boundaries[start], boundaries[end]
             finding = {
                 "entity": entity, "path": path, "section": section, "start": offset + start,
-                "end": offset + end, "priority": priority(entity, path, result.score),
+                "end": offset + end, "priority": priority(entity, path, result.score), "engine": presidio_engine(),
             }
             if source is not None:
                 finding["source"] = source
@@ -290,6 +296,7 @@ def scan_body(body, media, section):
         for kind, _, start, end in sensitive_spans(text):
             findings.append({
                 "entity": kind, "section": "script", "path": (), "start": start, "end": end, "priority": "normal",
+                "engine": "WebMap",
             })
         locate_script_findings(text, findings)
     return coverage, findings
@@ -324,7 +331,7 @@ def analyze_record(message, *, script=False, cache=None):
     return coverage, findings
 
 
-def finding_fingerprint(message, finding):
+def matched_value(message, finding):
     section = finding["section"]
     if "source" in finding:
         raw = (message.get(finding["source"]) or {}).get(finding["path"][0])
@@ -334,8 +341,13 @@ def finding_fingerprint(message, finding):
         raw = message["request_body" if section == "request_body" else "response_body"].get("text")
     start, end = finding["start"], finding["end"]
     if isinstance(raw, str) and 0 <= start < end <= len(raw):
-        return sha(json.dumps(raw[start:end]))
+        return raw[start:end]
     return None
+
+
+def finding_fingerprint(message, finding):
+    value = matched_value(message, finding)
+    return sha(json.dumps(value)) if value is not None else None
 
 
 def fingerprint_findings(message, findings):

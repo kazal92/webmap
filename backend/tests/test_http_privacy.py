@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from app import betterleaks, chrome_capture, http_privacy
 from app.chrome_store import ChromeStore, archive_site_id
-from app.http_privacy import EMAIL, PHONE, RULE_VERSION, analyze_record, analyze_response, analyze_secrets, analyzer
+from app.http_privacy import EMAIL, PHONE, RULE_VERSION, analyze_record, analyze_response, analyze_secrets, analyzer, matched_value
 from app.js_parser import sha
 from app.main import create_app
 
@@ -154,7 +154,9 @@ def test_request_query_headers_and_js_map_exact_original_positions():
     values = []
     for hit in findings:
         raw = message[hit["source"]][hit["path"][0]] if "source" in hit else arrays[hit["section"]]
-        values.append((hit["section"], raw[hit["start"]:hit["end"]]))
+        value = raw[hit["start"]:hit["end"]]
+        assert matched_value(message, hit) == value
+        values.append((hit["section"], value))
     assert values == [
         ("request_query", "%ED%95%9C%40example.test"),
         ("request_query", "other%40example.test"),
@@ -195,7 +197,9 @@ def test_capture_migration_for_js_without_http(tmp_path):
     migrated.save_privacy(site, RULE_VERSION, [(record, coverage, findings)])
     _, summary, result = migrated.privacy_results(site, RULE_VERSION, {EMAIL}, "script", 10, 0)
     assert summary == {EMAIL: 1}
-    assert result[0]["findings"][0]["evidence"][0]["script_only"] and result[0]["findings"][0]["line"] == 1
+    finding = result[0]["findings"][0]
+    assert finding["evidence"][0]["script_only"] and finding["line"] == 1
+    assert finding["matched"] == "legacy@example.test"
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -251,13 +255,17 @@ def test_saved_scan_is_incremental_scoped_and_survives_restart(tmp_path, monkeyp
         assert (scan["processed"], scan["more"]) == (12, True)
         partial = store(web, session, '{"mail":"partial@example.test"', state="truncated", at=3)
         assert web.post(url, json={"through": scan["through"]}, headers=action).json()["processed"] == 1
-        data = web.get(url).raise_for_status().json()
+        response = web.get(url).raise_for_status()
+        assert response.headers["Cache-Control"] == "no-store"
+        data = response.json()
         assert data["coverage"] == {"request_body": {"none": 13}, "pending": 1,
                                     "response_body": {"complete": 12, "unavailable": 1}}
         assert data["summary"] == {EMAIL: 1}
         assert [hit["evidence"][0]["record"] for hit in data["items"][0]["findings"]] == [found]
         assert data["items"][0]["method"] == "GET"
-        assert "buyer@example.test" not in str(data)
+        assert data["items"][0]["findings"][0]["matched"] == "buyer@example.test"
+        assert data["items"][0]["findings"][0]["evidence"][0]["engine"].startswith("Presidio ")
+        assert valid not in str(data)
         assert web.get(base + "/records/" + found).json()["response_body"]["text"] == valid
         assert web.get(other).json()["coverage"] == {"pending": 1}
 
@@ -366,6 +374,7 @@ def test_privacy_groups_reuse_identical_inputs_and_preserve_occurrences(tmp_path
         assert len(js["findings"][0]["evidence"]) == 2
         assert len(http["findings"]) == 4
         email = next(hit for hit in http["findings"] if len(hit["evidence"]) == 13 and hit["path"][-1] == "email")
+        assert email["matched"] == "buyer@example.test" and js["findings"][0]["matched"] == "script@example.test"
         assert {item["record"] for item in email["evidence"]} == {row["id"] for row in duplicates}
         for item in email["evidence"]:
             original = web.get(base + "/records/" + item["record"]).raise_for_status().json()
@@ -373,6 +382,13 @@ def test_privacy_groups_reuse_identical_inputs_and_preserve_occurrences(tmp_path
         filtered = web.get(url, params={"entity": "IP_ADDRESS", "scope": "response"}).raise_for_status().json()
         assert filtered["summary"] == {EMAIL: 3, "IP_ADDRESS": 1}
         assert [hit["entity"] for hit in filtered["items"][0]["findings"]] == ["IP_ADDRESS"]
+        matched = web.post(url + "/search", headers=action, json={"query": " BUYER@EXAMPLE.TEST "}).raise_for_status().json()
+        assert matched["summary"] == {EMAIL: 2}
+        assert all(hit["matched"] == "buyer@example.test" for hit in matched["items"][0]["findings"])
+        concrete = web.post(url + "/search", headers=action, json={"query": "/items/43"}).raise_for_status().json()
+        assert [hit["matched"] for hit in concrete["items"][0]["findings"]] == ["other@example.test"]
+        exhausted = web.post(url + "/search", headers=action, json={"query": "/items/43", "offset": 1}).raise_for_status().json()
+        assert exhausted["summary"] == {EMAIL: 1} and exhausted["items"] == []
 
     with client() as web:
         upload(web, start(web), "/api/items/42", same, 18)

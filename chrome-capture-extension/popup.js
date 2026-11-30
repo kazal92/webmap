@@ -25,20 +25,23 @@ function configured() {
 }
 
 function pausedCapture() {
+  const mode = el("scope-mode").value;
   return configured() ? connection.paused.find(item =>
-    item.project === el("project").value && item.origin === origin) : null;
+    item.project === el("project").value && item.origin === origin && (item.scope_mode || "origin") === mode) : null;
 }
 
 function render() {
   const {active, previous, starting} = current;
   const connected = configured();
   const project = el("project").value;
+  if (active?.scope_mode) el("scope-mode").value = active.scope_mode;
   const paused = pausedCapture();
   const locked = Boolean(active || starting || busy);
   el("server").disabled = el("key").disabled = el("connect").disabled = locked;
   el("connect").textContent = busy === "connect" ? "연결 확인 중…" : "연결";
   el("project-controls").hidden = !connected;
   el("project").disabled = locked || !project;
+  el("scope-mode").disabled = locked;
   el("scope").textContent = active?.origin || origin || "HTTP 웹 탭을 선택하세요.";
   el("start").textContent = paused ? "캡처 재개" : "캡처 시작";
   el("start").disabled = !connected || !project || !origin || origin === connection.server || locked;
@@ -137,11 +140,17 @@ async function perform(action, request) {
 
 el("connect").onclick = connect;
 el("start").onclick = () => perform("start", {
-  type:"start", tab:tab?.id, origin, project:el("project").value, server:connection?.server,
+  type:"start", tab:tab?.id, origin, project:el("project").value,
+  server:connection?.server, scope_mode:el("scope-mode").value,
 });
 el("pause").onclick = () => perform("pause", {type:"pause"});
 el("stop").onclick = () => perform("stop", current.active ? {type:"stop"} :
   {type:"end-paused", server:connection?.server, id:pausedCapture()?.id});
+el("scope-mode").onchange = () => {
+  captureError = "";
+  void chrome.storage.local.set({scopeMode:el("scope-mode").value});
+  render();
+};
 el("project").onchange = () => {
   captureError = "";
   void chrome.storage.local.set({project:el("project").value});
@@ -165,8 +174,12 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 
 async function initialize() {
   [tab] = await chrome.tabs.query({active:true,currentWindow:true});
-  const [{server}, stored] = await Promise.all([chrome.storage.local.get("server"), chrome.storage.session.get("connection")]);
+  const [{server, scopeMode}, stored] = await Promise.all([
+    chrome.storage.local.get(["server", "scopeMode"]),
+    chrome.storage.session.get("connection"),
+  ]);
   if (server) el("server").value = server;
+  if (scopeMode === "subdomains") el("scope-mode").value = scopeMode;
   await refresh();
   watchStatus();
   if (stored.connection && stored.connection.server === server) {

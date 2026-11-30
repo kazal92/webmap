@@ -145,38 +145,59 @@ async function connect(url) {
         await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-coverage').textContent.includes('미분석')"),"저장된 HTTP 응답 분석 대기");
         await uiClick(dashboard,"#privacy-scan");
       }
-      const resultButton = `[...document.querySelectorAll('#privacy-results button')].find(el=>el.textContent.includes('$.seller.email'))`;
-      await waitFor(() => evaluate(dashboard,"!!(" + resultButton + ")"),"민감정보 응답 후보",400);
+      const resultRow = `[...document.querySelectorAll('#privacy-results .privacy-row')].find(el=>el.textContent.includes('$.seller.email'))`;
+      await waitFor(() => evaluate(dashboard,"!!(" + resultRow + ")"),"민감정보 응답 후보",400);
       assert(await evaluate(dashboard,"document.querySelector('#privacy-results').textContent.includes('$.buyer.email')"));
-      await evaluate(dashboard,"(" + resultButton + ").click()");
+      assert(await evaluate(dashboard,`(${resultRow}).querySelector('.privacy-match').textContent === 'buyer@example.test' &&
+        (${resultRow}).querySelector('.privacy-tool').textContent === 'Presidio' && document.querySelector('#privacy-detail').hidden &&
+        !document.querySelector('#privacy-results').textContent.includes('형식 일치')`));
+      assert(await evaluate(dashboard,"document.querySelector('#privacy-status').hidden && !document.querySelector('#privacy-placeholder').hidden"));
+      await uiClick(dashboard,"#privacy-status-toggle");
+      assert(await evaluate(dashboard,"!document.querySelector('#privacy-status').hidden"));
+      await uiClick(dashboard,"#privacy-status-toggle");
+      await evaluate(dashboard,"window.beforePrivacyScroll=scrollY;(" + resultRow + ").querySelector('button').click()");
       await waitFor(() => evaluate(dashboard,`(() => {
         const mark = document.querySelector('#privacy-response-raw mark');
         return mark?.textContent === 'buyer@example.test' && mark.previousSibling.textContent.endsWith('"seller":{"email":"');
       })()`),"동일 이메일 중 선택한 필드만 원문 강조");
       assert(await evaluate(dashboard,"document.querySelector('#privacy-request-raw').textContent.startsWith('POST /api/items/retention-proof')"));
+      assert(await evaluate(dashboard,`scrollY===window.beforePrivacyScroll &&
+        (${resultRow}).querySelector('button').getAttribute('aria-pressed')==='true' &&
+        (innerWidth<=760 || document.querySelector('#privacy-inspector').getBoundingClientRect().left > document.querySelector('#privacy-list').getBoundingClientRect().right)`));
+      await checkMessageModeOrder(dashboard,"privacy-http-modes");
       const emailCategory = "#privacy-categories [data-entity=EMAIL_ADDRESS]";
       const ipCategory = "#privacy-categories [data-entity=IP_ADDRESS]";
       await uiClick(dashboard,emailCategory);
       await waitFor(() => evaluate(dashboard,`document.querySelector(${JSON.stringify(emailCategory)}).getAttribute("aria-pressed") === "true"
-        && [...document.querySelectorAll('#privacy-results button')].every(el=>el.textContent.startsWith('이메일'))`),"이메일 유형 필터");
+        && [...document.querySelectorAll('#privacy-results .privacy-row')].every(el=>el.dataset.entity==='EMAIL_ADDRESS')`),"이메일 유형 필터");
       await uiClick(dashboard,ipCategory);
       await waitFor(() => evaluate(dashboard,`document.querySelector(${JSON.stringify(ipCategory)}).getAttribute("aria-pressed") === "true"
         && document.querySelector('#privacy-results').textContent.includes('IP 주소')
         && document.querySelector('#privacy-results').textContent.includes('$.seller.email')`),"이메일과 IP 유형 동시 필터");
       await uiClick(dashboard,"#privacy-categories button:first-child");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-categories button:first-child').getAttribute('aria-pressed') === 'true'"),"전체 결과 보기");
+      const typePrivacy = (term) => evaluate(dashboard,`(() => {
+        const input = document.querySelector('#privacy-query');
+        input.value = ${JSON.stringify(term)};
+        input.dispatchEvent(new Event('input'));
+      })()`);
+      await typePrivacy("buyer@example.test");
+      await waitFor(() => evaluate(dashboard,"document.querySelectorAll('#privacy-results .privacy-row').length===2 && [...document.querySelectorAll('.privacy-match code')].every(el=>el.textContent==='buyer@example.test')"),"전체 결과에서 매칭값 검색");
+      await typePrivacy("");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#privacy-results').textContent.includes('10.0.0.5')"),"분석 결과 검색 초기화");
       async function selectFinding(scope, label, markSelector, expected, skipPath = null) {
         await evaluate(dashboard,`(() => {
           const select = document.querySelector('#privacy-scope');
           select.value = ${JSON.stringify(scope)};
           select.dispatchEvent(new Event('change'));
         })()`);
-        const query = `[...document.querySelectorAll('#privacy-results button')].find(
+        const query = `[...document.querySelectorAll('#privacy-results .privacy-row')].find(
           el=>el.textContent.toLowerCase().includes(${JSON.stringify(label.toLowerCase())}) &&
             (${JSON.stringify(skipPath)} === null ||
              !el.closest('.privacy-group').querySelector('h3').textContent.endsWith(${JSON.stringify(skipPath)})))`;
         await waitFor(() => evaluate(dashboard,"!!(" + query + ")"),"민감정보 위치 " + label);
-        await evaluate(dashboard,"(" + query + ").click()");
+        assert.equal(await evaluate(dashboard,"(" + query + ").querySelector('.privacy-match code').textContent"),expected);
+        await evaluate(dashboard,"(" + query + ").querySelector('button').click()");
         await waitFor(() => evaluate(dashboard,`document.querySelector(${JSON.stringify(markSelector)})?.textContent === ${JSON.stringify(expected)}`),
           "정확한 원문 강조 " + label);
       }
@@ -185,27 +206,35 @@ async function connect(url) {
       await selectFinding("response","x-reply-to","#privacy-evidence mark","reply@example.test");
       await selectFinding("response","카드번호","#privacy-response-raw mark","4111111111111111");
       await selectFinding("response","$.debug.backendIp","#privacy-response-raw mark","10.0.0.5");
-      await selectFinding("script","하드코딩된 인증정보 후보","#privacy-response-raw mark",
+      await selectFinding("script","하드코딩된 인증정보 후보","#privacy-evidence mark",
         "SYNTHETIC_PRIVATE_314159","/secret-probe.js");
+      const probes = `[...document.querySelectorAll('#privacy-results .privacy-group')]
+        .find(group=>group.querySelector('h3').textContent.endsWith('/secret-probe.js'))`;
+      const matchDetails = `(${probes})?.querySelector('[data-entity=URL] .privacy-expand')`;
+      await waitFor(() => evaluate(dashboard,`!!(${matchDetails}) && !(${matchDetails}).open`),"긴 매칭값 미리보기");
+      await evaluate(dashboard,`(${matchDetails}).querySelector('summary').click()`);
+      assert.equal(await evaluate(dashboard,`(${matchDetails}).open && (${matchDetails}).querySelector('pre').textContent`),
+        "https://assets.example.com/" + "x".repeat(112));
       const betterleaksReady = await evaluate(dashboard,
         "document.querySelector('#privacy-secret-status').textContent.startsWith('Betterleaks 1.')");
       if (process.env.WEBMAP_TEST_BETTERLEAKS || process.env.WEBMAP_TEST_BETTERLEAKS_INSTALL) assert(betterleaksReady,"Betterleaks 실행 가능");
       if (betterleaksReady) {
-        const probes = `[...document.querySelectorAll('#privacy-results .privacy-group')]
-          .find(group=>group.querySelector('h3').textContent.endsWith('/secret-probe.js'))`;
-        await waitFor(() => evaluate(dashboard,`(${probes})?.querySelectorAll('button').length >= 2`),
+        await waitFor(() => evaluate(dashboard,`(${probes})?.querySelectorAll('[data-entity=SECRET_CANDIDATE]').length === 2`),
           "같은 값의 두 Betterleaks 후보 표시");
-        const expression = `[...(${probes}).querySelectorAll('.row')]
-          .filter(row=>row.textContent.includes('비밀값 후보'))`;
-        assert.equal(await evaluate(dashboard,`(${expression}).length`),2);
+        const expression = `[...(${probes}).querySelectorAll('[data-entity=SECRET_CANDIDATE]')]`;
+        assert(await evaluate(dashboard,`(${expression}).every(row=>row.querySelector('.privacy-tool').textContent==='Betterleaks' &&
+          row.querySelector('.privacy-match code').textContent==='Qw7Qz1eT45jX8fM6vK9nB2rU5cP3pJ1L')`));
         for (const [index, key] of ["apiKey", "backupToken"].entries()) {
           await evaluate(dashboard,`(${expression})[${index}].querySelector('button').click()`);
           await waitFor(() => evaluate(dashboard,`(() => {
-            const mark = document.querySelector('#privacy-response-raw mark');
+            const mark = document.querySelector('#privacy-evidence mark');
             return mark?.textContent === 'Qw7Qz1eT45jX8fM6vK9nB2rU5cP3pJ1L' &&
               mark.previousSibling.textContent.endsWith(${JSON.stringify(key + ':"')});
           })()`),"Betterleaks 원문 위치 " + key);
         }
+        assert(await evaluate(dashboard,"!document.querySelector('#privacy-detection').open"));
+        await uiClick(dashboard,"#privacy-detection summary");
+        assert.match(await evaluate(dashboard,"document.querySelector('#privacy-detection-info').textContent"),/Betterleaks 1\.\S+ · \S+/);
       }
     }
     if (mode === "restore") {
@@ -287,6 +316,15 @@ async function connect(url) {
       await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='/api/items/export' && !document.querySelector('#source-open').disabled"),"재시작 후 트리의 JS 참조 미리보기 강조");
       await uiClick(dashboard,"#source-open");
       await waitFor(() => evaluate(dashboard,"document.querySelector('#js-response-raw mark')?.textContent==='/api/items/export'"),"재시작 후 트리의 JS 참조에서 원문 이동");
+      await uiClick(dashboard,"[data-view=routes]");
+      await selectRouteSource(dashboard,"js");
+      assert(await evaluate(dashboard,`document.querySelector('#route-tree').textContent.includes('POST /api/items/73/filter-proof') &&
+        document.querySelector('#route-tree').textContent.includes('? /api/items/export') &&
+        !document.querySelector('#route-tree').textContent.includes('/api/items/71/filter-proof')`));
+      await selectRoute(dashboard,"POST /api/items/73/filter-proof");
+      await waitFor(() => evaluate(dashboard,`document.querySelector('#evidence-list')?.textContent.includes('/api/items/73/filter-proof') &&
+        !document.querySelector('#evidence-list').textContent.includes('/api/items/71/filter-proof')`),"재시작 후 같은 경로 템플릿의 정확한 JS 근거");
+      await selectRouteSource(dashboard,"all");
       assert.deepEqual(await evaluate(dashboard,"[...document.querySelectorAll('#views button')].map(node=>node.textContent)"),["트리","JS 트리","JS 문자열","그래프","민감정보"]);
       await checkPrivacy(dashboard,false);
       await uiClick(dashboard,"[data-view=strings]");
@@ -316,15 +354,6 @@ async function connect(url) {
       assert(await evaluate(dashboard,"!document.querySelector('#project-delete-dialog').open"));
       assert(!(await read(base + "/api/v1/chrome/projects")).some(project => project.name === "삭제 시험 프로젝트"));
       assert.equal((await read(archive))[0].project,saved[0].project);
-      await uiClick(dashboard,"[data-view=routes]");
-      await selectRouteSource(dashboard,"js");
-      assert(await evaluate(dashboard,`document.querySelector('#route-tree').textContent.includes('POST /api/items/73/filter-proof') &&
-        document.querySelector('#route-tree').textContent.includes('? /api/items/export') &&
-        !document.querySelector('#route-tree').textContent.includes('/api/items/71/filter-proof')`));
-      await selectRoute(dashboard,"POST /api/items/73/filter-proof");
-      await waitFor(() => evaluate(dashboard,`document.querySelector('#evidence-list')?.textContent.includes('/api/items/73/filter-proof') &&
-        !document.querySelector('#evidence-list').textContent.includes('/api/items/71/filter-proof')`),"재시작 후 같은 경로 템플릿의 정확한 JS 근거");
-      await selectRouteSource(dashboard,"all");
       await dashboard("Emulation.setDeviceMetricsOverride",{width:620,height:900,deviceScaleFactor:1,mobile:false});
       assert(await evaluate(dashboard,"['route-divider','js-divider'].every(id=>getComputedStyle(document.getElementById(id)).display==='none')"));
       const captureApi = base + "/api/v1/chrome/capture/";
@@ -620,12 +649,12 @@ async function connect(url) {
     await dragSplit("js-divider",.38);
     await uiClick(dashboard,"[data-view=routes]");
     assert(await evaluate(dashboard,"!document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
-    await selectRouteSource(dashboard,"http");
+    await selectRouteSource(dashboard,"all");
     assert(await evaluate(dashboard,"[...document.querySelectorAll('#route-tree [data-js-only]')].some(node => node.textContent.includes('/api/items/export') && node.querySelector('[data-method=unknown]')?.textContent==='?' && node.querySelector('[data-method=unknown]').title==='메서드 미확인' && node.querySelector('.source-dot')?.title==='문자열 참조')"));
     await selectRoute(dashboard,"? /api/items/export");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#route-title').textContent.includes('/api/items/export') && document.querySelector('#evidence-list').textContent.includes('문자열 참조')"),"JS에서 발견한 경로의 상세 근거");
     assert(await evaluate(dashboard,"document.querySelector('#exchange').hidden && document.querySelector('#exchange-empty').textContent.startsWith('요청 미관찰')"));
-    await selectRouteSource(dashboard,"all");
+    await selectRouteSource(dashboard,"http");
     assert(await evaluate(dashboard,"document.querySelector('#route-detail').hidden && !document.querySelector('#route-tree').textContent.includes('/api/items/export')"));
     await evaluate(dashboard,"window.graphErrors=[];window.addEventListener('error',event=>graphErrors.push(event.error?.stack || event.message));void 0");
     await uiClick(dashboard,"[data-view=graph]");
@@ -866,6 +895,22 @@ async function connect(url) {
     await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='loadProof()'"),"호출 지점의 정확한 코드 강조");
     await uiClick(dashboard,"#source-open");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#js-title').textContent==='/callsite-proof.js' && document.querySelector('#js-response-raw mark')?.textContent==='loadProof()'"),"호출 지점을 JS 원문에서 강조");
+    await evaluate(browserPage,`Promise.all(['/bundle-caller.js','/bundle-wrapper.js'].map(url=>new Promise((resolve,reject)=>{
+      const script=document.createElement('script');
+      script.src=url;script.onload=resolve;script.onerror=reject;document.head.append(script);
+    })))`);
+    await uiClick(dashboard,"[data-view=routes]");
+    await selectRouteSource(dashboard,"all");
+    await waitFor(() => evaluate(dashboard,"[...document.querySelectorAll('[data-route]')].some(node=>node.textContent.startsWith('GET /api/items/linked-proof'))"),"캡처된 JS의 전체 경로");
+    await selectRoute(dashboard,"GET /api/items/linked-proof");
+    await uiClick(dashboard,"#route-js-tab");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#evidence-list details summary')?.textContent==='URL 조합 근거'"),"번들 호출의 전체 경로와 근거");
+    await uiClick(dashboard,"#evidence-list details summary");
+    await evaluate(dashboard,"[...document.querySelectorAll('#evidence-list details button')].find(node=>node.textContent.startsWith('Axios 기본 URL 설정')).click()");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='axios.create({baseURL: base})'"),"래퍼 파일에서 기본 URL 조합 근거 열기");
+    assert(await evaluate(dashboard,"![...document.querySelectorAll('#route-tree [data-route]')].some(node=>node.textContent.startsWith('? /linked-proof'))"));
+    await evaluate(browserPage,"fetch('/api/items/linked-proof').then(response=>response.json())");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#requests').options.length===1 && document.querySelector('#route-title').textContent.includes('/api/items/linked-proof')"),"실제 전송 기록을 같은 경로에 연결");
     await uiClick(dashboard,"[data-view=strings]");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#string-list').children.length >= 80"),"문자열 첫 페이지");
     await evaluate(dashboard,"(()=>{const scroll=document.querySelector('#string-scroll');scroll.scrollTop=scroll.scrollHeight;scroll.dispatchEvent(new Event('scroll'));})()");
@@ -895,22 +940,6 @@ async function connect(url) {
     await waitFor(async () => (await read(capture + "/map")).scripts.filter(row => row.url === assetUrl).length > oldFiles,"같은 파일의 재요청 수집");
     await uiClick(dashboard,"[data-view=scripts]");
     await waitFor(() => evaluate(dashboard,"[...document.querySelectorAll('#js-tree [data-script-path]')].some(node => node.dataset.scriptPath===" + JSON.stringify(chunkPath) + ")"),"경로별 JS 트리 표시");
-    await evaluate(browserPage,`Promise.all(['/bundle-caller.js','/bundle-wrapper.js'].map(url=>new Promise((resolve,reject)=>{
-      const script=document.createElement('script');
-      script.src=url;script.onload=resolve;script.onerror=reject;document.head.append(script);
-    })))`);
-    await uiClick(dashboard,"[data-view=routes]");
-    await selectRouteSource(dashboard,"all");
-    await waitFor(() => evaluate(dashboard,"[...document.querySelectorAll('[data-route]')].some(node=>node.textContent.startsWith('GET /api/items/linked-proof'))"),"캡처된 JS의 전체 경로");
-    await selectRoute(dashboard,"GET /api/items/linked-proof");
-    await uiClick(dashboard,"#route-js-tab");
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#evidence-list details summary')?.textContent==='URL 조합 근거'"),"번들 호출의 전체 경로와 근거");
-    await uiClick(dashboard,"#evidence-list details summary");
-    await evaluate(dashboard,"[...document.querySelectorAll('#evidence-list details button')].find(node=>node.textContent.startsWith('Axios 기본 URL 설정')).click()");
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='axios.create({baseURL: base})'"),"래퍼 파일에서 기본 URL 조합 근거 열기");
-    assert(await evaluate(dashboard,"![...document.querySelectorAll('#route-tree [data-route]')].some(node=>node.textContent.startsWith('? /linked-proof'))"));
-    await evaluate(browserPage,"fetch('/api/items/linked-proof').then(response=>response.json())");
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#requests').options.length===1 && document.querySelector('#route-title').textContent.includes('/api/items/linked-proof')"),"실제 전송 기록을 같은 경로에 연결");
     await evaluate(dashboard,"[...document.querySelectorAll('#js-tree [data-script-path]')].find(node=>node.dataset.scriptPath===" + JSON.stringify(chunkPath) + ").click()");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#js-requests').options.length>=2"),"JS 요청 기록 두 개 표시");
     await evaluate(dashboard,"const versions=document.querySelector('#js-requests');versions.value=" + JSON.stringify(fileId) + ";versions.dispatchEvent(new Event('change'))");
@@ -955,35 +984,6 @@ async function connect(url) {
     assert.notEqual(offsets[0],offsets[1]);
     assert((await copied("response","js-")).includes("/api/items/export"));
 
-    await evaluate(browserPage, "(async()=>{for(let start=0;start<33;start+=6) await Promise.all(Array.from({length:Math.min(6,33-start)},(_,i)=>new Promise((ok,fail)=>{const s=document.createElement('script');s.src='/fixtures/queue/chunk-'+(start+i)+'.js';s.onload=ok;s.onerror=fail;document.head.append(s);})))})()");
-    await uiClick(dashboard,"[data-view=routes]");
-    await evaluate(browserPage,"fetch('/api/items/while-analyzing').then(r=>r.text())");
-    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree').textContent.includes('GET /api/items/while-analyzing')"),"분석 중 HTTP 경로 표시");
-    assert((await read(capture + "/map")).assets.some(asset => asset.status === "PENDING"));
-    await waitFor(async () => {
-      const data = await read(capture + "/map");
-      return data.assets.filter(asset => asset.url.includes("/fixtures/queue/") && asset.status === "OK").length === 33;
-    },"33개 청크 순차 분석",1000).catch(async error => {
-      const assets = (await read(capture + "/map")).assets.filter(asset => asset.url.includes("/fixtures/queue/"));
-      const states = {};
-      for (const asset of assets) states[asset.status] = (states[asset.status] || 0) + 1;
-      const session = (await read(api)).find(item => item.id === start.id);
-      throw new Error(error.message + " · " + JSON.stringify({states,recordCount:session.record_count,analyzing:session.analyzing}));
-    });
-
-    await evaluate(browserPage,`fetch('/api/items/retention-proof?probe=LOCAL_ONLY_HTTP_QUERY&notify=notice%40example.test',{
-      method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer LOCAL_ONLY_HTTP_AUTH'},
-      body:JSON.stringify({label:'ARCHIVED_HTTP_LABEL',email:'local_only_http_person@example.com'})
-    }).then(response=>response.text())`);
-    const retention = await waitFor(async () => {
-      const route = (await read(capture + "/map")).routes.find(row=>row.path === "/api/items/retention-proof");
-      if (route?.records.length) return read(capture + "/records/" + route.records[0].id);
-    },"보관 범위 검증용 HTTP 원문 수집");
-    assert.match(retention.url,/LOCAL_ONLY_HTTP_QUERY/);
-    assert.match(retention.request_body.text,/ARCHIVED_HTTP_LABEL/);
-    assert.match(retention.response_body.text,/ARCHIVED_HTTP_LABEL/);
-    assert(Object.values(retention.wire_request_headers || retention.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
-    const stored = await read(archive + "/" + start.site + "/records/" + retention.id);
     await evaluate(browserPage,`(async () => {
       await fetch('/api/items/71/filter-proof').then(r=>r.text());
       await fetch('/api/items/72/filter-proof',{method:'POST',body:'{}'}).then(r=>r.text());
@@ -1027,6 +1027,35 @@ async function connect(url) {
     await selectRoute(dashboard,filterCandidates[0]);
     await waitFor(() => evaluate(dashboard,"document.querySelector('#request-raw').textContent.startsWith('POST /api/items/71/filter-proof')"),"실제 POST의 요청 원문 표시");
 
+    await evaluate(browserPage, "(async()=>{for(let start=0;start<33;start+=6) await Promise.all(Array.from({length:Math.min(6,33-start)},(_,i)=>new Promise((ok,fail)=>{const s=document.createElement('script');s.src='/fixtures/queue/chunk-'+(start+i)+'.js';s.onload=ok;s.onerror=fail;document.head.append(s);})))})()");
+    await uiClick(dashboard,"[data-view=routes]");
+    await evaluate(browserPage,"fetch('/api/items/while-analyzing').then(r=>r.text())");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#route-tree').textContent.includes('GET /api/items/while-analyzing')"),"분석 중 HTTP 경로 표시");
+    assert((await read(capture + "/map")).assets.some(asset => asset.status === "PENDING"));
+    await waitFor(async () => {
+      const data = await read(capture + "/map");
+      return data.assets.filter(asset => asset.url.includes("/fixtures/queue/") && asset.status === "OK").length === 33;
+    },"33개 청크 순차 분석",1000).catch(async error => {
+      const assets = (await read(capture + "/map")).assets.filter(asset => asset.url.includes("/fixtures/queue/"));
+      const states = {};
+      for (const asset of assets) states[asset.status] = (states[asset.status] || 0) + 1;
+      const session = (await read(api)).find(item => item.id === start.id);
+      throw new Error(error.message + " · " + JSON.stringify({states,recordCount:session.record_count,analyzing:session.analyzing}));
+    });
+
+    await evaluate(browserPage,`fetch('/api/items/retention-proof?probe=LOCAL_ONLY_HTTP_QUERY&notify=notice%40example.test',{
+      method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer LOCAL_ONLY_HTTP_AUTH'},
+      body:JSON.stringify({label:'ARCHIVED_HTTP_LABEL',email:'local_only_http_person@example.com'})
+    }).then(response=>response.text())`);
+    const retention = await waitFor(async () => {
+      const route = (await read(capture + "/map")).routes.find(row=>row.path === "/api/items/retention-proof");
+      if (route?.records.length) return read(capture + "/records/" + route.records[0].id);
+    },"보관 범위 검증용 HTTP 원문 수집");
+    assert.match(retention.url,/LOCAL_ONLY_HTTP_QUERY/);
+    assert.match(retention.request_body.text,/ARCHIVED_HTTP_LABEL/);
+    assert.match(retention.response_body.text,/ARCHIVED_HTTP_LABEL/);
+    assert(Object.values(retention.wire_request_headers || retention.request_headers).includes("Bearer LOCAL_ONLY_HTTP_AUTH"));
+    const stored = await read(archive + "/" + start.site + "/records/" + retention.id);
     assert.deepEqual(stored,{...retention,archived:true});
     await evaluate(browserPage,`new Promise((resolve,reject)=>{
       const script = document.createElement('script');

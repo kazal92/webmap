@@ -3,6 +3,7 @@
 import json
 import re
 from collections import defaultdict
+from html.parser import HTMLParser
 from urllib.parse import parse_qsl, quote, urldefrag, urljoin, urlsplit
 
 from .js_parser import SOURCE_MAP, parser
@@ -13,6 +14,38 @@ from .settings import origin
 DYNAMIC = "{dynamic}"
 EXCLUDED_TYPES = {"Script", "Stylesheet", "Image", "Font", "Media", "Manifest"}
 URL_TEXT = re.compile(r"(?:https?://|//|/|\.\.?/)[^\s<>\"'\\]+\Z")
+_NOISE_ORIGINS = frozenset({
+    "www.w3.org", "w3.org", "svgjs.dev", "schemas.openxmlformats.org",
+    "schemas.microsoft.com", "purl.org", "xmlns.com", "ns.adobe.com",
+})
+_NOISE_DIR_PATH = re.compile(
+    r"(?:^|/)(?:imgs?|images?|icons?|fonts?|css|styles?|skins?|codebase/(?:imgs?|icon))(?:/.*)?\Z",
+    re.IGNORECASE,
+)
+_VENDOR_SCRIPT = re.compile(
+    r"(?:^|/)(?:vendors?(?:\.min)?\.js|node_modules/|lib/(?:jquery|dhtmlx|dhx|bootstrap)|"
+    r"(?:jquery|bootstrap|dhtmlx|dhx[A-Z]|sweetalert2?|fancytree|icheck|sparkline|ckeditor|tinymce|"
+    r"echarts|highcharts|lodash|underscore|moment|dayjs|popper|tippy|select2|datatables|"
+    r"fullcalendar|dropzone|codemirror|gibberish-aes|crypto-js|sha256|json2|jqbootstrapvalidation|"
+    r"metroalert|showmodaldialog)[\w.-]*\.js)",
+    re.IGNORECASE,
+)
+
+
+def is_vendor_script(url):
+    path = urlsplit(url or "").path
+    return bool(_VENDOR_SCRIPT.search(path))
+
+
+def is_noise_string(address_origin, address_path):
+    if not address_path or address_path == "/":
+        return True
+    host = (urlsplit(address_origin or "").hostname or "").lower()
+    if host in _NOISE_ORIGINS:
+        return True
+    if _NOISE_DIR_PATH.search(address_path) and address_path.endswith("/"):
+        return True
+    return False
 URL_PATH_SAFE = "/!$%&'()*+,-.:;=@[]_|~"
 SENSITIVE_RULES = {
     "HARDCODED_CREDENTIAL": "인증정보 이름에 할당된 문자열",
@@ -249,6 +282,7 @@ def analyze_asset(row, documents, parsed):
                 "dynamic": call["dynamic"], "fields": js_fields(call) if is_call else [],
             })
     strings = []
+    vendor = is_vendor_script(row.url)
     for item in parsed["strings"]:
         value = item["value"]
         addresses = {
@@ -260,8 +294,10 @@ def analyze_asset(row, documents, parsed):
             "value": value, "kind": "URL" if addresses else "TEXT", "dynamic": item["dynamic"],
             "position": pos,
         })
+        if vendor:
+            continue
         for address in sorted(addresses):
-            if is_static_path(address[1]) or address[1].endswith((".js", ".mjs", ".cjs")):
+            if is_static_path(address[1]) or address[1].endswith((".js", ".mjs", ".cjs")) or is_noise_string(address[0], address[1]):
                 continue
             references.append({
                 **pos, "kind": "STRING", "method": None, "target": value,
@@ -380,3 +416,96 @@ def catalog(rows, references, scope):
         group["sources"] = sorted(group["sources"])
         group["records"].sort(key=lambda row: row["at"], reverse=True)
     return sorted(routes.values(), key=lambda item: (item["path"].casefold(), item["method"] or ""))
+
+
+_IGNORED_SCHEMES = ("#", "javascript:", "mailto:", "tel:", "data:", "blob:")
+_SCRIPT_TYPES = {"", "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript", "module"}
+
+
+def is_html_document(row):
+    body = getattr(row, "response_body", None)
+    if not body or not body.text or body.state not in {"available", "truncated"}:
+        return False
+    media = (getattr(row, "media", "") or "").lower()
+    return getattr(row, "resource", "") == "Document" or media.startswith("text/html")
+
+
+class _DocumentParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms = []
+        self.links = []
+        self.scripts = []
+        self._in_script = False
+        self._script_pos = (1, 1)
+        self._script_buf = []
+
+    def handle_starttag(self, tag, attrs):
+        name = tag.lower()
+        attr = {k.lower(): (v or "") for k, v in attrs if k}
+        line, col = self.getpos()
+        if name == "form":
+            action = attr.get("action", "").strip()
+            if action and not action.lower().startswith(_IGNORED_SCHEMES):
+                method = attr.get("method", "GET").strip().upper() or "GET"
+                self.forms.append((action, method if method in HTTP_METHODS else "GET", line, col + 1))
+        elif name == "a":
+            href = attr.get("href", "").strip()
+            if href and not href.lower().startswith(_IGNORED_SCHEMES):
+                self.links.append((href, line, col + 1))
+        elif name == "script" and "src" not in attr:
+            script_type = attr.get("type", "").split(";", 1)[0].strip().lower()
+            if script_type in _SCRIPT_TYPES:
+                self._in_script = True
+                self._script_pos = (line, col + 1)
+                self._script_buf = []
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self._in_script:
+            self._in_script = False
+            code = "".join(self._script_buf)
+            if code.strip():
+                self.scripts.append((self._script_pos[0], self._script_pos[1], code))
+            self._script_buf = []
+
+    def handle_data(self, data):
+        if self._in_script:
+            self._script_buf.append(data)
+
+
+def analyze_html_document(row):
+    if not is_html_document(row):
+        return []
+    parser_inst = _DocumentParser()
+    try:
+        parser_inst.feed(row.response_body.text)
+        parser_inst.close()
+    except Exception:
+        return []
+    doc_url = urlsplit(row.url)._replace(query="", fragment="").geturl()
+    references = []
+    for action, method, line, col in parser_inst.forms:
+        address = url_reference(doc_url, action, known_call=True)
+        if address and address[1]:
+            references.append({
+                "asset": str(row.id), "url": row.url, "line": line, "column": col,
+                "kind": "CALL", "method": method, "target": action,
+                "origin": address[0], "path": address[1], "dynamic": False, "fields": [],
+            })
+    for href, line, col in parser_inst.links:
+        address = url_reference(doc_url, href, known_call=False)
+        if address and address[1] and not is_static_path(address[1]):
+            references.append({
+                "asset": str(row.id), "url": row.url, "line": line, "column": col,
+                "kind": "NAVIGATION", "method": None, "target": href,
+                "origin": address[0], "path": address[1], "dynamic": False, "fields": [],
+            })
+    for start_line, _start_col, code in parser_inst.scripts:
+        parsed = parse_asset(code, None)
+        if parsed.get("status") != "OK":
+            continue
+        analyzed = analyze_asset(row, [doc_url], parsed)
+        for ref in analyzed.get("references", []):
+            ref["line"] = start_line + ref["line"] - 1
+            references.append(ref)
+    return references

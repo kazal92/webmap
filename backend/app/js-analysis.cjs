@@ -56,12 +56,69 @@ function literal(n) {
   }
   return {value:null,dynamic:true};
 }
-function boundLiteral(path, node) {
-  if (node?.type === "Identifier") {
-    const binding = path.scope.getBinding(node.name);
-    if (binding?.constant && binding.path.isVariableDeclarator()) return literal(binding.path.node.init);
+function resolveObjectProperty(path, objNode, propName, seen) {
+  if (!objNode || !propName) return null;
+  if (objNode.type === "Identifier") {
+    const key = "obj:" + objNode.name;
+    if (seen.has(key) || seen.size >= 24) return null;
+    const binding = path.scope.getBinding(objNode.name);
+    if (!binding?.constant || !binding.path.isVariableDeclarator()) return null;
+    const next = new Set(seen);
+    next.add(key);
+    return resolveObjectProperty(binding.path, binding.path.node.init, propName, next);
   }
-  return literal(node);
+  if (objNode.type === "ObjectExpression") {
+    const prop = property(objNode, propName);
+    return prop ? resolveLiteral(path, prop, seen) : null;
+  }
+  return null;
+}
+function resolveLiteral(path, node, seen) {
+  if (!node) return null;
+  if (node.type === "StringLiteral" && node.value.length <= 2048) return {value:node.value,dynamic:false};
+  if (node.type === "Identifier") {
+    if (seen.has(node.name) || seen.size >= 24) return null;
+    const binding = path.scope.getBinding(node.name);
+    if (!binding?.constant || !binding.path.isVariableDeclarator()) return null;
+    const next = new Set(seen);
+    next.add(node.name);
+    return resolveLiteral(binding.path, binding.path.node.init, next);
+  }
+  if (node.type === "MemberExpression" && !node.computed && node.property.type === "Identifier") {
+    const key = dotted(node);
+    if (!key || seen.has(key) || seen.size >= 24) return null;
+    const next = new Set(seen);
+    next.add(key);
+    return resolveObjectProperty(path, node.object, node.property.name, next);
+  }
+  if (node.type === "TemplateLiteral") {
+    let value = "";
+    let dynamic = false;
+    for (let i = 0; i < node.quasis.length; i++) {
+      value += node.quasis[i].value.cooked ?? node.quasis[i].value.raw;
+      if (i < node.expressions.length) {
+        const part = resolveLiteral(path, node.expressions[i], seen);
+        if (part && !part.dynamic && part.value != null) value += part.value;
+        else { value += "{dynamic}"; dynamic = true; }
+      }
+    }
+    return {value:value.length <= 2048 ? value : null, dynamic:dynamic || value.length > 2048};
+  }
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = resolveLiteral(path, node.left, seen);
+    const right = resolveLiteral(path, node.right, seen);
+    if (!left && !right) return null;
+    if (left?.value == null && right?.value == null) return null;
+    const lval = left?.value != null ? left.value : "{dynamic}";
+    const rval = right?.value != null ? right.value : "{dynamic}";
+    const value = lval + rval;
+    const dyn = Boolean(left?.dynamic || right?.dynamic || left?.value == null || right?.value == null || value.length > 2048);
+    return {value:value.length <= 2048 ? value : null, dynamic:dyn};
+  }
+  return null;
+}
+function boundLiteral(path, node) {
+  return resolveLiteral(path, node, new Set()) || literal(node);
 }
 
 function stableValue(path) {
@@ -313,23 +370,37 @@ function axiosBinding(path,n) {
   return n.name==="axios" && !binding ||
     Boolean(binding?.path.isImportDefaultSpecifier() && binding.path.parent.source.value==="axios");
 }
+function isBundledAxios(path, n) {
+  if (axiosBinding(path, n)) return true;
+  if (n?.type !== "Identifier") return false;
+  const binding = path.scope.getBinding(n.name);
+  if (!binding?.constant) return false;
+  const idPath = binding.path.get("id");
+  const targetPath = idPath?.isIdentifier() ? idPath : path;
+  return propertyWasWritten(targetPath, new Set(["AxiosHeaders"]), false)
+    && propertyWasWritten(targetPath, new Set(["isAxiosError"]), false);
+}
 function clientBase(path, identifier) {
-  const binding = path.scope.getBinding(identifier?.name || "");
+  if (identifier?.type !== "Identifier") return undefined;
+  const binding = path.scope.getBinding(identifier.name || "");
   const init = binding?.constant && binding.path.isVariableDeclarator() ? binding.path.node.init : null;
   if (init?.type !== "CallExpression" || init.callee.type !== "MemberExpression"
-      || dotted(init.callee.property) !== "create" || !axiosBinding(path,init.callee.object)) return undefined;
-  return staticBase(init.arguments[0]);
+      || dotted(init.callee.property) !== "create" || !isBundledAxios(binding.path, init.callee.object)) return undefined;
+  return staticBase(binding.path, init.arguments[0]);
 }
 
-function staticBase(config) {
+function staticBase(path, config) {
   if (!config) return null;
   if (config.type!=="ObjectExpression" || config.properties.some(p=>p.type==="SpreadElement" || p.computed)) return "{dynamic}";
   const prop=property(config,"baseURL");
-  return prop ? literal(prop).value || "{dynamic}" : null;
+  if (!prop) return null;
+  const resolved = boundLiteral(path, prop);
+  return !resolved.dynamic && resolved.value ? resolved.value : "{dynamic}";
 }
 
 const calls=[], edges=[], strings=[], seenFunctions=new Map();
 let stringsLimited=false;
+let extraRouteStrings=0;
 const methods=new Set(["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]);
 const lineMap = new Map();
 function location(node) {
@@ -372,11 +443,232 @@ function selectMethod(config, key, fallback) {
   const value=property(config,key);
   return value ? literal(value).value?.toUpperCase() : fallback;
 }
+const localWrapperCache = new Map();
+function destructuredParamRef(name, fn) {
+  for (let i = 0; i < fn.node.params.length; i++) {
+    const p = fn.node.params[i];
+    if (p.type === "Identifier" && p.name === name) return {index:i, prop:null};
+    if (p.type === "ObjectPattern") {
+      for (const prop of p.properties) {
+        if (prop.type !== "ObjectProperty" || prop.computed) continue;
+        const keyName = prop.key.name ?? prop.key.value;
+        const localName = prop.value?.type === "Identifier" ? prop.value.name
+          : prop.value?.type === "AssignmentPattern" && prop.value.left?.type === "Identifier" ? prop.value.left.name : null;
+        if (keyName && localName === name) return {index:i, prop:keyName};
+      }
+    }
+  }
+  return null;
+}
+function paramRef(node, fn) {
+  if (!node || !fn) return null;
+  if (node.type === "Identifier") return destructuredParamRef(node.name, fn);
+  if (node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier"
+      && node.property.type === "Identifier") {
+    const base = destructuredParamRef(node.object.name, fn);
+    if (base && !base.prop) return {index:base.index, prop:node.property.name};
+  }
+  return null;
+}
+function methodParamRef(node, fn, innerPath) {
+  if (!node) return {fixed:"GET"};
+  const direct = paramRef(node, fn);
+  if (direct) return {...direct, fallback:"GET"};
+  if (node.type === "LogicalExpression" && (node.operator === "??" || node.operator === "||")) {
+    const ref = paramRef(node.left, fn);
+    const fb = boundLiteral(innerPath, node.right);
+    if (ref && !fb.dynamic && fb.value) return {...ref, fallback:fb.value.toUpperCase()};
+  }
+  if (node.type === "ConditionalExpression") {
+    const leftRef = paramRef(node.consequent, fn);
+    const rightRef = paramRef(node.alternate, fn);
+    if (leftRef) {
+      const fb = boundLiteral(innerPath, node.alternate);
+      return {...leftRef, fallback:!fb.dynamic && fb.value ? fb.value.toUpperCase() : "GET"};
+    }
+    if (rightRef) {
+      const fb = boundLiteral(innerPath, node.consequent);
+      return {...rightRef, fallback:!fb.dynamic && fb.value ? fb.value.toUpperCase() : "GET"};
+    }
+  }
+  const fixed = boundLiteral(innerPath, node);
+  return !fixed.dynamic && fixed.value ? {fixed:fixed.value.toUpperCase()} : {fixed:"GET"};
+}
+function validBaseUrl(value) {
+  return typeof value === "string" && value !== "{dynamic}" && /^(?:https?:\/\/|\/)/.test(value);
+}
+function resolveCalleeFunction(calleePath) {
+  if (!calleePath) return null;
+  if (calleePath.isIdentifier()) return localFunction(calleePath);
+  if (calleePath.isMemberExpression({computed:false}) && calleePath.get("object").isIdentifier()
+      && calleePath.get("property").isIdentifier()) {
+    const obj = calleePath.get("object");
+    const propName = calleePath.node.property.name;
+    const binding = obj.scope.getBinding(obj.node.name);
+    if (!binding?.constant || !binding.path.isVariableDeclarator()) return null;
+    const init = binding.path.get("init");
+    if (!init?.isObjectExpression()) return null;
+    for (const prop of init.get("properties")) {
+      if (prop.node.computed) continue;
+      const key = prop.node.key?.name ?? prop.node.key?.value;
+      if (key !== propName) continue;
+      if (prop.isObjectMethod()) return prop;
+      if (prop.isObjectProperty()) {
+        const val = prop.get("value");
+        return val.isFunction() ? val : localFunction(val);
+      }
+    }
+  }
+  return null;
+}
+function splitBaseAndParam(node, fn, innerPath) {
+  if (!node) return null;
+  const direct = paramRef(node, fn);
+  if (direct) return {prefix:"", url:direct};
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = boundLiteral(innerPath, node.left);
+    const right = paramRef(node.right, fn);
+    if (left && !left.dynamic && left.value != null && right) return {prefix:left.value, url:right};
+  }
+  if (node.type === "TemplateLiteral" && node.expressions.length === 1) {
+    const prefix = node.quasis[0]?.value.cooked ?? node.quasis[0]?.value.raw;
+    const suffix = node.quasis[1]?.value.cooked ?? node.quasis[1]?.value.raw;
+    const expr = paramRef(node.expressions[0], fn);
+    if (!suffix && prefix != null && expr) return {prefix, url:expr};
+  }
+  return null;
+}
+function joinBase(outerBase, innerPrefix) {
+  if (!innerPrefix) return outerBase || "";
+  if (!outerBase || /^https?:\/\//i.test(innerPrefix)) return innerPrefix;
+  return outerBase.replace(/\/+$/, "") + "/" + innerPrefix.replace(/^\/+/, "");
+}
+function localWrapperSummary(fn, visiting = new Set(), depth = 0) {
+  if (localWrapperCache.has(fn.node)) return localWrapperCache.get(fn.node);
+  if (visiting.has(fn.node) || depth > 5) return null;
+  visiting.add(fn.node);
+  const found = [];
+  const delegated = [];
+  fn.traverse({
+    Function(p) {
+      const parent = p.parentPath;
+      if (!(parent?.isNewExpression() && dotted(parent.node.callee) === "Promise")) p.skip();
+    },
+    CallExpression(innerPath) {
+      const inner = innerPath.node;
+      const args = inner.arguments;
+      if (args.some(arg => arg.type === "SpreadElement")) return;
+      const callee = inner.callee;
+      const [a0, a1] = args;
+      if (a0?.type === "ObjectExpression" && !property(a0, "allowAbsoluteUrls")) {
+        const split = splitBaseAndParam(property(a0, "url"), fn, innerPath);
+        if (split) {
+          const baseProp = property(a0, "baseURL");
+          const baseVal = baseProp ? boundLiteral(innerPath, baseProp) : null;
+          const rawBase = baseVal && !baseVal.dynamic ? baseVal.value : (callee.type === "Identifier" ? clientBase(innerPath, callee) : null);
+          const base = joinBase(rawBase, split.prefix);
+          if (validBaseUrl(base)) {
+            found.push({library:"axios", base, url:split.url, method:methodParamRef(property(a0, "method"), fn, innerPath)});
+            return;
+          }
+        }
+      }
+      if (callee.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier") {
+        const m = dotted(callee.property).toUpperCase();
+        const rawBase = clientBase(innerPath, callee.object);
+        const split = splitBaseAndParam(a0, fn, innerPath);
+        const base = split ? joinBase(rawBase, split.prefix) : null;
+        if (methods.has(m) && validBaseUrl(base) && split) {
+          found.push({library:"axios", base, url:split.url, method:{fixed:m}});
+          return;
+        }
+      }
+      const d = dotted(callee);
+      if (d === "fetch" && !innerPath.scope.getBinding("fetch") || d === "window.fetch" || d === "globalThis.fetch") {
+        const split = splitBaseAndParam(a0, fn, innerPath);
+        if (split && validBaseUrl(split.prefix)) {
+          const optsPath = a1 ? stableValue(innerPath.get("arguments")[1]) : null;
+          const optsNode = optsPath?.node;
+          const initRef = paramRef(a1, fn);
+          const methodSpec = initRef && !initRef.prop
+            ? {index:initRef.index, prop:"method", fallback:"GET"}
+            : methodParamRef(property(optsNode, "method"), fn, optsPath || innerPath);
+          found.push({library:"fetch", base:split.prefix, url:split.url, method:methodSpec});
+          return;
+        }
+      }
+      const targetFn = resolveCalleeFunction(innerPath.get("callee"));
+      if (targetFn && targetFn !== fn) {
+        const targetWrap = localWrapperSummary(targetFn, visiting, depth + 1);
+        if (targetWrap) {
+          const uArg = args[targetWrap.url.index];
+          let urlSplit = null;
+          let spreadRef = null;
+          if (targetWrap.url.prop && uArg?.type === "ObjectExpression") {
+            const directProp = property(uArg, targetWrap.url.prop);
+            if (directProp) {
+              urlSplit = splitBaseAndParam(directProp, fn, innerPath);
+            } else {
+              const spread = uArg.properties.find(p => p.type === "SpreadElement");
+              spreadRef = spread ? paramRef(spread.argument, fn) : null;
+              if (spreadRef && !spreadRef.prop) {
+                urlSplit = {prefix:"", url:{index:spreadRef.index, prop:targetWrap.url.prop}};
+              }
+            }
+          } else if (!targetWrap.url.prop) {
+            urlSplit = splitBaseAndParam(uArg, fn, innerPath);
+          }
+          if (urlSplit) {
+            let mSpec = targetWrap.method;
+            if (!mSpec.fixed) {
+              const mArg = args[mSpec.index];
+              if (mSpec.prop && mArg?.type === "ObjectExpression") {
+                const mProp = property(mArg, mSpec.prop);
+                if (mProp) mSpec = methodParamRef(mProp, fn, innerPath);
+                else {
+                  const mSpread = mArg.properties.find(p => p.type === "SpreadElement");
+                  const mSpreadRef = mSpread ? paramRef(mSpread.argument, fn) : null;
+                  mSpec = mSpreadRef && !mSpreadRef.prop
+                    ? {index:mSpreadRef.index, prop:mSpec.prop, fallback:mSpec.fallback}
+                    : {fixed:mSpec.fallback};
+                }
+              } else if (!mSpec.prop) {
+                mSpec = methodParamRef(mArg, fn, innerPath);
+              }
+            }
+            delegated.push({
+              library:targetWrap.library,
+              base:joinBase(targetWrap.base, urlSplit.prefix),
+              url:urlSplit.url,
+              method:mSpec,
+            });
+          }
+        }
+      }
+    }
+  });
+  visiting.delete(fn.node);
+  const candidates = found.length ? found : delegated;
+  const result = candidates.length === 1 ? candidates[0] : null;
+  if (result || depth === 0) localWrapperCache.set(fn.node, result);
+  return result;
+}
+function isRouteString(value) {
+  return typeof value === "string" && value.length >= 2 && value.length <= 2048
+    && !/[\s"'<>\\]/.test(value) && /^(?:https?:\/\/|\/[A-Za-z0-9_.-])/.test(value);
+}
 function addString(path, value, dynamic=false) {
   if (!input.strings || value == null) return;
-  if (value.length>2048 || strings.length>=8000) {
+  if (value.length>2048) {
     stringsLimited=true;
     return;
+  }
+  if (strings.length>=8000) {
+    if (!isRouteString(value) || extraRouteStrings>=4000) {
+      stringsLimited=true;
+      return;
+    }
+    extraRouteStrings++;
   }
   const {start,end} = path.node;
   const range = end - start > 2 ? [start + 1,end - 1] : [start,end];
@@ -404,6 +696,12 @@ traverse(ast,{
       add(path,"navigation",null,boundLiteral(path,value?.expression||value));
     }
   },
+  AssignmentExpression(path) {
+    const d = dotted(path.node.left);
+    if (d === "location.href" || d === "window.location.href") {
+      add(path, "navigation", null, boundLiteral(path, path.node.right));
+    }
+  },
   CallExpression(path) {
     if (scanBundle) bundleReference(path);
     const n=path.node, c=n.callee, d=dotted(c), [a,b]=n.arguments;
@@ -416,16 +714,25 @@ traverse(ast,{
         !path.scope.getBinding("JSON") ? objectKeys(body.arguments[0]) : [];
       return add(path,"fetch",selectMethod(b,"method","GET"),boundLiteral(path,a),null,fields);
     }
-    if (axiosBinding(path,c)) {
+    if (isBundledAxios(path,c)) {
       const config = a?.type==="ObjectExpression" ? a : b;
       return add(path,"axios",selectMethod(config,"method","GET"),
         boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),
-        staticBase(config));
+        staticBase(path,config));
+    }
+    if (c.type==="Identifier") {
+      const directBase = clientBase(path,c);
+      if (directBase !== undefined) {
+        const config = a?.type==="ObjectExpression" ? a : b;
+        return add(path,"axios",selectMethod(config,"method","GET"),
+          boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),
+          directBase);
+      }
     }
     if (c.type==="MemberExpression" && !c.computed) {
       const method=dotted(c.property).toUpperCase();
       const base=clientBase(path,c.object);
-      if (methods.has(method) && (axiosBinding(path,c.object) || base !== undefined)) {
+      if (methods.has(method) && (isBundledAxios(path,c.object) || base !== undefined)) {
         return add(path,"axios",method,boundLiteral(path,a),base);
       }
       const binding=c.object.type==="Identifier" && path.scope.getBinding(c.object.name);
@@ -439,15 +746,40 @@ traverse(ast,{
       return add(path,"jQuery.ajax",selectMethod(config,property(config,"method")?"method":"type","GET"),
         boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a));
     }
-    if (c.type === "Identifier" && edges.length < 5000) {
-      const binding = path.scope.getBinding(c.name);
-      if (!binding?.constant) return;
-      const definition = binding.path.isFunctionDeclaration() ? binding.path :
-        binding.path.isVariableDeclarator() ? binding.path.get("init") : null;
-      const from = path.getFunctionParent();
-      if (from && definition?.isFunction()) {
-        edges.push({from:functionRef(from),to:functionRef(definition),...location(n),
-          ...(input.strings ? {range:[n.start,n.end]} : {})});
+    if (d==="$.post" || d==="jQuery.post") {
+      return add(path,"jQuery.post","POST",
+        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a));
+    }
+    if (d==="$.get" || d==="jQuery.get" || d==="$.getJSON" || d==="jQuery.getJSON") {
+      return add(path,"jQuery.get","GET",
+        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a));
+    }
+    const definition = resolveCalleeFunction(path.get("callee"));
+    if (definition) {
+      const wrap = localWrapperSummary(definition);
+      if (wrap && !n.arguments.some(arg => arg.type === "SpreadElement")) {
+        const urlArg = n.arguments[wrap.url.index];
+        const urlNode = wrap.url.prop ? (urlArg?.type === "ObjectExpression" ? property(urlArg, wrap.url.prop) : null) : urlArg;
+        if (urlNode) {
+          const addr = boundLiteral(path, urlNode);
+          let method = wrap.method.fixed;
+          if (!method) {
+            const mArg = n.arguments[wrap.method.index];
+            if (wrap.method.prop) method = selectMethod(mArg, wrap.method.prop, wrap.method.fallback);
+            else {
+              const mVal = mArg ? boundLiteral(path, mArg) : null;
+              method = mVal && !mVal.dynamic && mVal.value ? mVal.value.toUpperCase() : wrap.method.fallback;
+            }
+          }
+          add(path, wrap.library, method, addr, wrap.base);
+        }
+      }
+      if (c.type === "Identifier" && edges.length < 5000) {
+        const from = path.getFunctionParent();
+        if (from) {
+          edges.push({from:functionRef(from),to:functionRef(definition),...location(n),
+            ...(input.strings ? {range:[n.start,n.end]} : {})});
+        }
       }
     }
   }
