@@ -70,6 +70,7 @@ export default function Shop() {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label:'LOCAL_FIXTURE_POST 상품'})
     })}>저장</button>
     <button id="preview" onClick={() => fetch('/api/items/preview')}>미실행 미리보기</button>
+    <button id="unknown-method" onClick={() => fetch('/api/items/method-unknown', window.requestOptions)}>메서드 분석 시험</button>
     <button id="encoded" onClick={() => fetch('/api/items/상품 목록')}>한글 경로</button>
     <button id="redirect" onClick={() => fetch('/api/redirect')}>리다이렉트</button>
     <button id="after" onClick={() => fetch('/api/items/after-stop')}>종료 후 확인</button>

@@ -55,7 +55,10 @@
           </select>
           <button id="tree-expand" type="button">모두 펼치기</button>
           <button id="tree-collapse" type="button">모두 접기</button>
+          <button id="route-export" type="button" disabled>CSV 내보내기</button>
+          <label><input id="tree-show-hidden" type="checkbox"> 숨긴 경로 보기</label>
         </div>
+        <p id="route-list-status" role="status" hidden></p>
         <div id="route-tree" class="scroll"></div>
       </aside>
       <div id="route-divider" class="split-divider" role="separator" aria-label="경로 패널 너비" aria-orientation="vertical" aria-controls="route-panel route-inspector" aria-valuemin="16" aria-valuemax="66" aria-valuenow="24" tabindex="0"></div>
@@ -68,6 +71,11 @@
             <button id="graph-detail-close" type="button" aria-label="경로 상세 닫기" hidden>상세 닫기</button>
           </div>
           <div id="route-detail-tools" hidden>
+            <div id="tree-route-actions" class="detail-controls inspector-records">
+              <button id="route-copy-url" type="button">URL 복사</button>
+              <button id="route-toggle-hidden" type="button">경로 숨기기</button>
+              <span id="route-action-status" role="status"></span>
+            </div>
             <div class="detail-controls inspector-records" id="live-controls">
               <label>요청 기록 <select id="requests"></select></label>
             </div>
@@ -174,6 +182,7 @@
       <div id="live-strings">
         <div class="filters">
           <input id="string-query" type="search" placeholder="문자열 검색" aria-label="문자열 검색">
+          <label><input id="string-paths-only" type="checkbox"> 경로만</label>
           <select id="string-asset" aria-label="JS 파일"><option value="">모든 파일</option></select>
         </div>
         <div class="scroll" id="string-scroll" aria-label="JS 문자열 목록">

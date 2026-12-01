@@ -49,6 +49,7 @@ let mapRevision = -1;
 let archiveRevision = null;
 let sessionData = {routes:[],jsRoutes:[],assets:[],scripts:[],sensitive:[]};
 let routeSource = "http";
+let hiddenRoutes = new Set();
 let routeId = "";
 let recordId = "";
 let jsPath = "";
@@ -240,6 +241,7 @@ function pickRoute(id) {
   graphTraceActive = true;
   if (changed) {
     recordId = "";
+    el("route-action-status").textContent = "";
     const route = selectedRoute();
     setRouteDetailTab(route && !isObservedRoute(route) ? "js" : "http");
     clearEvidence();
@@ -279,10 +281,31 @@ function isObservedRoute(route) {
   return route.sources.includes("HTTP");
 }
 
-function visibleRoutes() {
-  if (routeSource === "js") return sessionData.jsRoutes;
+function routesForSource(source) {
+  if (source === "js") return sessionData.jsRoutes;
   const http = sessionData.routes.filter(isObservedRoute);
-  return routeSource === "all" ? [...http,...sessionData.jsRoutes] : http;
+  return source === "all" ? [...http,...sessionData.jsRoutes] : http;
+}
+
+function hiddenRoutesKey() {
+  return "chrome-map-hidden-routes:" + projectId + ":" + siteId;
+}
+
+function routeVisibilityKey(route) {
+  return route.saved_id || JSON.stringify([route.method,route.path]);
+}
+
+function isHiddenRoute(route) {
+  return hiddenRoutes.has(routeVisibilityKey(route));
+}
+
+function showingHiddenRoutes() {
+  return currentView === "routes" && el("tree-show-hidden").checked;
+}
+
+function visibleRoutes() {
+  const hidden = showingHiddenRoutes();
+  return routesForSource(hidden ? "all" : routeSource).filter(route => isHiddenRoute(route) === hidden);
 }
 
 function routeSourceStorageKey() {
@@ -300,6 +323,80 @@ function searchQuery(id) {
 
 function matchesRoute(route, query) {
   return !query || ((route.method || "미확인") + " " + route.path).toLocaleLowerCase().includes(query);
+}
+
+function treeRoutes() {
+  const query = searchQuery("route-query");
+  return visibleRoutes().filter(route => matchesRoute(route,query));
+}
+
+function routeListStatus(text) {
+  const feedback = el("route-list-status");
+  feedback.textContent = text;
+  feedback.hidden = !text;
+}
+
+function endpointURL(route) {
+  return new URL(siteOrigin).origin + route.path;
+}
+
+async function copyRouteURL() {
+  const route = selectedRoute();
+  if (!route) return;
+  const site = siteId;
+  const generation = detailGeneration;
+  const record = route.records.find(item => item.id === recordId);
+  const feedback = el("route-action-status");
+  feedback.textContent = "";
+  try {
+    await navigator.clipboard.writeText(record?.url || endpointURL(route));
+    if (isActive(site,generation,detailGeneration)) feedback.textContent = "URL을 복사했습니다.";
+  } catch {
+    if (isActive(site,generation,detailGeneration)) feedback.textContent = "URL을 복사하지 못했습니다.";
+  }
+}
+
+function exportTreeRoutes() {
+  if (showingHiddenRoutes()) return;
+  const routes = treeRoutes();
+  if (!routes.length) return;
+  routes.sort((a,b) => collator.compare(a.path,b.path) || collator.compare(a.method || "",b.method || ""));
+  const rows = [["메서드","URL","근거"], ...routes.map(route => [
+    route.method || "", endpointURL(route), route.sources.map(source => labels[source] || source).join(" · "),
+  ])];
+  const csv = rows.map(row => row.map(value => '"' + value.replaceAll('"','""') + '"').join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob(["\uFEFF",csv,"\r\n"],{type:"text/csv;charset=utf-8"}));
+  const download = document.createElement("a");
+  download.href = url;
+  download.download = "webmap-" + new URL(siteOrigin).hostname.replace(/[^a-zA-Z0-9.-]/g,"-") + "-routes.csv";
+  download.hidden = true;
+  document.body.append(download);
+  download.click();
+  download.remove();
+  setTimeout(() => URL.revokeObjectURL(url),1000);
+  routeListStatus(routes.length + "개 경로를 내보냈습니다.");
+}
+
+function toggleRouteHidden() {
+  const route = selectedRoute();
+  if (!route || !siteId) return;
+  const restoring = isHiddenRoute(route);
+  const key = routeVisibilityKey(route);
+  const updated = new Set(hiddenRoutes);
+  if (restoring) updated.delete(key);
+  else updated.add(key);
+  try {
+    localStorage.setItem(hiddenRoutesKey(),JSON.stringify([...updated]));
+  } catch {
+    routeListStatus("숨긴 경로 설정을 저장하지 못했습니다.");
+    return;
+  }
+  hiddenRoutes = updated;
+  routeId = recordId = "";
+  clearEvidence();
+  renderTree();
+  void renderDetail().catch(statusError);
+  routeListStatus(restoring ? "경로를 복원했습니다." : "경로를 숨겼습니다.");
 }
 
 function routeButton(parent, route, css) {
@@ -733,8 +830,11 @@ async function toggleGraphFullscreen() {
 
 function renderTree() {
   const query = searchQuery("route-query");
-  const routes = visibleRoutes().filter(route => matchesRoute(route,query));
+  const routes = treeRoutes();
+  const hidden = showingHiddenRoutes();
   el("route-count").textContent = routes.length + "개";
+  el("tree-route-source").disabled = hidden;
+  el("route-export").disabled = !routes.length || hidden;
   const output = document.createDocumentFragment();
   const mode = treeMode();
   function writeTree(parent, branch, prefix = "") {
@@ -764,7 +864,7 @@ function renderTree() {
     }
   }
   if (routes.length) writeTree(output,routeHierarchy(routes));
-  else add(output, "p", query ? "검색 결과가 없습니다." : routeSource === "js" ?
+  else add(output, "p", query ? "검색 결과가 없습니다." : hidden ? "숨긴 경로가 없습니다." : routeSource === "js" ?
     "JS에서만 발견한 경로가 없습니다." : "관찰한 요청이나 경로가 아직 없습니다.");
   el("route-tree").replaceChildren(output);
   updateSelection();
@@ -1312,6 +1412,7 @@ async function renderDetail() {
   const detail = el("route-detail");
   detail.hidden = !route;
   el("route-detail-tools").hidden = !route;
+  el("tree-route-actions").hidden = currentView !== "routes";
   const title = el("route-title");
   title.textContent = route ? "" : "경로를 선택하세요";
   if (!route) {
@@ -1323,6 +1424,7 @@ async function renderDetail() {
   const method = add(title,"span",route.method || "?","method-badge");
   method.dataset.method = route.method || "unknown";
   title.append(" " + route.path);
+  el("route-toggle-hidden").textContent = isHiddenRoute(route) ? "경로 복원" : "경로 숨기기";
   if (!route.records.some(row => row.id === recordId)) recordId = route.records[0]?.id || "";
   const captured = route.records.find(row => row.id === recordId);
   const showSaved = (!captured || captured.archived) && route.archived;
@@ -1741,7 +1843,7 @@ async function renderJsDetail() {
 }
 
 function stringFilters() {
-  return {query:el("string-query").value,asset:stringAsset};
+  return {query:el("string-query").value,asset:stringAsset,kind:el("string-paths-only").checked ? "URL" : ""};
 }
 
 function resetStrings() {
@@ -2119,6 +2221,16 @@ function setView(view) {
 function changeSite(id, origin = "") {
   siteId = id;
   siteOrigin = origin;
+  let savedHidden;
+  try {
+    savedHidden = id && JSON.parse(localStorage.getItem(hiddenRoutesKey()));
+  } catch {
+    savedHidden = null;
+  }
+  hiddenRoutes = new Set(Array.isArray(savedHidden) ? savedHidden.filter(key => typeof key === "string") : []);
+  el("tree-show-hidden").checked = false;
+  el("route-action-status").textContent = "";
+  routeListStatus("");
   el("reanalyze-js-status").textContent = "";
   privacyState = {offset:0,query:0,detail:0,busy:false,entities:new Set(),selected:""};
   clearTimeout(privacySearchTimer);
@@ -2155,6 +2267,7 @@ function changeSite(id, origin = "") {
   clearJsEvidence();
   stringAsset = null;
   el("string-query").value = "";
+  el("string-paths-only").checked = false;
   resetStrings();
   el("workspace").hidden = true;
 }
@@ -2163,9 +2276,6 @@ function jsOnlyRoutes(archived, captures) {
   const references = new Map();
   const observed = new Set();
   const observedPaths = new Set();
-  const knownPaths = new Set();
-  const linkedFragments = new Set([...(archived.linked_fragments || []),
-    ...captures.flatMap(([,map]) => map.linked_fragments || [])]);
   const key = (method,path) => JSON.stringify([method,path]);
 
   function addHttp(method,path) {
@@ -2174,6 +2284,7 @@ function jsOnlyRoutes(archived, captures) {
   }
 
   function addReference(route, path, sources, session) {
+    if (!sources.some(source => source === "CALL" || source === "NAVIGATION" || source === "TEMPLATE")) return;
     const target = key(route.method,path);
     if (!references.has(target)) references.set(target,{
       id:"js-route:" + target, path, method:route.method, sources:[], records:[], captures:[],
@@ -2181,8 +2292,6 @@ function jsOnlyRoutes(archived, captures) {
     });
     const reference = references.get(target);
     reference.sources = [...new Set([...reference.sources,...sources])];
-    reference.hasReview ||= Boolean(route.has_review);
-    if (route.method) knownPaths.add(path);
     if (session) {
       reference.captures.push(session);
       reference.liveId = route.id;
@@ -2200,12 +2309,8 @@ function jsOnlyRoutes(archived, captures) {
       else addReference(route,route.path,route.sources,session);
     }
   }
-  return [...references.values()].filter(route => {
-    if (route.method) return !observed.has(key(route.method,route.path));
-    if (observedPaths.has(route.path)) return false;
-    if (!route.hasReview && linkedFragments.has(route.path) && route.sources.every(source => source === "STRING")) return false;
-    return !knownPaths.has(route.path) || route.sources.some(source => source !== "STRING");
-  });
+  return [...references.values()].filter(route => route.method ?
+    !observed.has(key(route.method,route.path)) : !observedPaths.has(route.path));
 }
 
 function combineMaps(archived, captures) {
@@ -2569,6 +2674,16 @@ new ResizeObserver(() => {
   if (currentView === "graph") routeGraph?.resize();
 }).observe(el("route-graph"));
 el("route-query").addEventListener("input",renderTree);
+el("route-copy-url").addEventListener("click",() => void copyRouteURL());
+el("route-export").addEventListener("click",exportTreeRoutes);
+el("route-toggle-hidden").addEventListener("click",toggleRouteHidden);
+el("tree-show-hidden").addEventListener("change",() => {
+  routeId = recordId = "";
+  routeListStatus("");
+  clearEvidence();
+  renderTree();
+  void renderDetail().catch(statusError);
+});
 el("graph-query").addEventListener("input",() => {
   renderGraph();
   void renderDetail().catch(statusError);
@@ -2591,6 +2706,7 @@ el("tree-expand").addEventListener("click",() => setBranches(true));
 el("tree-collapse").addEventListener("click",() => setBranches(false));
 el("requests").addEventListener("change", () => {
   recordId = el("requests").value;
+  el("route-action-status").textContent = "";
   clearEvidence();
   void renderDetail().catch(statusError);
 });
@@ -2607,6 +2723,10 @@ el("string-query").addEventListener("input", () => {
 });
 el("string-asset").addEventListener("change", () => {
   stringAsset = el("string-asset").value || null;
+  resetStrings();
+  void renderStrings().catch(statusError);
+});
+el("string-paths-only").addEventListener("change", () => {
   resetStrings();
   void renderStrings().catch(statusError);
 });
