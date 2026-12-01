@@ -124,6 +124,7 @@ async function connect(url) {
     }
     const selectRoute = (dashboard, path) => evaluate(dashboard,
       "[...document.querySelectorAll('[data-route]')].find(el => el.textContent.startsWith(" + JSON.stringify(path) + ")).click()");
+    const textBefore = "(node => {const range=document.createRange();range.selectNodeContents(node.parentNode);range.setEndBefore(node);return range.toString();})";
     const selectRouteSource = (dashboard, mode, view = "tree") => evaluate(dashboard,`(() => {
       const select = document.getElementById(${JSON.stringify(view + "-route-source")});
       select.value = ${JSON.stringify(mode)};
@@ -158,7 +159,7 @@ async function connect(url) {
       await evaluate(dashboard,"window.beforePrivacyScroll=scrollY;(" + resultRow + ").querySelector('button').click()");
       await waitFor(() => evaluate(dashboard,`(() => {
         const mark = document.querySelector('#privacy-response-raw mark');
-        return mark?.textContent === 'buyer@example.test' && mark.previousSibling.textContent.endsWith('"seller":{"email":"');
+        return mark?.textContent === 'buyer@example.test' && ${textBefore}(mark).endsWith('"seller":{"email":"');
       })()`),"동일 이메일 중 선택한 필드만 원문 강조");
       assert(await evaluate(dashboard,"document.querySelector('#privacy-request-raw').textContent.startsWith('POST /api/items/retention-proof')"));
       assert(await evaluate(dashboard,`scrollY===window.beforePrivacyScroll &&
@@ -526,7 +527,12 @@ async function connect(url) {
       await waitFor(() => evaluate(dashboard,"latestDetail?.id==="+JSON.stringify(requestID)+" && document.querySelectorAll('#evidence-list .runtime-source').length>"+match.index),"Chrome 실행 위치 링크");
       await evaluate(dashboard,"document.querySelectorAll('#evidence-list .runtime-source')["+match.index+"].click()");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#scripts').hidden && document.querySelector('#js-response-raw mark') && document.querySelector('#js-requests').value==="+JSON.stringify(match.location.asset)),"JS 트리의 캡처 소스로 이동");
-      const highlighted = await evaluate(dashboard,"(()=>{const raw=document.querySelector('#js-response-raw');const mark=raw.querySelector('mark');return {offset:mark.previousSibling.textContent.length-(raw.textContent.indexOf('\\r\\n\\r\\n')+4),text:mark.textContent,location:document.querySelector('#js-location').textContent};})()");
+      const highlighted = await evaluate(dashboard,`(() => {
+        const raw = document.querySelector('#js-response-raw');
+        const mark = raw.querySelector('mark');
+        return {offset:${textBefore}(mark).length - (raw.textContent.indexOf('\\r\\n\\r\\n') + 4),
+          text:mark.textContent,location:document.querySelector('#js-location').textContent};
+      })()`);
       assert.equal(highlighted.offset,match.offset);
       assert.equal(highlighted.text,String.fromCodePoint(match.source.codePointAt(match.offset)));
       assert(highlighted.location.includes(":" + match.frame.line + ":" + match.frame.column));
@@ -658,6 +664,12 @@ async function connect(url) {
     assert.equal(await evaluate(dashboard,"document.querySelector('#response-copy').textContent"),"복사");
     const rawGetResponse = await copied("response");
     assert.match(rawGetResponse,/^HTTP\/1\.1 200 OK\r?\n/);
+    assert(await evaluate(dashboard,`document.querySelector('#response-raw .http-status-code')?.textContent === '200 OK' &&
+      [...document.querySelectorAll('#response-raw .http-header-name')].some(node => node.textContent.toLowerCase() === 'content-type') &&
+      document.querySelector('#response-raw .http-json-key')?.textContent === '"result"' &&
+      document.querySelector('#response-raw .http-json-string')?.textContent === '"LOCAL_FIXTURE_GET"' &&
+      getComputedStyle(document.querySelector('#response-raw .http-json-key')).color !==
+        getComputedStyle(document.querySelector('#response-raw .http-json-string')).color`));
     const getResponse = await receiveCopiedResponse(wireMessage(rawGetResponse));
     assert.equal(getResponse.status,200);
     assert.deepEqual(getResponse.headers["set-cookie"],["fixture_one=alpha; Path=/; HttpOnly","fixture_two=beta; Path=/"]);
@@ -665,6 +677,9 @@ async function connect(url) {
     await selectRoute(dashboard,"POST /api/items/42/detail");
     await uiClick(dashboard,'[data-message-mode="request"]');
     await waitFor(() => evaluate(dashboard,"document.querySelector('#request-raw').textContent.startsWith('POST ')"),"POST 원문 표시");
+    assert(await evaluate(dashboard,`document.querySelector('#request-raw .http-method')?.textContent === 'POST' &&
+      document.querySelector('#request-raw .http-target')?.textContent === '/api/items/42/detail' &&
+      document.querySelector('#request-raw .http-json-key')?.textContent === '"label"'`));
     const postRaw = await copied("request");
     const postText = '{"label":"LOCAL_FIXTURE_POST 상품"}';
     assert.deepEqual(await receiveCopiedRequest(wireMessage(postRaw)),{target:"/api/items/42/detail",method:"POST",
@@ -1022,7 +1037,11 @@ async function connect(url) {
       await waitFor(() => evaluate(dashboard,"document.querySelectorAll('#occurrence-list .row > button').length===2"),"문자열 위치 두 개 표시");
       await evaluate(dashboard,"document.querySelectorAll('#occurrence-list .row > button')[" + (index-1) + "].click()");
       await waitFor(() => evaluate(dashboard,"!document.querySelector('#scripts').hidden && document.querySelector('#js-response-raw mark')?.textContent==='/api/items/export'"),"선택한 원문 위치에 노란 강조");
-      const selected = await evaluate(dashboard,"(()=>{const raw=document.querySelector('#js-response-raw');const mark=raw.querySelector('mark');return {id:document.querySelector('#js-requests').value,previous:mark.previousSibling.textContent.length,raw:raw.textContent};})()");
+      const selected = await evaluate(dashboard,`(() => {
+        const raw = document.querySelector('#js-response-raw');
+        const mark = raw.querySelector('mark');
+        return {id:document.querySelector('#js-requests').value,previous:${textBefore}(mark).length,raw:raw.textContent};
+      })()`);
       assert.equal(selected.id,fileId);
       const body = selected.raw.indexOf("\r\n\r\n")+4;
       assert.equal(selected.raw.slice(body),original);

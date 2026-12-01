@@ -1151,7 +1151,7 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   const requestHead = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,"");
   const displayRequest = formatPrettyBody(requestText, contentType, false);
   const requestRange = highlightSide === "request" ? remapRange(requestText, displayRequest, range) : null;
-  const requestMark = renderSourceText(part("request-raw"),requestHead,displayRequest,requestRange);
+  const requestMark = renderHttpMessage(part("request-raw"),requestHead,displayRequest,contentType,requestRange);
   part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(requestState);
 
   const body = record.response_body;
@@ -1175,20 +1175,91 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   responseCopy.disabled = !status;
   const displayResponse = status ? formatPrettyBody(responseText, responseType, prefix === "js-") : "";
   const responseRange = highlightSide === "response" ? remapRange(responseText, displayResponse, range) : null;
-  const responseMark = renderSourceText(part("response-raw"),head,displayResponse,responseRange);
+  const responseMark = renderHttpMessage(part("response-raw"),head,displayResponse,responseType,responseRange);
   return requestMark || responseMark;
 }
 
-function renderSourceText(output, head, text, range) {
-  if (range && range[0] >= 0 && range[1] > range[0] && range[1] <= text.length) {
-    const mark = document.createElement("mark");
-    mark.className = "source-mark";
-    mark.textContent = text.slice(...range);
-    output.replaceChildren(head + text.slice(0,range[0]),mark,text.slice(range[1]));
-    return mark;
+function appendSyntax(parent, value, style) {
+  if (style) add(parent,"span",value,style);
+  else if (value) parent.append(value);
+}
+
+function renderHttpHead(output, head) {
+  if (!head) return;
+  const [first,...headers] = head.split("\r\n");
+  const parts = first.match(/^(\S+) (\S+)(.*)$/);
+  if (!parts) output.append(first);
+  else if (parts[1].startsWith("HTTP/")) {
+    appendSyntax(output,parts[1],"http-protocol");
+    output.append(" ");
+    appendSyntax(output,parts[2] + parts[3], /^[45]/.test(parts[2]) ? "http-response-error" : "http-status-code");
+  } else {
+    appendSyntax(output,parts[1],"http-method");
+    output.append(" ");
+    appendSyntax(output,parts[2],"http-target");
+    appendSyntax(output,parts[3],"http-protocol");
   }
-  output.textContent = head + text;
-  return null;
+  for (const header of headers) {
+    output.append("\r\n");
+    const colon = header.indexOf(":");
+    if (colon < 0) output.append(header);
+    else {
+      appendSyntax(output,header.slice(0,colon),"http-header-name");
+      output.append(header.slice(colon));
+    }
+  }
+}
+
+function renderHttpMessage(output, head, text, contentType, range) {
+  const fragment = document.createDocumentFragment();
+  renderHttpHead(fragment,head);
+  const mark = sourceMark(text,range);
+  let cursor = 0;
+
+  function appendTo(end, style) {
+    if (end <= cursor) return;
+    if (mark && cursor <= range[0] && range[0] < end) {
+      if (cursor < range[0]) appendSyntax(fragment,text.slice(cursor,range[0]),style);
+      fragment.append(mark);
+      cursor = range[1];
+    }
+    if (cursor < end) {
+      appendSyntax(fragment,text.slice(cursor,end),style);
+      cursor = end;
+    }
+  }
+
+  // Keep DOM work bounded for large or minified bodies and append the rest as raw text.
+  if (/(?:\/|\+)json$/i.test(contentType.split(";",1)[0].trim())) {
+    const tokens = /("(?:[^"\\\r\n]|\\[^\r\n])*(?:"|$))([ \t\r\n]*:)?|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(?:true|false|null)\b/g;
+    let count = 0;
+    for (const match of text.slice(0,192_000).matchAll(tokens)) {
+      if (count++ === 2500) break;
+      const value = match[1] || match[0];
+      const style = match[1] ? (match[2] ? "http-json-key" : "http-json-string") :
+        match[3] ? "http-json-number" : "http-json-literal";
+      appendTo(match.index);
+      appendTo(match.index + value.length,style);
+    }
+  }
+  appendTo(text.length);
+  output.replaceChildren(fragment);
+  return mark;
+}
+
+function sourceMark(text, range) {
+  if (!(range && range[0] >= 0 && range[1] > range[0] && range[1] <= text.length)) return null;
+  const mark = document.createElement("mark");
+  mark.className = "source-mark";
+  mark.textContent = text.slice(...range);
+  return mark;
+}
+
+function renderSourceText(output, head, text, range) {
+  const mark = sourceMark(text,range);
+  if (mark) output.replaceChildren(head + text.slice(0,range[0]),mark,text.slice(range[1]));
+  else output.textContent = head + text;
+  return mark;
 }
 
 async function copyExchange(prefix, side) {
