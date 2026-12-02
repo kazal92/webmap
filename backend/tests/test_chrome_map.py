@@ -1276,3 +1276,44 @@ def test_vendor_and_noise_strings_filtered_while_calls_preserved():
     assert ("STRING", "/2000/svg") not in a_refs
     assert ("STRING", "/resources/js/dhtmlxSuite_v51/codebase/imgs/") not in a_refs
     assert ("STRING", "/") not in a_refs
+
+
+def test_js_and_html_parameter_keys_extracted():
+    from app.chrome_analysis import analyze_asset, analyze_html_document, parse_asset
+    from types import SimpleNamespace
+
+    js_source = """
+        const payload = { userId: 1, otp: "123" };
+        fetch("/api/verify", { method: "POST", body: JSON.stringify(payload) });
+        const fd = new FormData();
+        fd.append("avatar", fileInput);
+        fd.set("note", "hi");
+        fetch("/api/upload", { method: "POST", body: fd });
+        axios.post("/api/items", { title: "a" }, { params: { lang: "ko" } });
+        $.post("/api/jq", { token: "t" });
+        $.get("/api/jq-get", { page: 1 });
+        const request = (cfg) => axios({ baseURL: "https://api.example.com", method: cfg.method, url: cfg.url });
+        request({ url: "/orders", method: "POST", params: { amount: 10 } });
+    """
+    analyzed = analyze_asset(
+        SimpleNamespace(id="js1", url="https://app.example.com/app.js"),
+        ["https://app.example.com/"], parse_asset(js_source, None),
+    )
+    by_path = {r["path"]: r["fields"] for r in analyzed["references"] if r["kind"] == "CALL"}
+    assert by_path["/api/verify"] == [{"kind": "JSON 본문", "names": ["otp", "userId"], "source": "JS 호출식"}]
+    assert by_path["/api/upload"] == [{"kind": "JSON 본문", "names": ["avatar", "note"], "source": "JS 호출식"}]
+    assert by_path["/api/items"] == [
+        {"kind": "query", "names": ["lang"], "source": "JS 호출식"},
+        {"kind": "JSON 본문", "names": ["title"], "source": "JS 호출식"},
+    ]
+    assert by_path["/api/jq"] == [{"kind": "JSON 본문", "names": ["token"], "source": "JS 호출식"}]
+    assert by_path["/api/jq-get"] == [{"kind": "query", "names": ["page"], "source": "JS 호출식"}]
+    assert by_path["/orders"] == [{"kind": "JSON 본문", "names": ["amount"], "source": "JS 호출식"}]
+
+    html = '<form method="post" action="/api/login/process"><input name="_csrf"><input name="userId"><select name="role"></select></form>'
+    doc = SimpleNamespace(
+        id="doc1", url="https://app.example.com/login", resource="Document", media="text/html",
+        response_body=SimpleNamespace(state="available", text=html),
+    )
+    html_refs = analyze_html_document(doc)
+    assert html_refs[0]["fields"] == [{"kind": "폼 본문", "names": ["_csrf", "role", "userId"], "source": "HTML 폼"}]

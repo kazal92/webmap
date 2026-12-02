@@ -89,13 +89,17 @@ def request_fields(row):
 
 def js_fields(call):
     fields = []
+    query_names = set()
     try:
-        query = urlsplit(call["target"] or "").query
-        names = sorted({name for name, _ in parse_qsl(query, keep_blank_values=True) if DYNAMIC not in name})
-        if names:
-            fields.append({"kind": "query", "names": names, "source": "JS 호출식"})
+        query = urlsplit(call.get("target") or "").query
+        query_names.update(name for name, _ in parse_qsl(query, keep_blank_values=True) if DYNAMIC not in name)
     except ValueError:
         pass
+    for name in call.get("queryFields") or []:
+        if name and DYNAMIC not in name:
+            query_names.add(name)
+    if query_names:
+        fields.append({"kind": "query", "names": sorted(query_names), "source": "JS 호출식"})
     if call.get("fields"):
         fields.append({"kind": "JSON 본문", "names": sorted(set(call["fields"])), "source": "JS 호출식"})
     return fields
@@ -436,6 +440,7 @@ class _DocumentParser(HTMLParser):
         self.forms = []
         self.links = []
         self.scripts = []
+        self._current_form = None
         self._in_script = False
         self._script_pos = (1, 1)
         self._script_buf = []
@@ -448,7 +453,21 @@ class _DocumentParser(HTMLParser):
             action = attr.get("action", "").strip()
             if action and not action.lower().startswith(_IGNORED_SCHEMES):
                 method = attr.get("method", "GET").strip().upper() or "GET"
-                self.forms.append((action, method if method in HTTP_METHODS else "GET", line, col + 1))
+                form = {
+                    "action": action,
+                    "method": method if method in HTTP_METHODS else "GET",
+                    "line": line,
+                    "col": col + 1,
+                    "fields": set(),
+                }
+                self.forms.append(form)
+                self._current_form = form
+            else:
+                self._current_form = None
+        elif name in {"input", "select", "textarea", "button"} and self._current_form is not None:
+            field_name = attr.get("name", "").strip()
+            if field_name:
+                self._current_form["fields"].add(field_name)
         elif name == "a":
             href = attr.get("href", "").strip()
             if href and not href.lower().startswith(_IGNORED_SCHEMES):
@@ -461,7 +480,10 @@ class _DocumentParser(HTMLParser):
                 self._script_buf = []
 
     def handle_endtag(self, tag):
-        if tag.lower() == "script" and self._in_script:
+        name = tag.lower()
+        if name == "form":
+            self._current_form = None
+        elif name == "script" and self._in_script:
             self._in_script = False
             code = "".join(self._script_buf)
             if code.strip():
@@ -484,13 +506,21 @@ def analyze_html_document(row):
         return []
     doc_url = urlsplit(row.url)._replace(query="", fragment="").geturl()
     references = []
-    for action, method, line, col in parser_inst.forms:
+    for form in parser_inst.forms:
+        action = form["action"]
+        method = form["method"]
         address = url_reference(doc_url, action, known_call=True)
         if address and address[1]:
+            field_names = sorted(form["fields"])
+            fields = [{
+                "kind": "query" if method == "GET" else "폼 본문",
+                "names": field_names,
+                "source": "HTML 폼",
+            }] if field_names else []
             references.append({
-                "asset": str(row.id), "url": row.url, "line": line, "column": col,
+                "asset": str(row.id), "url": row.url, "line": form["line"], "column": form["col"],
                 "kind": "CALL", "method": method, "target": action,
-                "origin": address[0], "path": address[1], "dynamic": False, "fields": [],
+                "origin": address[0], "path": address[1], "dynamic": False, "fields": fields,
             })
     for href, line, col in parser_inst.links:
         address = url_reference(doc_url, href, known_call=False)

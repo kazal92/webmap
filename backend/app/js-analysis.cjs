@@ -430,12 +430,53 @@ function objectKeys(node) {
   return node.properties.flatMap(entry => entry.type === "ObjectProperty" && !entry.computed &&
     ["Identifier", "StringLiteral"].includes(entry.key.type) ? [entry.key.name ?? entry.key.value] : []).slice(0, 100);
 }
-function add(path, library, method, address, base=null, fields=[]) {
+function extractObjectKeys(path, node, seen = new Set()) {
+  if (!node) return [];
+  if (node.type === "ObjectExpression") return objectKeys(node);
+  if (node.type === "CallExpression" && dotted(node.callee) === "JSON.stringify"
+      && !path.scope.getBinding("JSON")) {
+    return extractObjectKeys(path, node.arguments[0], seen);
+  }
+  if (node.type === "NewExpression" && dotted(node.callee) === "URLSearchParams") {
+    return extractObjectKeys(path, node.arguments[0], seen);
+  }
+  if (node.type === "Identifier") {
+    if (seen.has(node.name) || seen.size >= 16) return [];
+    const binding = path.scope.getBinding(node.name);
+    if (!binding?.constant || !binding.path.isVariableDeclarator()) return [];
+    const init = binding.path.node.init;
+    if (!init) return [];
+    if (init.type === "ObjectExpression") return objectKeys(init);
+    const calleeName = init.type === "NewExpression" ? dotted(init.callee) : "";
+    if (calleeName === "FormData" || calleeName === "URLSearchParams") {
+      const keys = new Set(calleeName === "URLSearchParams" ? objectKeys(init.arguments[0]) : []);
+      for (const ref of binding.referencePaths || []) {
+        const mem = ref.parentPath;
+        const call = mem?.parentPath;
+        if (!mem?.isMemberExpression({computed:false}) || mem.get("object").node !== ref.node) continue;
+        const propName = mem.node.property?.name;
+        if ((propName === "append" || propName === "set") && call?.isCallExpression()
+            && call.get("callee").node === mem.node) {
+          const arg0 = call.node.arguments[0];
+          if (arg0?.type === "StringLiteral" && arg0.value) keys.add(arg0.value);
+        }
+        if (keys.size >= 100) break;
+      }
+      return [...keys].slice(0, 100);
+    }
+    const next = new Set(seen);
+    next.add(node.name);
+    return extractObjectKeys(binding.path, init, next);
+  }
+  return [];
+}
+function add(path, library, method, address, base=null, fields=[], queryFields=[]) {
   if (calls.length >= 5000) return;
   calls.push({library,method:methods.has(method) ? method : null,
     target:address.value,dynamic:address.dynamic,base,function:functionRef(path.getFunctionParent()),...location(path.node),
     ...(input.strings ? {range:[path.node.start,path.node.end]} : {}),
-    ...(input.strings && fields.length ? {fields} : {})});
+    ...(input.strings && fields.length ? {fields} : {}),
+    ...(input.strings && queryFields.length ? {queryFields} : {})});
 }
 function selectMethod(config, key, fallback) {
   if (!config) return fallback;
@@ -710,30 +751,37 @@ traverse(ast,{
     }
     if (d==="fetch" && !path.scope.getBinding("fetch") || d==="window.fetch" || d==="globalThis.fetch") {
       const body=input.strings ? property(b,"body") : null;
-      const fields=body?.type === "CallExpression" && dotted(body.callee) === "JSON.stringify" &&
-        !path.scope.getBinding("JSON") ? objectKeys(body.arguments[0]) : [];
+      const fields=extractObjectKeys(path, body);
       return add(path,"fetch",selectMethod(b,"method","GET"),boundLiteral(path,a),null,fields);
     }
     if (isBundledAxios(path,c)) {
       const config = a?.type==="ObjectExpression" ? a : b;
+      const fields = input.strings && config ? extractObjectKeys(path, property(config,"data")) : [];
+      const queryFields = input.strings && config ? extractObjectKeys(path, property(config,"params")) : [];
       return add(path,"axios",selectMethod(config,"method","GET"),
         boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),
-        staticBase(path,config));
+        staticBase(path,config),fields,queryFields);
     }
     if (c.type==="Identifier") {
       const directBase = clientBase(path,c);
       if (directBase !== undefined) {
         const config = a?.type==="ObjectExpression" ? a : b;
+        const fields = input.strings && config ? extractObjectKeys(path, property(config,"data")) : [];
+        const queryFields = input.strings && config ? extractObjectKeys(path, property(config,"params")) : [];
         return add(path,"axios",selectMethod(config,"method","GET"),
           boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),
-          directBase);
+          directBase,fields,queryFields);
       }
     }
     if (c.type==="MemberExpression" && !c.computed) {
       const method=dotted(c.property).toUpperCase();
       const base=clientBase(path,c.object);
       if (methods.has(method) && (isBundledAxios(path,c.object) || base !== undefined)) {
-        return add(path,"axios",method,boundLiteral(path,a),base);
+        const arg2 = n.arguments[2];
+        const hasBody = method === "POST" || method === "PUT" || method === "PATCH";
+        const fields = input.strings && hasBody ? extractObjectKeys(path, b) : [];
+        const queryFields = input.strings ? extractObjectKeys(path, property(hasBody ? arg2 : b, "params")) : [];
+        return add(path,"axios",method,boundLiteral(path,a),base,fields,queryFields);
       }
       const binding=c.object.type==="Identifier" && path.scope.getBinding(c.object.name);
       const init=binding?.constant && binding.path.isVariableDeclarator() && binding.path.node.init;
@@ -743,16 +791,24 @@ traverse(ast,{
     }
     if (d==="$.ajax" || d==="jQuery.ajax") {
       const config = a?.type==="ObjectExpression" ? a : b;
-      return add(path,"jQuery.ajax",selectMethod(config,property(config,"method")?"method":"type","GET"),
-        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a));
+      const m = selectMethod(config,property(config,"method")?"method":"type","GET");
+      const rawData = input.strings && config ? extractObjectKeys(path, property(config,"data")) : [];
+      const isQuery = m === "GET" || m === "HEAD";
+      return add(path,"jQuery.ajax",m,
+        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),
+        null, isQuery ? [] : rawData, isQuery ? rawData : []);
     }
     if (d==="$.post" || d==="jQuery.post") {
+      const dataNode = a?.type==="ObjectExpression" ? property(a,"data") : b;
+      const fields = input.strings ? extractObjectKeys(path, dataNode) : [];
       return add(path,"jQuery.post","POST",
-        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a));
+        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),null,fields);
     }
     if (d==="$.get" || d==="jQuery.get" || d==="$.getJSON" || d==="jQuery.getJSON") {
+      const dataNode = a?.type==="ObjectExpression" ? property(a,"data") : b;
+      const queryFields = input.strings ? extractObjectKeys(path, dataNode) : [];
       return add(path,"jQuery.get","GET",
-        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a));
+        boundLiteral(path,a?.type==="ObjectExpression" ? property(a,"url") : a),null,[],queryFields);
     }
     const definition = resolveCalleeFunction(path.get("callee"));
     if (definition) {
@@ -771,7 +827,26 @@ traverse(ast,{
               method = mVal && !mVal.dynamic && mVal.value ? mVal.value.toUpperCase() : wrap.method.fallback;
             }
           }
-          add(path, wrap.library, method, addr, wrap.base);
+          let fields = [];
+          let queryFields = [];
+          if (input.strings) {
+            if (urlArg?.type === "ObjectExpression") {
+              const bodyKeys = extractObjectKeys(path, property(urlArg,"data") || property(urlArg,"body"));
+              const paramKeys = extractObjectKeys(path, property(urlArg,"params"));
+              if (bodyKeys.length) {
+                fields = bodyKeys;
+                queryFields = paramKeys;
+              } else if (paramKeys.length && (method === "POST" || method === "PUT" || method === "PATCH")) {
+                fields = paramKeys;
+              } else {
+                queryFields = paramKeys;
+              }
+            } else if (n.arguments[1] && wrap.url.index !== 1 && wrap.method.index !== 1
+                && (method === "POST" || method === "PUT" || method === "PATCH")) {
+              fields = extractObjectKeys(path, n.arguments[1]);
+            }
+          }
+          add(path, wrap.library, method, addr, wrap.base, fields, queryFields);
         }
       }
       if (c.type === "Identifier" && edges.length < 5000) {

@@ -287,8 +287,13 @@ function isObservedRoute(route) {
   return route.sources.includes("HTTP");
 }
 
+function isCallRoute(route) {
+  return route.sources.includes("CALL") || route.sources.includes("TEMPLATE");
+}
+
 function routesForSource(source) {
   if (source === "js") return sessionData.jsRoutes;
+  if (source === "js-calls") return sessionData.jsRoutes.filter(isCallRoute);
   const http = sessionData.routes.filter(isObservedRoute);
   return source === "all" ? [...http,...sessionData.jsRoutes] : http;
 }
@@ -605,11 +610,13 @@ function sitemapGraphPositions({nodes,edges}, direction = "horizontal") {
 
 function renderGraph() {
   const query = searchQuery("graph-query");
-  const jsOnly = routeSource === "js";
+  const jsOnly = routeSource === "js" || routeSource === "js-calls";
   const routes = visibleRoutes().filter(route => matchesRoute(route,query));
   const hasRoutes = routes.length > 0;
   const ready = typeof cytoscape === "function";
-  el("graph-message").textContent = ready ? (jsOnly && !query ? "JS에서만 발견한 경로가 없습니다." : "표시할 경로가 없습니다.") :
+  el("graph-message").textContent = ready ? (jsOnly && !query ?
+    (routeSource === "js-calls" ? "JS 호출식에서만 발견한 경로가 없습니다." : "JS에서만 발견한 경로가 없습니다.") :
+    "표시할 경로가 없습니다.") :
     "그래프 라이브러리를 불러올 수 없습니다. npm --prefix backend ci 실행 후 다시 열어 주세요.";
   el("graph-message").hidden = ready && hasRoutes;
   el("graph-legend").hidden = routeSource === "http";
@@ -870,7 +877,8 @@ function renderTree() {
     }
   }
   if (routes.length) writeTree(output,routeHierarchy(routes));
-  else add(output, "p", query ? "검색 결과가 없습니다." : hidden ? "숨긴 경로가 없습니다." : routeSource === "js" ?
+  else add(output, "p", query ? "검색 결과가 없습니다." : hidden ? "숨긴 경로가 없습니다." : routeSource === "js-calls" ?
+    "JS 호출식에서만 발견한 경로가 없습니다." : routeSource === "js" ?
     "JS에서만 발견한 경로가 없습니다." : "관찰한 요청이나 경로가 아직 없습니다.");
   el("route-tree").replaceChildren(output);
   updateSelection();
@@ -1821,7 +1829,7 @@ function renderJsReferences(entries, captured, observed) {
       !ref.method || ref.method === route.method) : [];
     for (const match of matches) {
       button(row,"HTTP 관찰 · " + match.method,() => {
-        if (routeSource === "js") setRouteSource("http");
+        if (routeSource === "js" || routeSource === "js-calls") setRouteSource("http");
         setView("routes");
         pickRoute(match.id);
       });
@@ -2433,7 +2441,8 @@ function changeSite(id, origin = "") {
   el("privacy-scan").disabled = false;
   el("privacy-prev").disabled = el("privacy-next").disabled = true;
   const savedSource = id && localStorage.getItem(routeSourceStorageKey());
-  setRouteSource(savedSource === "true" || savedSource === "all" ? "all" : savedSource === "js" ? "js" : "http");
+  setRouteSource(savedSource === "true" || savedSource === "all" ? "all" :
+    savedSource === "js-calls" ? "js-calls" : savedSource === "js" ? "js" : "http");
   stringIndexRevision = "";
   sessionData = {routes:[],jsRoutes:[],assets:[],scripts:[],sensitive:[]};
   reviewContext = null;
