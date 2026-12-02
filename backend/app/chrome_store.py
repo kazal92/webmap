@@ -501,7 +501,8 @@ class ChromeStore:
                 raise FileNotFoundError(self.path)
             return [json.loads(row[0]) for row in db.execute("""
                 SELECT message FROM chrome_records
-                WHERE site=? AND capture=? AND json_extract(message,'$.response_body.state')='available'
+                WHERE site IN (SELECT id FROM chrome_sites WHERE project=(SELECT project FROM chrome_sites WHERE id=?))
+                  AND capture=? AND json_extract(message,'$.response_body.state')='available'
                   AND instr(lower(json_extract(message,'$.url')), '.map')>0
             """, (site, capture))]
 
@@ -872,7 +873,7 @@ class ChromeStore:
             row = db.execute("SELECT capture FROM chrome_records WHERE site=? AND id=?", (site, record)).fetchone()
             if row is None:
                 return []
-            return [*self.stored_references(db, site, row["capture"]),
+            return [*self.stored_references(db, site, row["capture"], include_project=True),
                     *self.other_linked_references(db, site, row["capture"])]
 
     @staticmethod

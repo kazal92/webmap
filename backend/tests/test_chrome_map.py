@@ -1007,8 +1007,19 @@ def test_subdomain_scope_captures_and_routes_cross_origin_js_and_http(tmp_path):
             "at": 1, "resource": "Script", "method": "GET", "status": 200,
             "request_body": {"state": "none"}, "response_body": {"state": "available", "text": js_text},
         }).status_code == 200
+        sub_js = str(uuid4())
+        sub_text = f'fetch("{api_origin}/api/from-subdomain");'
+        web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": sub_js, "url": api_origin + "/assets/client.js", "document": root_origin + "/",
+            "at": 1.5, "resource": "Script", "method": "GET", "status": 200,
+            "request_body": {"state": "none"}, "response_body": {"state": "available", "text": sub_text},
+        }).raise_for_status()
+        root_live = web.get(f"{SESSIONS}/{sid}/map").raise_for_status().json()
+        assert {asset["id"] for asset in root_live["assets"]} == {js_id}
+        assert {script["id"] for script in root_live["scripts"]} == {js_id}
+        weather = str(uuid4())
         assert web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
-            "id": str(uuid4()), "url": api_origin + "/api/weather", "document": root_origin + "/",
+            "id": weather, "url": api_origin + "/api/weather", "document": root_origin + "/",
             "at": 2, "resource": "Fetch", "method": "GET", "status": 200,
             "request_body": {"state": "none"}, "response_body": {"state": "available", "text": '{"ok":true}'},
         }).status_code == 200
@@ -1030,6 +1041,9 @@ def test_subdomain_scope_captures_and_routes_cross_origin_js_and_http(tmp_path):
         api_site = sites[api_origin + ":443"]
 
         saved_map = web.get(f"{SITES}/{api_site}/map").raise_for_status().json()
+        assert [(asset["id"], asset["status"], asset["indexed"]) for asset in saved_map["assets"]] == [
+            (sub_js, "OK", True),
+        ]
         routes = {route["path"]: route for route in saved_map["routes"]}
         assert "/api/weather" in routes
         assert set(routes["/api/weather"]["sources"]) == {"CALL", "HTTP"}
@@ -1041,11 +1055,28 @@ def test_subdomain_scope_captures_and_routes_cross_origin_js_and_http(tmp_path):
         assert len(refs) == 1 and refs[0]["asset"] == js_id
         script_body = web.get(f"{SITES}/{api_site}/scripts/{js_id}").raise_for_status().json()
         assert script_body["response_body"]["text"] == js_text
+        weather_refs = web.get(f"{SITES}/{api_site}/records/{weather}/references").raise_for_status().json()
+        assert any(ref["asset"] == js_id and ref["match"] == "EXACT" for ref in weather_refs)
 
         other = web.post("/api/v1/chrome/projects", headers=ACTION, json={"name": "격리"}).raise_for_status().json()["id"]
         other_open = web.post(CAPTURE + "start", headers=EXTENSION,
                               json={"origin": api_origin, "project": other}).raise_for_status().json()
         assert web.get(f"{SITES}/{other_open['site']}/scripts/{js_id}").status_code == 404
+
+    with TestClient(create_app(config), base_url="http://127.0.0.1:8765",
+                    client=("127.0.0.1", 50000)) as restarted:
+        site_url = f"{SITES}/{api_site}"
+        script = restarted.get(f"{site_url}/scripts/{sub_js}").raise_for_status().json()
+        assert script["response_body"]["text"] == sub_text
+        assert any(ref["path"] == "/api/from-subdomain" and ref["kind"] == "CALL" for ref in script["references"])
+        # The previous writer left the source intact but did not persist its analysis.
+        for db_path in (tmp_path / "projects").glob("*/chrome-map.sqlite3"):
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE chrome_scripts SET analysis=NULL WHERE site=? AND id=?", (api_site, sub_js))
+        assert restarted.get(site_url + "/map").raise_for_status().json()["assets"][0]["status"] == "INCOMPLETE"
+        assert restarted.post(site_url + "/js/reanalyze", headers=ACTION, json={}).raise_for_status().json()["reanalyzed"] == 1
+        restored = restarted.get(site_url + "/map").raise_for_status().json()["assets"][0]
+        assert restored["status"] == "OK" and restored["indexed"]
 
 
 def test_generic_base_url_wrappers_env_objects_and_route_string_preservation():

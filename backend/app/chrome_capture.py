@@ -527,8 +527,14 @@ def router(token, config, *, host, port, token_override=False):
                     for target_origin in sorted(target_origins):
                         origin_routes = session.route_index(rows, snapshot["references"], scope=target_origin)
                         project.save_analysis(target_origin, snapshot["references"], origin_routes.values(), session.project)
-                    project.save_scripts(archive_site_id(session.scope, session.project), str(session.id),
-                                         session.scripts(), snapshot, session.runtime_links())
+                    scripts_by_origin = defaultdict(list)
+                    for script in session.scripts():
+                        scripts_by_origin[origin(script["url"])].append(script)
+                    links = session.runtime_links()
+                    for script_origin, scripts in scripts_by_origin.items():
+                        project.save_scripts(archive_site_id(script_origin, session.project), str(session.id),
+                                             scripts, snapshot, links)
+                        links = []
                 except (OSError, sqlite3.Error):
                     session.archive_error = True
                 else:
@@ -845,10 +851,12 @@ def router(token, config, *, host, port, token_override=False):
     def map_view(sid: UUID):
         session = existing(sid)
         analysis = session.current()
+        assets = [asset for asset in analysis["assets"] if origin(asset["url"]) == session.scope]
+        asset_ids = {asset["id"] for asset in assets}
         return {
-            "routes": list(analysis["routes"].values()), "assets": analysis["assets"],
-            "scripts": session.scripts(),
-            "sensitive": analysis["sensitive"],
+            "routes": list(analysis["routes"].values()), "assets": assets,
+            "scripts": [script for script in session.scripts() if origin(script["url"]) == session.scope],
+            "sensitive": [item for item in analysis["sensitive"] if item["asset"] in asset_ids],
             "linked_fragments": sorted({ref["fragment"] for ref in analysis["references"]
                                         if ref.get("fragment") and ref["origin"] == session.scope}),
         }
@@ -959,7 +967,8 @@ def router(token, config, *, host, port, token_override=False):
         for session in linked:
             for group in session.current()["strings"]:
                 for position in group["positions"]:
-                    merge(group, {**position, "session": str(session.id)})
+                    if origin(position["url"]) == session.scope:
+                        merge(group, {**position, "session": str(session.id)})
         if project is not None:
             archived = store_call(list, project.strings(site, str(search.asset) if search.asset else None))
             for entry in archived:
@@ -982,9 +991,12 @@ def router(token, config, *, host, port, token_override=False):
     @api.post(SAVED_PREFIX + "/{site}/js/reanalyze")
     def reanalyze_saved_js(site: str):
         project = project_for_site(site)
+        meta = store_call(project.site_meta, site)
+        if meta is None:
+            raise HTTPException(404)
         with sessions_lock:
             live = {str(session.id) for session in sessions.values()
-                    if archive_site_id(session.scope, session.project) == site
+                    if session.project == meta["project"] and session.allows(meta["origin"])
                     and (session.state in {"active", "paused"} or session.scheduled)}
         with analysis_gate:
             reanalyzed = store_call(reanalyze_saved_site, project, site, live)

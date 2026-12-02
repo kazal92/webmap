@@ -2558,9 +2558,12 @@ async function refresh() {
     if (generation !== projectGeneration || siteId !== sid) return;
     const previousRoute = selectedRoute();
     const retained = captures.filter(([,data]) => data);
-    if (!localStorage.getItem(routeSourceStorageKey()) && (archived?.linked_fragments?.length ||
-        retained.some(([,data]) => data.linked_fragments?.length))) setRouteSource("all");
     sessionData = combineMaps(archived || {routes:[]},retained);
+    if (!localStorage.getItem(routeSourceStorageKey())) {
+      const onlyJs = sessionData.jsRoutes.length > 0 && !sessionData.routes.some(isObservedRoute);
+      const hasLinked = archived?.linked_fragments?.length || retained.some(([,data]) => data.linked_fragments?.length);
+      setRouteSource(onlyJs || hasLinked ? "all" : "http");
+    }
     const stringAssets = sessionData.assets.filter(row => row.status === "OK" && (!row.archived || row.indexed));
     const index = stringAssets.map(row => row.id).sort().join();
     if (stringIndexRevision !== index) resetStrings();
