@@ -193,7 +193,7 @@ async function showPosition(item, anchor) {
     const start = Math.max(0,from - 120);
     const end = Math.min(text.length,Math.max(from + 160,Math.min(to + 60,from + 360)));
     const snippet = text.slice(start,end) + (end < text.length ? "…" : "");
-    renderSourceText(output,header + (start ? "…" : ""),snippet,[from - start,Math.min(to,end) - start]);
+    renderSourceText(output,header + (start ? "…" : ""),snippet,[from - start,Math.min(to,end) - start],"javascript");
     open.disabled = false;
     open.onclick = () => openJsOccurrence({...item,asset,session:sid,range});
   } catch (error) {
@@ -1151,7 +1151,7 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   const requestHead = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,"");
   const displayRequest = formatPrettyBody(requestText, contentType, false);
   const requestRange = highlightSide === "request" ? remapRange(requestText, displayRequest, range) : null;
-  const requestMark = renderHttpMessage(part("request-raw"),requestHead,displayRequest,contentType,requestRange);
+  const requestMark = renderHttpMessage(part("request-raw"),requestHead,displayRequest,syntaxLanguage(contentType),requestRange);
   part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(requestState);
 
   const body = record.response_body;
@@ -1175,7 +1175,8 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   responseCopy.disabled = !status;
   const displayResponse = status ? formatPrettyBody(responseText, responseType, prefix === "js-") : "";
   const responseRange = highlightSide === "response" ? remapRange(responseText, displayResponse, range) : null;
-  const responseMark = renderHttpMessage(part("response-raw"),head,displayResponse,responseType,responseRange);
+  const responseLanguage = syntaxLanguage(responseType || record.media, url.pathname) || (prefix === "js-" ? "javascript" : "");
+  const responseMark = renderHttpMessage(part("response-raw"),head,displayResponse,responseLanguage,responseRange);
   return requestMark || responseMark;
 }
 
@@ -1210,9 +1211,32 @@ function renderHttpHead(output, head) {
   }
 }
 
-function renderHttpMessage(output, head, text, contentType, range) {
-  const fragment = document.createDocumentFragment();
-  renderHttpHead(fragment,head);
+function syntaxLanguage(contentType = "", path = "") {
+  const media = (contentType || "").split(";",1)[0].trim().toLowerCase();
+  if (/(?:\/|\+)json$/.test(media)) return "json";
+  if (/(?:\/|\+)xml$/.test(media)) return "xml";
+  if (media === "text/html") return "html";
+  if (media === "text/css") return "css";
+  if (/\/(?:x-)?(?:java|ecma)script$/.test(media)) return "javascript";
+  if (media && media !== "text/plain" && media !== "application/octet-stream") return "";
+  const extension = path.match(/\.(js|mjs|cjs|json|xml|svg|html?|css)$/i)?.[1].toLowerCase();
+  return ({js:"javascript",mjs:"javascript",cjs:"javascript",json:"json",xml:"xml",
+    svg:"xml",html:"html",htm:"html",css:"css"})[extension] || "";
+}
+
+function* syntaxPieces(tokens, style = "") {
+  for (const token of tokens) {
+    if (typeof token === "string") {
+      yield [token.length,style];
+    } else {
+      const tokenStyle = ["token",token.type,...(Array.isArray(token.alias) ? token.alias : token.alias ? [token.alias] : [])].join(" ");
+      if (typeof token.content === "string") yield [token.content.length,tokenStyle];
+      else yield* syntaxPieces(token.content,tokenStyle);
+    }
+  }
+}
+
+function renderSyntaxBody(fragment, text, range, language) {
   const mark = sourceMark(text,range);
   let cursor = 0;
 
@@ -1229,20 +1253,33 @@ function renderHttpMessage(output, head, text, contentType, range) {
     }
   }
 
-  // Keep DOM work bounded for large or minified bodies and append the rest as raw text.
-  if (/(?:\/|\+)json$/i.test(contentType.split(";",1)[0].trim())) {
-    const tokens = /("(?:[^"\\\r\n]|\\[^\r\n])*(?:"|$))([ \t\r\n]*:)?|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(?:true|false|null)\b/g;
+  const prism = globalThis.Prism;
+  const grammar = language && prism?.languages?.[language];
+  if (grammar && text) {
+    // Bound tokenization and DOM cost for large bundles while preserving every character.
+    const prefix = text.slice(0,language === "json" ? 192_000 : 64_000);
+    let pieces;
+    try {
+      pieces = prism.tokenize(prefix,grammar);
+    } catch {
+      pieces = [];
+    }
+    let offset = 0;
     let count = 0;
-    for (const match of text.slice(0,192_000).matchAll(tokens)) {
+    for (const [length,style] of syntaxPieces(pieces)) {
       if (count++ === 2500) break;
-      const value = match[1] || match[0];
-      const style = match[1] ? (match[2] ? "http-json-key" : "http-json-string") :
-        match[3] ? "http-json-number" : "http-json-literal";
-      appendTo(match.index);
-      appendTo(match.index + value.length,style);
+      offset += length;
+      appendTo(offset,style);
     }
   }
   appendTo(text.length);
+  return mark;
+}
+
+function renderHttpMessage(output, head, text, language, range) {
+  const fragment = document.createDocumentFragment();
+  renderHttpHead(fragment,head);
+  const mark = renderSyntaxBody(fragment,text,range,language);
   output.replaceChildren(fragment);
   return mark;
 }
@@ -1255,7 +1292,14 @@ function sourceMark(text, range) {
   return mark;
 }
 
-function renderSourceText(output, head, text, range) {
+function renderSourceText(output, head, text, range, language) {
+  if (language) {
+    const fragment = document.createDocumentFragment();
+    fragment.append(head);
+    const mark = renderSyntaxBody(fragment,text,range,language);
+    output.replaceChildren(fragment);
+    return mark;
+  }
   const mark = sourceMark(text,range);
   if (mark) output.replaceChildren(head + text.slice(0,range[0]),mark,text.slice(range[1]));
   else output.textContent = head + text;
@@ -1800,7 +1844,7 @@ function showJsExchange(record, captured, focus) {
     el("js-response-meta").textContent = "저장된 JS 소스 · " + labels[observedBodyState(body)];
     el("js-response-copy").textContent = "JS 소스 복사";
     el("js-response-copy").disabled = body.text == null;
-    mark = renderSourceText(el("js-response-raw"),"",displayText,displayRange);
+    mark = renderSourceText(el("js-response-raw"),"",displayText,displayRange,"javascript");
   } else {
     showHttpStatus("js-http-status",record.status ?? record.wire_status,record.status_phrase);
     mark = renderExchange(record,"js-",range);

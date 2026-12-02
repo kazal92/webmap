@@ -51,10 +51,12 @@ body.resizing-routes{cursor:col-resize;user-select:none}
 .http-status-code{color:#075c48;font-weight:700}
 .http-response-error{color:#a12735;font-weight:700}
 .http-protocol{color:#53646a}
-.http-target,.http-json-key{color:#214e91}
-.http-header-name,.http-json-literal{color:#6b3d91}
-.http-json-number{color:#4e590e}
-.http-json-string{color:#8b421b}
+.http-target,pre .token:is(.property,.attr-name,.function,.selector){color:#214e91}
+.http-header-name,pre .token:is(.boolean,.null,.keyword,.atrule){color:#6b3d91}
+pre .token:is(.number,.unit){color:#4e590e}
+pre .token:is(.string,.attr-value,.url,.regex){color:#8b421b}
+pre .token:is(.tag,.builtin,.class-name){color:#075c48}
+pre .token:is(.comment,.prolog,.doctype){color:#53646a}
 pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;font:13px/1.45 ui-monospace,monospace}
 :is(.http-pane,#source-preview) pre{background:#f4f8f6;color:#24343b;white-space:pre;overflow-wrap:normal;max-height:56vh;font-size:13px;line-height:1.65}
 #route-inspector,#js-inspector{padding:0}

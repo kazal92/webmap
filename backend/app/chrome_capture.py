@@ -651,16 +651,24 @@ def router(token, config, *, host, port, token_override=False):
     def styles():
         return FileResponse(assets_dir / "chrome-map.css", media_type="text/css")
 
-    @api.get("/chrome-map/cytoscape.js")
-    def graph_library():
-        suffix = Path("cytoscape/dist/cytoscape.min.js")
+    def node_module_asset(suffix):
         candidates = [assets_dir.parent / "node_modules" / suffix, Path.cwd() / "backend/node_modules" / suffix]
         if modules := os.environ.get("WEBMAP_NODE_MODULES"):
             candidates.insert(0, Path(modules) / suffix)
         for path in candidates:
             if path.is_file():
-                return FileResponse(path, media_type="text/javascript")
+                return path
         raise HTTPException(404, "npm --prefix backend ci")
+
+    @api.get("/chrome-map/cytoscape.js")
+    def graph_library():
+        return FileResponse(node_module_asset("cytoscape/dist/cytoscape.min.js"), media_type="text/javascript")
+
+    @api.get("/chrome-map/prism.js")
+    def syntax_library():
+        prism = node_module_asset("prismjs/prism.js").read_bytes()
+        json_grammar = node_module_asset("prismjs/components/prism-json.min.js").read_bytes()
+        return Response(prism + b"\n;\n" + json_grammar, media_type="text/javascript")
 
     @api.get(PROJECTS)
     def projects():

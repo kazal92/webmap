@@ -666,20 +666,34 @@ async function connect(url) {
     assert.match(rawGetResponse,/^HTTP\/1\.1 200 OK\r?\n/);
     assert(await evaluate(dashboard,`document.querySelector('#response-raw .http-status-code')?.textContent === '200 OK' &&
       [...document.querySelectorAll('#response-raw .http-header-name')].some(node => node.textContent.toLowerCase() === 'content-type') &&
-      document.querySelector('#response-raw .http-json-key')?.textContent === '"result"' &&
-      document.querySelector('#response-raw .http-json-string')?.textContent === '"LOCAL_FIXTURE_GET"' &&
-      getComputedStyle(document.querySelector('#response-raw .http-json-key')).color !==
-        getComputedStyle(document.querySelector('#response-raw .http-json-string')).color`));
+      document.querySelector('#response-raw .token.property')?.textContent === '"result"' &&
+      document.querySelector('#response-raw .token.string')?.textContent === '"LOCAL_FIXTURE_GET"' &&
+      getComputedStyle(document.querySelector('#response-raw .token.property')).color !==
+        getComputedStyle(document.querySelector('#response-raw .token.string')).color`));
     const getResponse = await receiveCopiedResponse(wireMessage(rawGetResponse));
     assert.equal(getResponse.status,200);
     assert.deepEqual(getResponse.headers["set-cookie"],["fixture_one=alpha; Path=/; HttpOnly","fixture_two=beta; Path=/"]);
     assert.deepEqual(JSON.parse(getResponse.body),{result:"LOCAL_FIXTURE_GET"});
+    const syntaxFixtures = [
+      ["html","tag","section"],
+      ["xml","tag","entry"],
+      ["css","property","color"],
+    ];
+    for (const [language, token, value] of syntaxFixtures) {
+      const path = "/api/items/syntax-" + language;
+      const body = await evaluate(browserPage,`fetch(${JSON.stringify(path)}).then(response=>response.text())`);
+      await waitFor(() => evaluate(dashboard,`document.querySelector('#route-tree').textContent.includes(${JSON.stringify("GET " + path)})`),"문법 시험 HTTP 경로 " + language);
+      await selectRoute(dashboard,"GET " + path);
+      await waitFor(() => evaluate(dashboard,`[...document.querySelectorAll('#response-raw .token.${token}')].some(node=>node.textContent===${JSON.stringify(value)})`),"응답 문법 강조 " + language);
+      assert(await evaluate(dashboard,`document.querySelector('#response-raw').textContent.split('\\r\\n\\r\\n').slice(1).join('\\r\\n\\r\\n') === ${JSON.stringify(body)} &&
+        !document.querySelector('#response-raw script') && !window.syntaxFixtureRan`));
+    }
     await selectRoute(dashboard,"POST /api/items/42/detail");
     await uiClick(dashboard,'[data-message-mode="request"]');
     await waitFor(() => evaluate(dashboard,"document.querySelector('#request-raw').textContent.startsWith('POST ')"),"POST 원문 표시");
     assert(await evaluate(dashboard,`document.querySelector('#request-raw .http-method')?.textContent === 'POST' &&
       document.querySelector('#request-raw .http-target')?.textContent === '/api/items/42/detail' &&
-      document.querySelector('#request-raw .http-json-key')?.textContent === '"label"'`));
+      document.querySelector('#request-raw .token.property')?.textContent === '"label"'`));
     const postRaw = await copied("request");
     const postText = '{"label":"LOCAL_FIXTURE_POST 상품"}';
     assert.deepEqual(await receiveCopiedRequest(wireMessage(postRaw)),{target:"/api/items/42/detail",method:"POST",
@@ -954,6 +968,7 @@ async function connect(url) {
     await waitFor(() => evaluate(dashboard,"document.querySelector('#source-code mark')?.textContent==='loadProof()'"),"호출 지점의 정확한 코드 강조");
     await uiClick(dashboard,"#source-open");
     await waitFor(() => evaluate(dashboard,"document.querySelector('#js-title').textContent==='/callsite-proof.js' && document.querySelector('#js-response-raw mark')?.textContent==='loadProof()'"),"호출 지점을 JS 원문에서 강조");
+    assert(await evaluate(dashboard,"[...document.querySelectorAll('#js-response-raw .token.keyword')].some(node=>node.textContent==='function')"));
     await evaluate(browserPage,`Promise.all(['/bundle-caller.js','/bundle-wrapper.js'].map(url=>new Promise((resolve,reject)=>{
       const script=document.createElement('script');
       script.src=url;script.onload=resolve;script.onerror=reject;document.head.append(script);

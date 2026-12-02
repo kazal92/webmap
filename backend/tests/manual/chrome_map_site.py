@@ -119,7 +119,14 @@ window.savedFilterProof = () => fetch('/api/items/73/filter-proof', {method:'POS
     api = app / "api" / "items" / "[...path]"
     api.mkdir(parents=True)
     (api / "route.js").write_text("""
-export function GET() {
+export function GET(request) {
+  const syntaxFixtures = {
+    'syntax-html': ['text/html', '<section data-fixture="yes"><script>window.syntaxFixtureRan = true</script></section>'],
+    'syntax-xml': ['application/xml', '<?xml version="1.0"?><entry id="1">값</entry>'],
+    'syntax-css': ['text/css', '.fixture { color: red; }'],
+  };
+  const fixture = syntaxFixtures[new URL(request.url).pathname.split('/').at(-1)];
+  if (fixture) return new Response(fixture[1], {headers:{'Content-Type':fixture[0]}});
   const headers = new Headers({'X-Fixture-Response':'present'});
   headers.append('Set-Cookie','fixture_one=alpha; Path=/; HttpOnly');
   headers.append('Set-Cookie','fixture_two=beta; Path=/');
