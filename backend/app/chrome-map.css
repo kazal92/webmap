@@ -7,9 +7,10 @@ a{color:var(--accent)}
 .brand-context,.project-controls,.project-controls label,.site-controls,.site-controls label{display:flex;align-items:center;gap:7px;min-width:0}
 .brand-context{gap:10px;color:var(--muted);white-space:nowrap}
 .project-controls,.site-controls{flex-wrap:wrap}
-#settings-open{margin-inline-start:auto}
+.top-tools{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:7px;margin-inline-start:auto;min-width:0}
 #projects{min-width:0;max-width:clamp(110px,24vw,270px)}
 .brand{font-weight:750;color:var(--ink);text-decoration:none}
+.app-version{color:var(--muted);font-size:12px}
 main{padding:0 var(--map-gutter) 50px}
 .panel-heading,.detail-controls,.filters,.views{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .panel-heading{justify-content:space-between}
@@ -84,6 +85,17 @@ pre{margin:0;background:#f4f7f6;border:1px solid var(--line);border-radius:7px;p
 .row #source-preview h2{font-size:14px;margin:4px 0}
 @container inspector-http (max-width:600px){.http-pane .exchange{grid-template-columns:minmax(0,1fr)}}
 .scroll{overflow:auto;max-height:61vh}
+#capture-list-scroll{max-height:40vh}
+#capture-list-count,#capture-list-state,#capture-detail-state{color:var(--muted)}
+#capture-list-session{max-width:min(60vw,440px)}
+#capture-detail{margin-top:12px}
+#capture-detail-title{overflow-wrap:anywhere}
+.capture-table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
+.capture-table :is(th,td){padding:6px 9px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+.capture-table th{position:sticky;top:0;background:var(--white);z-index:1}
+.capture-table td:nth-child(4){width:100%}
+.capture-table button{padding:3px 5px;border:0;background:transparent;color:var(--accent);text-align:left;font-family:ui-monospace,monospace}
+.capture-table tr:has(button[aria-current="true"]){background:var(--soft)}
 #route-query,#js-query{width:100%;margin-bottom:9px}
 :is(#route-tree,#js-tree) ul{list-style:none;margin:0;padding-left:10px}
 :is(#route-tree,#js-tree)>ul{padding-left:0}

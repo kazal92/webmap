@@ -866,6 +866,14 @@ def router(token, config, *, host, port, token_override=False):
         row = record_for(existing(sid), rid)
         return with_status_phrase(row.model_dump(mode="json") | {"fields": request_fields(row)})
 
+    @api.get(VIEW_PREFIX + "/{sid}/records")
+    def capture_records(sid: UUID):
+        session = existing(sid)
+        with session.lock:
+            rows = list(reversed(session.records.values()))
+        rows.sort(key=lambda row: row.at, reverse=True)
+        return [record_summary(row) | {"method": row.method, "resource": row.resource} for row in rows]
+
     def with_status_phrase(row):
         try:
             phrase = HTTPStatus(row["status"] or row["wire_status"]).phrase

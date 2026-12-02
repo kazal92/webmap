@@ -1023,6 +1023,12 @@ def test_subdomain_scope_captures_and_routes_cross_origin_js_and_http(tmp_path):
             "at": 2, "resource": "Fetch", "method": "GET", "status": 200,
             "request_body": {"state": "none"}, "response_body": {"state": "available", "text": '{"ok":true}'},
         }).status_code == 200
+        repeated_weather = str(uuid4())
+        web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
+            "id": repeated_weather, "url": api_origin + "/api/weather", "document": root_origin + "/",
+            "at": 3, "resource": "Fetch", "method": "GET", "status": 204,
+            "request_body": {"state": "none"}, "response_body": {"state": "none"},
+        }).raise_for_status()
         assert web.post(CAPTURE + sid + "/record", headers=EXTENSION, json={
             "id": str(uuid4()), "url": "https://other.co.kr/api/leak", "document": root_origin + "/",
             "at": 3, "resource": "Fetch", "method": "GET",
@@ -1033,6 +1039,13 @@ def test_subdomain_scope_captures_and_routes_cross_origin_js_and_http(tmp_path):
             "at": 4, "resource": "Fetch", "method": "GET",
             "request_body": {"state": "none"}, "response_body": {"state": "none"},
         }).status_code == 403
+        accepted = web.get(f"{SESSIONS}/{sid}/records").raise_for_status().json()
+        assert [row["id"] for row in accepted] == [repeated_weather, weather, sub_js, js_id]
+        assert [(row["url"], row["status"], row["resource"]) for row in accepted[:2]] == [
+            (api_origin + "/api/weather", 204, "Fetch"),
+            (api_origin + "/api/weather", 200, "Fetch"),
+        ]
+        assert all("request_body" not in row and "response_body" not in row for row in accepted)
         web.post(CAPTURE + sid + "/stop", headers=EXTENSION, json={"reason": "user"}).raise_for_status()
 
         sites = {item["origin"]: item["id"] for item in web.get(SITES).raise_for_status().json()}

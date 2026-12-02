@@ -318,6 +318,10 @@ async function connect(url) {
         !document.querySelector('#evidence-list').textContent.includes('/api/items/71/filter-proof')`),"재시작 후 같은 경로 템플릿의 정확한 JS 근거");
       await selectRouteSource(dashboard,"all");
       assert.deepEqual(await evaluate(dashboard,"[...document.querySelectorAll('#views button')].map(node=>node.textContent)"),["트리","JS 트리","JS 문자열","그래프","민감정보"]);
+      assert.deepEqual(await evaluate(dashboard,"[...document.querySelector('header .top-tools').children].map(node=>node.id)"),["capture-status","capture-list-open","settings-open"]);
+      assert.equal(await evaluate(dashboard,"document.querySelector('.app-version').textContent"),"v0.5");
+      await uiClick(dashboard,"[data-view=capture-requests]");
+      await waitFor(() => evaluate(dashboard,"document.querySelector('#capture-list-state').textContent.includes('캡처 세션이 없습니다')"),"재시작 뒤 캡처 세션 없음 표시");
       await checkPrivacy(dashboard,false);
       await uiClick(dashboard,"[data-view=strings]");
       await uiClick(dashboard,"#string-paths-only");
@@ -544,6 +548,14 @@ async function connect(url) {
       if (path?.records.length === 2) return Promise.all(path.records.map(row => read(capture + "/records/" + row.id)));
     }, "캐시 재요청 기록");
     assert(cached.some(row => row.cached), "Chrome이 기록한 캐시 재사용 여부");
+    await uiClick(dashboard,"#capture-list-open");
+    assert(await evaluate(dashboard,"document.querySelector('header #capture-status').textContent.includes('캡처 중') && document.querySelector('#capture-list-open').getAttribute('aria-pressed')==='true'"));
+    await waitFor(() => evaluate(dashboard,"[...document.querySelectorAll('#capture-list-rows button')].filter(node=>node.textContent==='/api/cache-proof').length===2"),"반복 요청이 캡처 요청 목록에 두 건으로 표시");
+    await evaluate(browserPage,"fetch('/api/items/capture-list-proof').then(response=>response.text())");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#capture-list-rows tr:first-child button')?.textContent==='/api/items/capture-list-proof'"),"캡처 중 새 요청을 최신순으로 갱신");
+    await uiClick(dashboard,"#capture-list-rows tr:first-child button");
+    await waitFor(() => evaluate(dashboard,"document.querySelector('#capture-request-raw').textContent.startsWith('GET /api/items/capture-list-proof') && document.querySelector('#capture-response-raw').textContent.includes('LOCAL_FIXTURE_GET')"),"목록에서 요청과 응답 원문 열기");
+    await uiClick(dashboard,"[data-view=routes]");
 
     await evaluate(browserPage,"(async()=>{for(let i=0;i<2;i++) await (await fetch('/api/revalidate-proof')).text()})()");
     const revalidated = await waitFor(async () => {

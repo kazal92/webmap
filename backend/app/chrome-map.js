@@ -5,6 +5,7 @@ const api = "/api/v1/chrome/sessions";
 const savedApi = "/api/v1/chrome/sites";
 const projectsApi = "/api/v1/chrome/projects";
 const settingsApi = "/api/v1/chrome/settings";
+const viewButtons = document.querySelectorAll("#views [data-view],#capture-list-open");
 const pageSize = 80;
 const collator = new Intl.Collator("ko", {numeric:true});
 const labels = {
@@ -62,6 +63,8 @@ let jsEvidenceSignature = "";
 let detailGeneration = 0;
 let latestDetail = null;
 let evidenceSignature = "";
+let captureList = {sessions:[], session:null, chosen:"", revision:null, pending:null, selected:""};
+const captureTime = new Intl.DateTimeFormat("ko", {hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
 let stringOffset = 0;
 let stringAsset = null;
 let stringLoading = false;
@@ -2315,7 +2318,7 @@ function isRouteView() {
 
 function setView(view) {
   currentView = view;
-  for (const node of el("views").querySelectorAll("[data-view]")) {
+  for (const node of viewButtons) {
     node.setAttribute("aria-pressed", String(node.dataset.view === view));
     el(node.dataset.view).hidden = node.dataset.view !== view;
   }
@@ -2323,6 +2326,7 @@ function setView(view) {
   closePreview();
   if (view === "strings" && stringOffset === 0) void renderStrings().catch(statusError);
   if (view === "privacy") void renderPrivacy();
+  if (view === "capture-requests") void renderCaptureList().catch(statusError);
   if (view === "scripts") {
     renderJsTree();
     void renderJsDetail().catch(statusError);
@@ -2500,6 +2504,93 @@ function showCaptureStatus(capture) {
   status.hidden = !details;
 }
 
+function captureMessage(id, text) {
+  el(id).textContent = text;
+  el(id).hidden = !text;
+}
+
+async function renderCaptureList() {
+  const state = captureList;
+  const session = state.sessions.find(item => item.id === state.chosen) ||
+    state.sessions.find(item => item.state === "active") || state.sessions[0];
+  const id = session?.id || "";
+  const select = el("capture-list-session");
+  select.disabled = !session;
+  updateOptions("capture-list-session", session ? state.sessions.map(item => [
+    item.id, item.origin + " · " + (labels[item.state] || item.state) + " · " + item.id.slice(0,8),
+  ]) : [["","캡처 세션 없음"]],id);
+  if (id !== state.session) {
+    Object.assign(state,{session:id, revision:null, pending:null, selected:""});
+    el("capture-detail").hidden = true;
+    el("capture-list-scroll").hidden = true;
+    el("capture-list-rows").replaceChildren();
+    el("capture-list-count").textContent = "";
+  }
+  if (!session) {
+    captureMessage("capture-list-state","이 프로젝트의 캡처 세션이 없습니다.");
+    return;
+  }
+  if (state.pending || state.revision === session.revision) return;
+  if (state.revision === null) captureMessage("capture-list-state","요청 목록을 불러오는 중…");
+  const pending = {};
+  state.pending = pending;
+  try {
+    const rows = await load(sessionURL(id) + "/records");
+    if (state !== captureList || state.session !== id || state.pending !== pending) return;
+    const body = el("capture-list-rows");
+    const output = document.createDocumentFragment();
+    for (const row of rows) {
+      const url = new URL(row.url);
+      const line = add(output,"tr");
+      const at = new Date(row.at);
+      add(line,"td",Number.isNaN(at.getTime()) ? "미확인" : captureTime.format(at));
+      add(line,"td",row.method);
+      add(line,"td",url.host);
+      const open = button(add(line,"td"),url.pathname,() => void openCaptureRequest(row));
+      open.dataset.captureRecord = row.id;
+      open.setAttribute("aria-current",String(row.id === state.selected));
+      const code = row.status ?? row.wire_status;
+      add(line,"td",code != null ? String(code) : row.failed ? "실패" : row.interrupted ? "중단" : "미확인");
+      add(line,"td",row.resource);
+    }
+    const focused = body.contains(document.activeElement) ? document.activeElement.dataset.captureRecord : "";
+    body.replaceChildren(output);
+    if (focused) body.querySelector('[data-capture-record="' + focused + '"]')?.focus({preventScroll:true});
+    el("capture-list-count").textContent = rows.length + "건";
+    el("capture-list-scroll").hidden = !rows.length;
+    captureMessage("capture-list-state",rows.length ? "" : "받은 요청이 아직 없습니다.");
+    state.revision = session.revision;
+  } catch (error) {
+    if (state === captureList && state.pending === pending) captureMessage("capture-list-state",error.message);
+  } finally {
+    if (state.pending === pending) state.pending = null;
+  }
+}
+
+async function openCaptureRequest(row) {
+  const state = captureList;
+  const id = state.session;
+  state.selected = row.id;
+  el("capture-list-rows").querySelectorAll("[data-capture-record]").forEach(node =>
+    node.setAttribute("aria-current",String(node.dataset.captureRecord === row.id)));
+  el("capture-detail-title").textContent = row.method + " " + row.url;
+  el("capture-detail").hidden = false;
+  el("capture-http-modes").hidden = true;
+  el("capture-exchange").hidden = true;
+  captureMessage("capture-detail-state","요청·응답을 불러오는 중…");
+  const selectionMatches = () => state === captureList && state.session === id && state.selected === row.id;
+  try {
+    const record = await load(sessionURL(id) + "/records/" + row.id);
+    if (!selectionMatches()) return;
+    captureMessage("capture-detail-state","");
+    el("capture-exchange").hidden = false;
+    captureMessages.render();
+    renderExchange(record,"capture-");
+  } catch (error) {
+    if (selectionMatches()) captureMessage("capture-detail-state",error.message);
+  }
+}
+
 let refreshQueued = false;
 async function refresh() {
   if (refreshRunning) {
@@ -2519,8 +2610,10 @@ async function refresh() {
       updateOptions("projects",projects.map(project => [project.id,project.name]),projectId);
     }
     el("project-delete").disabled = deletingProject || !el("projects").value;
+    captureList.sessions = live.filter(item => item.project === projectId);
+    if (currentView === "capture-requests") void renderCaptureList().catch(statusError);
     const choices = new Map();
-    for (const item of live.filter(item => item.project === projectId)) {
+    for (const item of captureList.sessions) {
       if (!choices.has(item.site)) choices.set(item.site,{id:item.site,origin:item.origin,live:[]});
       choices.get(item.site).live.push(item);
     }
@@ -2537,6 +2630,7 @@ async function refresh() {
     el("site-label").hidden = options.length !== 1;
     el("site-label").textContent = selection?.origin || "";
     el("empty").hidden = Boolean(selection);
+    el("capture-list-open").disabled = !selection;
     el("empty-project").hidden = !!projectId;
     el("empty-capture").hidden = !projectId;
     const capture = selection?.live.find(item => item.state === "active") || selection?.live[0];
@@ -2601,6 +2695,7 @@ async function refresh() {
 function chooseProject(id) {
   projectGeneration++;
   projectId = id;
+  captureList = {sessions:[], session:null, chosen:"", revision:null, pending:null, selected:""};
   localStorage.setItem("chrome-map-project",id);
   const url = new URL(location.href);
   url.searchParams.set("project",id);
@@ -2842,7 +2937,7 @@ el("route-review").addEventListener("submit",event => void saveReview(event));
 el("review-note").addEventListener("input",editReview);
 el("review-state").addEventListener("change",editReview);
 el("source-close").addEventListener("click", closePreview);
-el("views").querySelectorAll("[data-view]").forEach(entry =>
+viewButtons.forEach(entry =>
   entry.addEventListener("click", () => setView(entry.dataset.view)));
 el("string-query").addEventListener("input", () => {
   clearTimeout(stringTimer);
@@ -2927,10 +3022,16 @@ bindSplitDivider("privacy-divider","chrome-map-privacy-width");
 mountExchange(el("exchange"),"");
 mountExchange(el("js-exchange"),"js-");
 mountExchange(el("privacy-exchange"),"privacy-");
+mountExchange(el("capture-exchange"),"capture-");
 const setRouteDetailTab = bindInspectorTabs("route-detail-tabs");
 const setJsDetailTab = bindInspectorTabs("js-detail-tabs");
 const routeMessages = bindExchangeModes("route-http-modes","exchange");
 const jsMessages = bindExchangeModes("js-http-modes","js-exchange");
+const captureMessages = bindExchangeModes("capture-http-modes","capture-exchange");
+el("capture-list-session").addEventListener("change",event => {
+  captureList.chosen = event.currentTarget.value;
+  void renderCaptureList().catch(statusError);
+});
 for (const toggle of document.querySelectorAll("[data-pretty-toggle]")) {
   toggle.addEventListener("click",() => {
     prettyPrint = !prettyPrint;

@@ -10,14 +10,18 @@
 <header class="top">
   <div class="brand-context">
     <a href="/" class="brand">WebMap</a>
-    <span aria-hidden="true"></span>
+    <span class="app-version">v0.5</span>
   </div>
   <div class="project-controls">
     <label for="projects">프로젝트 <select id="projects"></select></label>
     <button id="project-create" type="button" aria-haspopup="dialog">생성</button>
     <button id="project-delete" type="button" aria-haspopup="dialog" disabled>삭제</button>
   </div>
-  <button id="settings-open" type="button" aria-haspopup="dialog">설정</button>
+  <div class="top-tools">
+    <span id="capture-status" hidden></span>
+    <button id="capture-list-open" type="button" data-view="capture-requests" aria-controls="capture-requests" aria-pressed="false" disabled>캡처 요청</button>
+    <button id="settings-open" type="button" aria-haspopup="dialog">설정</button>
+  </div>
 </header>
 <main>
   <p id="project-feedback" role="status"></p>
@@ -38,7 +42,6 @@
       <div class="site-controls">
         <label id="site-choice" hidden>사이트 <select id="sites"></select></label>
         <span id="site-label" hidden></span>
-        <span id="capture-status" hidden></span>
         <button id="reanalyze-js" type="button">저장된 JS 다시 분석</button>
         <span id="reanalyze-js-status" role="status"></span>
       </div>
@@ -127,6 +130,32 @@
         <button id="graph-detail-width" type="button" aria-label="상세창 너비 조절" title="드래그 또는 좌우 방향키로 너비 조절" hidden></button>
         <button id="graph-detail-resize" type="button" aria-label="상세창 크기 조절" title="드래그 또는 방향키로 크기 조절" hidden></button>
       </article>
+    </div>
+    <div id="capture-requests" hidden>
+      <section class="card" aria-labelledby="capture-list-title">
+        <div class="panel-heading">
+          <h2 id="capture-list-title">캡처 요청</h2>
+          <label>캡처 세션 <select id="capture-list-session"></select></label>
+          <span id="capture-list-count"></span>
+        </div>
+        <p id="capture-list-state" role="status" hidden></p>
+        <div id="capture-list-scroll" class="scroll" hidden>
+          <table class="capture-table">
+            <thead><tr><th scope="col">시간</th><th scope="col">메서드</th><th scope="col">도메인</th><th scope="col">경로</th><th scope="col">상태</th><th scope="col">유형</th></tr></thead>
+            <tbody id="capture-list-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section id="capture-detail" class="card http-pane" aria-labelledby="capture-detail-title" hidden>
+        <h2 id="capture-detail-title"></h2>
+        <p id="capture-detail-state" role="status" hidden></p>
+        <div id="capture-http-modes" class="detail-controls" role="group" aria-label="캡처 원문 표시 방식">
+          <button type="button" data-message-mode="request" aria-pressed="false">요청</button>
+          <button type="button" data-message-mode="response" aria-pressed="false">응답</button>
+          <button type="button" data-message-mode="compare" aria-pressed="true">나란히</button>
+        </div>
+        <div id="capture-exchange" class="exchange"></div>
+      </section>
     </div>
     <div id="scripts" class="split" hidden>
       <aside class="card" id="js-tree-panel">
