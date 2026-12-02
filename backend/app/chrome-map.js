@@ -57,6 +57,9 @@ let jsPath = "";
 let jsRecord = "";
 let jsFocus = null;
 let prettyPrint = false;
+const PREVIEW_CHAR_LIMIT = 200_000;
+const fullCopyTexts = new WeakMap();
+let forceFullSource = false;
 let jsGeneration = 0;
 let jsLoaded = null;
 let jsEvidenceSignature = "";
@@ -1128,6 +1131,30 @@ function remapRange(rawText, formattedText, range) {
   return null;
 }
 
+function sliceSourceWindow(text, range, full = false) {
+  if (full || !text || text.length <= PREVIEW_CHAR_LIMIT) {
+    return {text, range, truncated:false};
+  }
+  const hasRange = range && range[0] >= 0 && range[1] > range[0] && range[1] <= text.length;
+  if (!hasRange) {
+    return {
+      text:text.slice(0,PREVIEW_CHAR_LIMIT) + "\n/* ... 이하 생략 (대형 파일 일부 표시) ... */",
+      range:null,
+      truncated:true,
+    };
+  }
+  const center = Math.floor((range[0] + range[1]) / 2);
+  const start = Math.max(0,center - Math.floor(PREVIEW_CHAR_LIMIT / 2));
+  const end = Math.min(text.length,start + PREVIEW_CHAR_LIMIT);
+  const prefix = start > 0 ? "/* ... 앞부분 생략 ... */\n" : "";
+  const suffix = end < text.length ? "\n/* ... 뒷부분 생략 ... */" : "";
+  return {
+    text:prefix + text.slice(start,end) + suffix,
+    range:[prefix.length + range[0] - start, prefix.length + range[1] - start],
+    truncated:true,
+  };
+}
+
 function renderExchange(record, prefix = "", range = null, highlightSide = "response") {
   const part = name => el(prefix + name);
   const url = new URL(record.url);
@@ -1152,9 +1179,13 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
     labels[requestState], encodable ? "" : "압축 요청 본문 · 복사 불가",
     multipart ? "파일 업로드 본문 미확인 · 복사 불가" : ""].filter(Boolean).join(" · ");
   const requestHead = rawMessage(record.method + " " + target + " HTTP/1.1",requestLines,"");
-  const displayRequest = formatPrettyBody(requestText, contentType, false);
-  const requestRange = highlightSide === "request" ? remapRange(requestText, displayRequest, range) : null;
-  const requestMark = renderHttpMessage(part("request-raw"),requestHead,displayRequest,syntaxLanguage(contentType),requestRange);
+  const reqWindow = sliceSourceWindow(requestText,highlightSide === "request" ? range : null,forceFullSource);
+  const displayRequest = formatPrettyBody(reqWindow.text, contentType, false);
+  const requestRange = highlightSide === "request" ? remapRange(reqWindow.text, displayRequest, reqWindow.range) : null;
+  const reqRawEl = part("request-raw");
+  if (reqWindow.truncated) fullCopyTexts.set(reqRawEl,requestHead + requestText);
+  else fullCopyTexts.delete(reqRawEl);
+  const requestMark = renderHttpMessage(reqRawEl,requestHead,displayRequest,syntaxLanguage(contentType),requestRange);
   part("request-copy").disabled = !encodable || multipart || !["available","none"].includes(requestState);
 
   const body = record.response_body;
@@ -1176,11 +1207,17 @@ function renderExchange(record, prefix = "", range = null, highlightSide = "resp
   const responseCopy = part("response-copy");
   responseCopy.textContent = complete ? "복사" : responseText ? "부분 응답 복사" : "응답 헤더 복사";
   responseCopy.disabled = !status;
-  const displayResponse = status ? formatPrettyBody(responseText, responseType, prefix === "js-") : "";
-  const responseRange = highlightSide === "response" ? remapRange(responseText, displayResponse, range) : null;
+  const resWindow = status ? sliceSourceWindow(responseText,highlightSide === "response" ? range : null,forceFullSource) :
+    {text:"",range:null,truncated:false};
+  const displayResponse = status ? formatPrettyBody(resWindow.text, responseType, prefix === "js-") : "";
+  const responseRange = highlightSide === "response" ? remapRange(resWindow.text, displayResponse, resWindow.range) : null;
+  const resRawEl = part("response-raw");
+  if (resWindow.truncated) fullCopyTexts.set(resRawEl,head + responseText);
+  else fullCopyTexts.delete(resRawEl);
   const responseLanguage = syntaxLanguage(responseType || record.media, url.pathname) || (prefix === "js-" ? "javascript" : "");
-  const responseMark = renderHttpMessage(part("response-raw"),head,displayResponse,responseLanguage,responseRange);
-  return requestMark || responseMark;
+  const responseMark = renderHttpMessage(resRawEl,head,displayResponse,responseLanguage,responseRange);
+  return {mark:requestMark || responseMark, truncated:reqWindow.truncated || resWindow.truncated,
+    fullLength:Math.max(requestText.length, responseText.length)};
 }
 
 function appendSyntax(parent, value, style) {
@@ -1322,7 +1359,7 @@ async function copyExchange(prefix, side) {
   const feedback = el(prefix + "copy-status");
   feedback.textContent = "";
   try {
-    await navigator.clipboard.writeText(raw.textContent);
+    await navigator.clipboard.writeText(fullCopyTexts.get(raw) ?? raw.textContent);
     feedback.textContent = "복사했습니다.";
   } catch {
     const range = document.createRange();
@@ -1696,6 +1733,7 @@ function scriptPath(row) {
 
 function openJsOccurrence(item) {
   const captured = sessionData.scripts.find(row => row.id === item.asset && row.session === item.session);
+  forceFullSource = false;
   jsPath = scriptPath(captured || item);
   jsRecord = item.asset;
   jsFocus = item;
@@ -1756,6 +1794,7 @@ function renderJsTree() {
     for (const {path,file} of branch.files) {
       const node = button(add(list,"li"),file,() => {
         if (jsPath !== path) setJsDetailTab("http");
+        forceFullSource = false;
         jsPath = path;
         jsRecord = "";
         jsFocus = null;
@@ -1847,22 +1886,42 @@ function sourceFocusRange(text, focus) {
 function showJsExchange(record, captured, focus) {
   const range = sourceFocusRange(record.response_body.text,focus);
   let mark;
+  let truncated = false;
+  let fullLength = (record.response_body.text ?? "").length;
   if (captured.archived && !captured.has_http) {
     const body = record.response_body;
     const rawText = body.text ?? "";
-    const displayText = formatPrettyBody(rawText, "application/javascript", true);
-    const displayRange = remapRange(rawText, displayText, range);
+    const win = sliceSourceWindow(rawText,range,forceFullSource);
+    const displayText = formatPrettyBody(win.text, "application/javascript", true);
+    const displayRange = remapRange(win.text, displayText, win.range);
+    const rawEl = el("js-response-raw");
+    if (win.truncated) fullCopyTexts.set(rawEl,rawText);
+    else fullCopyTexts.delete(rawEl);
     el("js-response-meta").textContent = "저장된 JS 소스 · " + labels[observedBodyState(body)];
     el("js-response-copy").textContent = "JS 소스 복사";
     el("js-response-copy").disabled = body.text == null;
-    mark = renderSourceText(el("js-response-raw"),"",displayText,displayRange,"javascript");
+    mark = renderSourceText(rawEl,"",displayText,displayRange,"javascript");
+    truncated = win.truncated;
   } else {
     showHttpStatus("js-http-status",record.status ?? record.wire_status,record.status_phrase);
-    mark = renderExchange(record,"js-",range);
+    const res = renderExchange(record,"js-",range);
+    mark = res.mark;
+    truncated = res.truncated;
+    fullLength = res.fullLength;
   }
   const message = el("js-position-message");
-  message.hidden = !focus || Boolean(mark);
-  message.textContent = message.hidden ? "" : "캡처한 JS 응답 본문에서 이 위치를 확인할 수 없습니다.";
+  const missingFocus = Boolean(focus && !mark);
+  message.hidden = !missingFocus && !truncated;
+  message.replaceChildren();
+  if (missingFocus) message.append("캡처한 JS 응답 본문에서 이 위치를 확인할 수 없습니다.");
+  if (truncated) {
+    if (missingFocus) message.append(" · ");
+    message.append("대형 파일(" + Math.round(fullLength / 1024) + " KB)이라 일부 구간(200 KB)만 표시합니다. ");
+    button(message,"전체 보기",() => {
+      forceFullSource = true;
+      showJsExchange(record,captured,focus);
+    });
+  }
   if (mark) mark.scrollIntoView({block:"center",inline:"nearest"});
   jsLoaded = {id:captured.id,session:captured.session,archived:captured.archived,captured,record,focus};
 }
@@ -2123,7 +2182,7 @@ async function openPrivacyRecord(item, finding, sectionLabel) {
     } else {
       const request = finding.section === "request_body";
       const text = (request ? record.request_body.text : record.response_body.text) ?? "";
-      mark = renderExchange(record,"privacy-",range(text),request ? "request" : "response");
+      mark = renderExchange(record,"privacy-",range(text),request ? "request" : "response").mark;
       if (!mark && text) {
         evidence.hidden = false;
         const lang = syntaxLanguage(record.media || "",item.url || "");
