@@ -21,6 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from . import betterleaks
 from .chrome_analysis import (
@@ -480,10 +481,13 @@ class Capture:
 
 async def payload(request, model, limit):
     body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > limit:
-            raise HTTPException(413, "캡처 데이터 한도를 초과했습니다.")
+    try:
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > limit:
+                raise HTTPException(413, "캡처 데이터 한도를 초과했습니다.")
+    except ClientDisconnect:
+        raise HTTPException(499, "클라이언트 연결이 종료되었습니다.") from None
     try:
         return model.model_validate_json(body), len(body)
     except ValidationError:

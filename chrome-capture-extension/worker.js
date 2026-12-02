@@ -1,6 +1,7 @@
 const API = "/api/v1/chrome/capture/";
 const BODY_LIMIT = 4 * 1024 * 1024;
 const UPLOAD_BATCH = 32;
+const UPLOAD_CONCURRENCY = 4;
 const MAX_PENDING_RESULTS = 96;
 const WIRE_WAIT = 400;
 const WIRE_LANES = {
@@ -122,11 +123,12 @@ async function send(session, path, data, retry = false) {
   const serialized = JSON.stringify(data);
   const headers = {"Content-Type":"application/json", "X-Webmap-Browser-Key":session.key};
   if (session.generation) headers["X-Webmap-Capture-Generation"] = String(session.generation);
+  const timeoutMs = path.endsWith("/record") ? 30000 : 10000;
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await fetch(session.server + API + path, {
         method:"POST", headers,
-        body:serialized, redirect:"error", signal:AbortSignal.timeout(5000),
+        body:serialized, redirect:"error", signal:AbortSignal.timeout(timeoutMs),
       });
       if (response.ok) return await response.json();
       const detail = (await response.json().catch(() => ({}))).detail;
@@ -135,10 +137,31 @@ async function send(session, path, data, retry = false) {
       error.status = response.status;
       throw error;
     } catch (error) {
-      if (!retry || error.permanent || attempt === 1) throw error;
-      await new Promise(done => setTimeout(done, 300));
+      if (!retry || error.permanent || attempt === 2) throw error;
+      await new Promise(done => setTimeout(done, 300 * (attempt + 1)));
     }
   }
+}
+
+function runQueuedUpload(session, taskFn) {
+  session.uploadQueue ??= [];
+  session.activeUploads ??= 0;
+  return new Promise((resolve, reject) => {
+    const run = async () => {
+      session.activeUploads++;
+      try {
+        resolve(await taskFn());
+      } catch (error) {
+        reject(error);
+      } finally {
+        session.activeUploads--;
+        const next = session.uploadQueue.shift();
+        if (next) void next();
+      }
+    };
+    if (session.activeUploads < UPLOAD_CONCURRENCY) void run();
+    else session.uploadQueue.push(run);
+  });
 }
 
 function command(session, method, params = {}) {
@@ -262,7 +285,7 @@ function finish(session, id, item, allowBody) {
       const [responseData,requestData] = await Promise.all([response,item.requestBody,waitForWire(item)]);
       item.row.response_body = responseData;
       item.row.request_body = requestData;
-      const result = await send(session, session.id + "/record", item.row, true);
+      const result = await runQueuedUpload(session, () => send(session, session.id + "/record", item.row, true));
       session.saved = Math.max(session.saved, result.record_count);
       session.omitted = Math.max(session.omitted, result.omitted);
     } catch (error) {
