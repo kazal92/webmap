@@ -1256,18 +1256,26 @@ function renderSyntaxBody(fragment, text, range, language) {
   const prism = globalThis.Prism;
   const grammar = language && prism?.languages?.[language];
   if (grammar && text) {
-    // Bound tokenization and DOM cost for large bundles while preserving every character.
-    const prefix = text.slice(0,language === "json" ? 192_000 : 64_000);
+    // Bound tokenization and DOM cost for large bundles while centering around any highlighted range.
+    const limit = language === "json" ? 192_000 : 64_000;
+    let start = 0;
+    if (mark && range[0] > 2048) {
+      start = Math.max(0,range[0] - 2048);
+      const newline = text.indexOf("\n",start);
+      if (newline >= 0 && newline < range[0]) start = newline + 1;
+    }
+    const prefix = text.slice(start,start + limit);
+    appendTo(start);
     let pieces;
     try {
       pieces = prism.tokenize(prefix,grammar);
     } catch {
       pieces = [];
     }
-    let offset = 0;
+    let offset = start;
     let count = 0;
     for (const [length,style] of syntaxPieces(pieces)) {
-      if (count++ === 2500) break;
+      if (style && count++ === 12000) break;
       offset += length;
       appendTo(offset,style);
     }
@@ -2107,14 +2115,16 @@ async function openPrivacyRecord(item, finding, sectionLabel) {
       const text = finding.source ? record[finding.source]?.[header] ?? "" :
         finding.section === "request_query" ? item.url : record.response_body.text ?? "";
       evidence.hidden = false;
-      mark = renderSourceText(evidence,finding.source ? header + ": " : "",text,range(text));
+      const lang = sourceOnly ? "javascript" : "";
+      mark = renderSourceText(evidence,finding.source ? header + ": " : "",text,range(text),lang);
     } else {
       const request = finding.section === "request_body";
       const text = (request ? record.request_body.text : record.response_body.text) ?? "";
       mark = renderExchange(record,"privacy-",range(text),request ? "request" : "response");
       if (!mark && text) {
         evidence.hidden = false;
-        mark = renderSourceText(evidence,"",text,range(text));
+        const lang = syntaxLanguage(record.media || "",item.url || "");
+        mark = renderSourceText(evidence,"",text,range(text),lang);
       }
     }
     const viewport = mark?.closest("pre");
